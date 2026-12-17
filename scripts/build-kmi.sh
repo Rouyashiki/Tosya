@@ -13,7 +13,14 @@ stage=$3
 output=$4
 debug=${5:-0}
 ddk=${DDK_ROOT:-/opt/ddk}
-kdir="$ddk/kdir/$kmi"
+base_kmi=${kmi%-kg[0-9]*}
+if [ -f "$ddk/kdir/$kmi/Makefile" ]; then
+  kdir="$ddk/kdir/$kmi"
+elif [ -n "${KDIR:-}" ] && [ -f "$KDIR/Makefile" ] && { [ "$(basename "$KDIR")" = "$kmi" ] || [ "$(basename "$KDIR")" = "$base_kmi" ]; }; then
+  kdir="$KDIR"
+else
+  kdir="$ddk/kdir/$base_kmi"
+fi
 clang_bin="$ddk/clang/$compiler/bin"
 test -f "$kdir/Makefile" || { echo "missing kernel tree: $kdir" >&2; exit 1; }
 test -x "$clang_bin/clang" || { echo "missing DDK compiler: $clang_bin/clang" >&2; exit 1; }
@@ -25,9 +32,11 @@ for item in "$repo"/src/*; do
 done
 args=(-C "$kdir" ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- "M=$stage")
 # New Kbuild can inherit KBUILD_EXTMOD_OUTPUT; explicitly keep 6.18 output local.
-if [ "$kmi" = android17-6.18 ]; then
-  args+=("MO=$stage")
-fi
+case "$kmi" in
+  android17-6.18 | android17-6.18-*)
+    args+=("MO=$stage")
+    ;;
+esac
 if [ "$debug" = 1 ]; then
   args+=(KCFLAGS=-DTOSYA_DEBUG_ALWAYS=1)
 fi

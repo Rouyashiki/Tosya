@@ -9,12 +9,17 @@ cd "$(dirname "$0")/.."
 
 installer=${KMI_INSTALLER:-module/customize.sh}
 [ -r "$installer" ] || { echo "Missing KMI installer: $installer (set KMI_INSTALLER)" >&2; exit 1; }
-mkdir -p build
-export TMPDIR="$PWD/build"
+ko_dir=${KO_DIR:-build/ko}
+if [ -z "${TMPDIR:-}" ]; then
+  mkdir -p build
+  export TMPDIR="$PWD/build"
+else
+  mkdir -p "$TMPDIR"
+fi
 stage=$(mktemp -d "$TMPDIR/kmi-map.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/ko"
-for module in build/ko/*_arm64_tosya.ko; do
+for module in "$ko_dir"/*_arm64_tosya.ko; do
   [ -f "$module" ] || { echo 'FAIL: build the modules first' >&2; exit 1; }
   : >"$stage/ko/${module##*/}"
 done
@@ -49,7 +54,16 @@ check "5.15.167-android14-12-g1-ab"                        android14-5.15
 check "6.1.138-android14-11-g0c3559bcd85-ab14529422"       android14-6.1
 check "6.6.30-android15-8-g1-ab"                           android15-6.6
 check "6.12.23-android16-6-g1-ab"                          android16-6.12
-check "6.18.1-android17-5-g1-ab"                           android17-6.18
+check "6.18.1-android17-5-g1-ab"                           android17-6.18-kg5
+check "6.18.32-android17-5-g0123456789ab-4k"                android17-6.18-kg5
+check "6.18.65-android17-6-gabcdef012345"                   android17-6.18-kg6
+check "6.18.32-android17-0"                                 android17-6.18-kg5
+check "6.18.65-android17-10"                                android17-6.18-kg6
+check "6.18.65-android17"                                   android17-6.18-kg6
+check "6.18.65-android17-custom"                            android17-6.18-kg6
+check "6.18.65-android17-4k-gabcdef"                        android17-6.18-kg6
+check "6.18.65-android17-5rc1"                              android17-6.18-kg6
+check "6.18.32-android17-4-4k"                              android17-6.18-kg5
 check "5.10.198-android12-9-g1-ab"                         android12-5.10
 check "4.19.191-g1234ab"                                   ""
 exit $fail

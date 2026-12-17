@@ -20,7 +20,7 @@ cmake --build build -j8
 ```
 
 Every KMI is built: android12-5.10, android13-5.10, android13-5.15, android14-5.15,
-android14-6.1, android15-6.6, android16-6.12 and android17-6.18. The 5.x four used to sit
+android14-6.1, android15-6.6, android16-6.12, android17-6.18-kg5 and android17-6.18-kg6. The 5.x four used to sit
 behind an option that was off by default; the guard that answers the reason for that is in
 `src/patch.c`, and keeping them out of the build only meant they were never built.
 
@@ -45,7 +45,8 @@ For environments with one DDK each, CMake and CI share `scripts/build-kmi.sh`:
 | android14-6.1 | clang-r487747c |
 | android15-6.6 | clang-r510928 |
 | android16-6.12 | clang-r536225 |
-| android17-6.18 | clang-r584948c |
+| android17-6.18-kg5 | clang-r584948c |
+| android17-6.18-kg6 | clang-r596125 |
 
 For example, run this inside the 6.1 build environment:
 

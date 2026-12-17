@@ -17,7 +17,14 @@ KOS=("$@")
 fail=0
 for ko in "${KOS[@]}"; do
   kmi=$(basename "$ko" _arm64_tosya.ko)
-  symvers="$ddk/kdir/$kmi/Module.symvers"
+  base_kmi=${kmi%-kg[0-9]*}
+  if [ -f "$ddk/kdir/$kmi/Module.symvers" ]; then
+    symvers="$ddk/kdir/$kmi/Module.symvers"
+  elif [ -n "${KDIR:-}" ] && [ -f "$KDIR/Module.symvers" ] && { [ "$(basename "$KDIR")" = "$kmi" ] || [ "$(basename "$KDIR")" = "$base_kmi" ]; }; then
+    symvers="$KDIR/Module.symvers"
+  else
+    symvers="$ddk/kdir/$base_kmi/Module.symvers"
+  fi
   if [ ! -f "$symvers" ]; then
     echo "FAIL $kmi: no $symvers"
     fail=1

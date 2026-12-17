@@ -7,19 +7,48 @@ _arch="$(uname -m)"
 [ "$_arch" = "aarch64" ] || abort "! Unsupported architecture: $_arch (arm64 only)"
 
 # 6.1.138-android14-11-g0c3559bcd85-ab14529422 -> android14-6.1
+# 6.18.32-android17-5-g0123456789ab -> android17-6.18-kg5
+# 6.18.65-android17-6-gabcdef012345 -> android17-6.18-kg6
 kmi_from_uname() {
   _r="$(uname -r)"
-  _branch="$(echo "$_r" | grep -oE 'android[0-9]+' | head -n1)"
+  _branch="$(echo "$_r" | grep -oE 'android[0-9]+' | tail -n1)"
   _ver="$(echo "$_r" | grep -oE '^[0-9]+\.[0-9]+' | head -n1)"
 
   if [ -n "$_branch" ]; then
-    echo "${_branch}-${_ver}"
+    _kmi="${_branch}-${_ver}"
+    if [ "$_kmi" = "android17-6.18" ]; then
+      _after="${_r##*"${_branch}"}"
+      _gen=""
+      case "$_after" in
+      -*)
+        _gen="${_after#-}"
+        _gen="${_gen%%-*}"
+        ;;
+      esac
+      case "$_gen" in
+      "" | *[!0-9]*)
+        _kmi="${_kmi}-kg6"
+        ;;
+      *)
+        if [ "$_gen" -lt 6 ]; then
+          _kmi="${_kmi}-kg5"
+        else
+          _kmi="${_kmi}-kg6"
+        fi
+        ;;
+      esac
+    fi
+    echo "$_kmi"
     return
   fi
 
   _cands=""
   for _c in $(ls "$MODPATH/ko" 2>/dev/null | sed 's/_arm64_tosya\.ko$//' | sort -u); do
-    [ "${_c#*-}" = "$_ver" ] && _cands="$_cands $_c"
+    case "$_c" in
+    *-"$_ver" | *-"$_ver"-*)
+      _cands="$_cands $_c"
+      ;;
+    esac
   done
   _cands="${_cands# }"
   [ "$(echo "$_cands" | wc -w)" -gt 1 ] && ui_print "! $(uname -r) fits $_cands; taking the first"
@@ -40,7 +69,7 @@ if [ -n "$SRC" ]; then
   ui_print "- Matched $(uname -r) -> ${KMI}_arm64_tosya.ko"
 else
   _want_ver="$(uname -r | grep -oE '^[0-9]+\.[0-9]+' | head -n1)"
-  for _f in "$MODPATH"/ko/*-"$_want_ver"_arm64_tosya.ko; do
+  for _f in "$MODPATH"/ko/*-"$_want_ver"_arm64_tosya.ko "$MODPATH"/ko/*-"$_want_ver"-*_arm64_tosya.ko; do
     [ -e "$_f" ] || continue
     cp -f "$_f" "$MODPATH/ko/tosya.ko.try"
     break
