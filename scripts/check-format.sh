@@ -9,8 +9,10 @@ note() {
   fail=1
 }
 
-system_path=$(command -p getconf PATH)
-export PATH="$system_path:$PATH"
+system_path=$(command -p getconf PATH 2>/dev/null || true)
+if [ -n "$system_path" ]; then
+  export PATH="$PATH:$system_path"
+fi
 
 mapfile -d '' -t tracked < <(git -c safe.directory="$PWD" ls-files -z)
 wait "$!" # mapfile alone does not report a failed git invocation.
@@ -19,15 +21,17 @@ for f in "${tracked[@]}"; do
   [[ -f $f ]] || continue # Skip gitlinks and files removed from the working tree.
   case "$f" in
   *.png | *.jpg | *.gif | *.zip | *.ko | *.apk | *.jar | *.so) continue ;;
-  *.c | *.cc | *.cpp | *.h | *.hpp) cxx+=("./$f") ;;
+  *.c | *.cc | *.cpp | *.cxx | *.h | *.hh | *.hpp | *.hxx) cxx+=("./$f") ;;
   *.sh) sh+=("./$f") ;;
   esac
   text+=("$f")
 done
 
+clang_format="${CLANG_FORMAT:-clang-format}"
 echo "clang-format: ${#cxx[@]} files"
 if ((${#cxx[@]})); then
-  "${CLANG_FORMAT:-clang-format}" --dry-run -Werror "${cxx[@]}" || note 'clang-format failed'
+  "$clang_format" --version
+  "$clang_format" --dry-run -Werror "${cxx[@]}" || note 'clang-format failed'
 fi
 
 # ---- whitespace and line endings -----------------------------------------
@@ -39,7 +43,7 @@ import sys
 from pathlib import Path
 
 
-SPACE_INDENTED = ('.sh', '.yml', '.yaml', '.prop', '.md', '.txt', '.cmake')
+SPACE_INDENTED = ('.sh', '.yml', '.yaml', '.prop', '.md', '.txt', '.cmake', '.py')
 
 
 def checks(name):

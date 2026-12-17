@@ -8,7 +8,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/ClangTidy.cmake")
+
 add_executable(uidbench uidbench.c)
+target_compile_definitions(uidbench PRIVATE _GNU_SOURCE)
+target_compile_options(uidbench PRIVATE -Wall -Wextra)
+tosya_enable_clang_tidy(uidbench C)
 
 add_library(tosya_sync_core STATIC
   tosya-sync/json.cpp
@@ -20,13 +25,17 @@ add_library(tosya_sync_core STATIC
   tosya-sync/syncer.cpp
   tosya-sync/watcher.cpp
   tosya-sync/xml_abx.cpp)
+get_filename_component(TOSYA_INCLUDE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../include" ABSOLUTE)
 target_include_directories(tosya_sync_core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/tosya-sync"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+  "${TOSYA_INCLUDE_DIR}")
 target_compile_options(tosya_sync_core PRIVATE
   -Wall -Wextra -fno-exceptions -fno-rtti)
+tosya_enable_clang_tidy(tosya_sync_core CXX)
 
 add_executable(tosya-sync tosya-sync/main.cpp)
 target_link_libraries(tosya-sync PRIVATE tosya_sync_core)
 target_compile_options(tosya-sync PRIVATE
   -Wall -Wextra -fno-exceptions -fno-rtti)
+tosya_enable_clang_tidy(tosya-sync CXX)

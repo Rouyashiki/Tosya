@@ -1,5 +1,5 @@
-# Kernel sources of the module: static analysis only. Style is the business of .clang-format, and
-# the style checks clang-tidy offers are not the kernel's.
+# Kernel sources of the module: strict static analysis. Style is the business of
+# .clang-format; C++ style checks are excluded as inapplicable to Linux kernel C.
 #
 # Disabled on purpose, each with the site that made it necessary:
 #
@@ -19,12 +19,29 @@
 #       hash_line() shifts by 32 + shift, and the layout only ever produces shift <= 28 (nlines
 #       starts at POLICY_MIN_LINES, which is 16, and doubles), which the analyzer cannot see.
 #
-# Everything else in clang-analyzer-* is on.
+#   bugprone-sizeof-expression
+#       Linux kernel READ_ONCE(), WRITE_ONCE(), rcu_dereference(), list_for_each_entry_rcu(), and
+#       for_each_thread() expand compiletime_assert(__native_word(t) || ...) with sizeof(pointer),
+#       generating false positives inside kernel headers.
+#
+FormatStyle: none
 Checks: >-
-  -*,clang-analyzer-*,
+  -*,
+  clang-analyzer-*,
   -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
   -clang-analyzer-unix.Malloc,
   -clang-analyzer-core.UndefinedBinaryOperatorResult,
-  -clang-analyzer-core.BitwiseShift
-HeaderFilterRegex: '.*/tosya/src/.*'
-WarningsAsErrors: ''
+  -clang-analyzer-core.BitwiseShift,
+  bugprone-infinite-loop,
+  bugprone-not-null-terminated-result,
+  bugprone-suspicious-memset-usage,
+  bugprone-suspicious-missing-comma,
+  bugprone-suspicious-semicolon,
+  bugprone-swapped-arguments,
+  bugprone-terminating-continue,
+  misc-misleading-bidirectional,
+  misc-misleading-identifier,
+  misc-redundant-expression,
+  readability-misleading-indentation
+HeaderFilterRegex: '(^|/)src/(include/)?[^/]+\.h$'
+WarningsAsErrors: '*'

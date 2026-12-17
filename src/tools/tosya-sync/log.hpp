@@ -14,35 +14,37 @@ namespace tosya_sync {
  */
 class Logger {
 public:
-  static constexpr std::size_t kDefaultMaxBytes = 256u * 1024u;
+    static constexpr std::size_t kDefaultMaxBytes = std::size_t{256} * 1024;
 
-  Logger() = default;
-  ~Logger();
+    Logger() = default;
+    ~Logger();
 
-  Logger(const Logger &) = delete;
-  Logger &operator=(const Logger &) = delete;
+    Logger(const Logger&) = delete;
+    Logger& operator=(const Logger&) = delete;
+    Logger(Logger&&) = delete;
+    Logger& operator=(Logger&&) = delete;
 
-  void configure(std::string log_path, bool mirror_stderr, bool verbose,
-                 std::size_t max_bytes = kDefaultMaxBytes);
+    void configure(std::string log_path, bool mirror_stderr, bool verbose,
+                   std::size_t max_bytes = kDefaultMaxBytes);
 
-  void info(std::string_view msg);
-  void warn(std::string_view msg);
-  void error(std::string_view msg);
-  void debug(std::string_view msg);
+    void info(std::string_view msg);
+    void warn(std::string_view msg);
+    void error(std::string_view msg);
+    void debug(std::string_view msg);
 
-  [[nodiscard]] bool verbose() const { return verbose_; }
+    [[nodiscard]] bool verbose() const { return verbose_; }
 
 private:
-  void write_line(std::string_view level, std::string_view msg);
-  void ensure_open();
-  void rotate_if_needed(std::size_t incoming);
+    void write_line(std::string_view level, std::string_view msg);
+    void ensure_open();
+    void rotate_if_needed(std::size_t incoming);
 
-  std::string path_;
-  int fd_ = -1;
-  std::size_t written_ = 0;
-  std::size_t max_bytes_ = kDefaultMaxBytes;
-  bool mirror_stderr_ = true;
-  bool verbose_ = false;
+    std::string path_;
+    int fd_ = -1;
+    std::size_t written_ = 0;
+    std::size_t max_bytes_ = kDefaultMaxBytes;
+    bool mirror_stderr_ = true;
+    bool verbose_ = false;
 };
 
-} // namespace tosya_sync
+}  // namespace tosya_sync

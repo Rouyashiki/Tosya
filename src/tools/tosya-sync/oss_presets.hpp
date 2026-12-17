@@ -167,21 +167,19 @@ inline constexpr std::array kxposed{
 
 /* The preset name each written-in set belongs to. */
 struct StaticPreset {
-  std::string_view name;
-  const std::string_view *packages;
-  std::size_t count;
+    std::string_view name;
+    const std::string_view* packages;
+    std::size_t count;
 };
 
 inline constexpr std::array kStatic{
-    StaticPreset{"accessibility_apps", kaccessibility_apps.data(),
-                 kaccessibility_apps.size()},
+    StaticPreset{"accessibility_apps", kaccessibility_apps.data(), kaccessibility_apps.size()},
     StaticPreset{"custom_rom", kcustom_rom.data(), kcustom_rom.size()},
     StaticPreset{"detector_apps", kdetector_apps.data(), kdetector_apps.size()},
     StaticPreset{"root_apps", kroot_apps.data(), kroot_apps.size()},
-    StaticPreset{"shizuku_dhizuku", kshizuku_dhizuku.data(),
-                 kshizuku_dhizuku.size()},
+    StaticPreset{"shizuku_dhizuku", kshizuku_dhizuku.data(), kshizuku_dhizuku.size()},
     StaticPreset{"sus_apps", ksus_apps.data(), ksus_apps.size()},
     StaticPreset{"xposed", kxposed.data(), kxposed.size()},
 };
 
-} // namespace tosya_sync::oss_presets
+}  // namespace tosya_sync::oss_presets
