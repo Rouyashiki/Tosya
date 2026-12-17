@@ -187,6 +187,9 @@ def main() -> None:
     ]
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         add_bytes(zf, "module.prop", prop_bytes, 0o644)
+        icon_path = args.module_dir / "icon.png"
+        if icon_path.is_file():
+            add_bytes(zf, "icon.png", icon_path.read_bytes(), 0o644)
         for name in scripts:
             add_bytes(zf, name, read_lf(args.module_dir / name), 0o755)
         add_bytes(zf, "bin/tosya-sync", sync_bytes, 0o755)
