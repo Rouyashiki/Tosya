@@ -29,6 +29,8 @@ void print_usage(const char* prog) {
                        "  --users-dir PATH         override /data/system/users directory\n"
                        "  --app-root PATH          override /data/app directory\n"
                        "  --state-dir PATH         directory for sync.lock\n"
+                       "  --wait-for-handoff       retry a busy lock during hot update\n"
+                       "  --boot                   discard pending updates from a previous boot\n"
                        "  --log PATH               rotating log file path (256 KiB cap)\n"
                        "  --status-prop PATH       module.prop whose description= is updated\n"
                        "  --quiet                  do not mirror log lines to stderr\n"
@@ -59,6 +61,10 @@ int main(int argc, char** argv) {
 
         if (a == "--once") {
             opts.once = true;
+        } else if (a == "--wait-for-handoff") {
+            opts.start_mode = tosya_sync::SyncOptions::StartMode::Handoff;
+        } else if (a == "--boot") {
+            opts.start_mode = tosya_sync::SyncOptions::StartMode::Boot;
         } else if (a == "--quiet") {
             opts.quiet = true;
             mirror_stderr = false;

@@ -182,6 +182,7 @@ def main() -> None:
         "post-fs-data.sh",
         "boot-completed.sh",
         "service.sh",
+        "start-sync.sh",
         "action.sh",
     ]
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:

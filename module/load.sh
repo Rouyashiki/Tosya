@@ -2,7 +2,7 @@
 # Shared loader for post-fs-data.sh, service.sh, and action.sh.
 # Supports KernelSU (ksud insmod), APatch (apd insmod), and fallback insmod.
 # tosya.ko unlinks itself from /proc/modules after init, so active state is
-# probed via Generic Netlink v9 ('tosya-sync ping') rather than lsmod.
+# probed via Generic Netlink v10 ('tosya-sync ping') rather than lsmod.
 tosya_load() {
   _moddir="$1"
   _mode="${2:-manual}"
@@ -13,11 +13,21 @@ tosya_load() {
   _ksud=""
   _loader=""
   _rc=1
+  _prc=1
 
   mkdir -p "$_moddir/state"
 
-  if [ -x "$_ctl" ] && "$_ctl" ping >/dev/null 2>&1; then
-    return 0
+  if [ -x "$_ctl" ]; then
+    "$_ctl" ping >/dev/null 2>&1
+    _prc=$?
+    if [ "$_prc" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$_prc" -eq 3 ]; then
+      echo "[load] active tosya.ko in RAM has mismatched netlink ABI; reboot required"
+      rm -f "$_guard"
+      return 1
+    fi
   fi
 
   if [ "$_mode" = "--boot-guard" ]; then
@@ -85,7 +95,7 @@ tosya_load() {
     return 0
   fi
 
-  echo "[load] tosya netlink v9 did not come up"
+  echo "[load] tosya netlink v10 did not come up"
   rm -f "$_guard"
   return 1
 }

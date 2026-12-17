@@ -10,16 +10,35 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <utility>
 
 namespace tosya_sync {
 namespace {
 
 constexpr std::size_t kMaxConfigBytes = std::size_t{16} * 1024 * 1024;
+constexpr std::string_view kApkHandoff = "apks-v1\n";
+constexpr char kIncompleteHandoff = '!';
+constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uint32_t);
+
+[[nodiscard]] bool empty_apk_table(const std::optional<kaux_status>& status) {
+    // BATCH changes the table immediately. Only END refreshes apk_inodes.
+    return status && (status->flags & KAUX_F_APKS_PENDING) == 0 && status->apk_inodes == 0;
+}
+
+// Keep the shared inode. Publish the first byte last so readers cannot
+// mistake a partial write for a PID or a complete APK snapshot.
+[[nodiscard]] bool publish_lock_data(int fd, std::span<char> data) {
+    const char first = data.front();
+    data.front() = kIncompleteHandoff;
+    return std::cmp_equal(::pwrite(fd, data.data(), data.size(), 0), data.size()) &&
+           ::ftruncate(fd, static_cast<off_t>(data.size())) == 0 && ::pwrite(fd, &first, 1, 0) == 1;
+}
 
 [[nodiscard]] std::optional<FileStamp> stat_stamp(const std::filesystem::path& p) {
     struct stat st = {};
@@ -122,48 +141,170 @@ Syncer::Syncer(SyncOptions opts, TosyaTransport& transport, Logger& log)
     : opts_(std::move(opts)), transport_(transport), log_(log) {}
 
 Syncer::~Syncer() {
+    release_instance_lock();
+}
+
+void Syncer::release_instance_lock() {
     if (lock_fd_ >= 0) {
         ::close(lock_fd_);
         lock_fd_ = -1;
     }
 }
 
-void Syncer::write_lock_state() const {
+bool Syncer::write_lock_state() const {
     if (lock_fd_ < 0)
-        return;
+        return opts_.state_dir.empty();
     char buf[64];
-    const int n = std::snprintf(buf, sizeof(buf), "%lld %llu\n", static_cast<long long>(::getpid()),
-                                static_cast<unsigned long long>(manual_seq_));
-    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(buf))
-        return;
-    (void)::ftruncate(lock_fd_, 0);
-    (void)::pwrite(lock_fd_, buf, static_cast<std::size_t>(n), 0);
+    const int n =
+        std::snprintf(buf, sizeof(buf), "%lld %llu apks-v1\n", static_cast<long long>(::getpid()),
+                      static_cast<unsigned long long>(manual_seq_));
+    if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf) &&
+        publish_lock_data(lock_fd_, std::span(buf).first(static_cast<std::size_t>(n))))
+        return true;
+    log_.warn("cannot publish sync.lock PID, reboot required");
+    return false;
 }
 
-bool Syncer::acquire_instance_lock() {
-    if (opts_.state_dir.empty())
+// Both installations share the locked inode across the directory swap. Replace
+// the PID line only on a pending handoff, before releasing the exclusive lock.
+bool Syncer::save_apk_handoff(bool complete) const {
+    std::error_code ec;
+    if (lock_fd_ < 0 || !std::filesystem::is_regular_file(opts_.state_dir / "previous-sync", ec))
         return true;
+
+    if (!complete) {
+        if (::pwrite(lock_fd_, &kIncompleteHandoff, 1, 0) != 1)
+            log_.warn("cannot invalidate pending APK records");
+        log_.warn("cannot transfer an incomplete APK table, reboot required");
+        return false;
+    }
+
+    std::string data(kApkHandoff);
+    const auto count = static_cast<std::uint32_t>(published_apks_.size());
+    data.reserve(kHandoffHeaderBytes + (published_apks_.size() * sizeof(kaux_apk_rec)));
+    data.append(reinterpret_cast<const char*>(&count), sizeof(count));
+    for (const auto& [id, pub] : published_apks_) {
+        // An ADD may have landed even if its confirmation was lost. Retrying
+        // it is idempotent. Only carry forward a DEL that was already pending.
+        const kaux_apk_rec rec{.ino = id.second,
+                               .op = pub.phase == ApkPhase::Dropping ? KAUX_OP_DEL : KAUX_OP_ADD,
+                               .uid = pub.entry.uid,
+                               .dev = id.first,
+                               .pad = 0};
+        data.append(reinterpret_cast<const char*>(&rec), sizeof(rec));
+    }
+    if (publish_lock_data(lock_fd_, data))
+        return true;
+    log_.warn("cannot transfer APK records, reboot required");
+    return false;
+}
+
+bool Syncer::restore_apk_handoff() {
+    struct stat st{};
+    if (::fstat(lock_fd_, &st) != 0 || st.st_size < 0 ||
+        std::cmp_greater(st.st_size,
+                         kHandoffHeaderBytes + (NetlinkClient::kMaxApks * sizeof(kaux_apk_rec))))
+        return false;
+    std::string data(static_cast<std::size_t>(st.st_size), '\0');
+    if (!std::cmp_equal(::pread(lock_fd_, data.data(), data.size(), 0), data.size()))
+        return false;
+    // A standalone --once can populate the kernel before a handoff is
+    // requested and leave no snapshot. Check the table while holding the lock.
+    if (data.empty()) {
+        std::string marker;
+        if (!read_text_file(opts_.state_dir / "previous-sync", marker) ||
+            !marker.ends_with(" idle\n"))
+            return false;
+        return empty_apk_table(transport_.status());
+    }
+    if (data.size() < kHandoffHeaderBytes || !data.starts_with(kApkHandoff))
+        return false;
+    std::uint32_t count = 0;
+    std::memcpy(&count, data.data() + kApkHandoff.size(), sizeof(count));
+    if (data.size() - kHandoffHeaderBytes != count * sizeof(kaux_apk_rec))
+        return false;
+    for (std::size_t pos = kHandoffHeaderBytes; pos < data.size(); pos += sizeof(kaux_apk_rec)) {
+        kaux_apk_rec rec{};
+        std::memcpy(&rec, data.data() + pos, sizeof(rec));
+        if (rec.pad != 0 || rec.op > KAUX_OP_MAX)
+            return false;
+        const ApkEntry entry{.ino = rec.ino, .uid = rec.uid, .dev = rec.dev};
+        const auto phase = rec.op == KAUX_OP_DEL ? ApkPhase::Dropping : ApkPhase::Restored;
+        published_apks_.emplace(ApkId{rec.dev, rec.ino}, PublishedApk{entry, phase});
+    }
+    return true;
+}
+
+Syncer::LockResult Syncer::acquire_instance_lock(LockMode mode) {
+    if (opts_.state_dir.empty())
+        return LockResult::Ready;
     std::error_code ec;
     std::filesystem::create_directories(opts_.state_dir, ec);
     const auto lock_path = opts_.state_dir / "sync.lock";
+    const auto handoff_path = opts_.state_dir / "previous-sync";
     lock_fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (lock_fd_ < 0) {
         log_.warn("cannot open lock file " + lock_path.string() + ": " + std::strerror(errno));
-        return true;
+        return LockResult::Failed;
     }
-    if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+    const auto deadline = std::chrono::steady_clock::now() + opts_.handoff_timeout;
+    while (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EINTR)
+            continue;
+        if (errno != EWOULDBLOCK) {
+            log_.warn("cannot lock " + lock_path.string() + ": " + std::strerror(errno));
+            return LockResult::Failed;
+        }
+        if (mode == LockMode::Once)
+            return LockResult::Duplicate;
+        // A standalone --once can win the race after start-sync.sh probes the lock.
+        // Only the designated launcher waits. Action can see a marker left until reboot.
+        if (opts_.start_mode != SyncOptions::StartMode::Normal &&
+            std::filesystem::is_regular_file(handoff_path, ec)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                log_.warn("timed out waiting for sync.lock during handoff, reboot required");
+                return LockResult::Failed;
+            }
+            ::usleep(100000);
+            continue;
+        }
         const std::string msg =
             "another tosya-sync instance is already running (" + lock_path.string() + ")";
         if (opts_.quiet)
             log_.debug(msg);
         else
             log_.warn(msg);
-        ::close(lock_fd_);
-        lock_fd_ = -1;
-        return false;
+        return LockResult::Duplicate;
     }
-    write_lock_state();
-    return true;
+    // Action may have opened the shared inode before the directory swap.
+    // Decide whether to consume a snapshot only after acquiring the lock.
+    if (!std::filesystem::is_regular_file(handoff_path, ec)) {
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            log_.warn("cannot check handoff marker: " + ec.message());
+            return LockResult::Failed;
+        }
+        return LockResult::Ready;
+    }
+    if (mode == LockMode::Daemon) {
+        if (opts_.start_mode == SyncOptions::StartMode::Boot)
+            return LockResult::Handoff;
+        // A delayed Action may still be executing the retired binary. Leave
+        // both the marker and snapshot for the daemon installed by the swap.
+        const auto installed = opts_.state_dir / "../bin/tosya-sync";
+        if (!std::filesystem::equivalent("/proc/self/exe", installed, ec)) {
+            if (ec) {
+                log_.warn("cannot verify installed sync daemon: " + ec.message());
+                return LockResult::Failed;
+            }
+            log_.debug("leaving pending handoff for the installed sync daemon");
+            return LockResult::Duplicate;
+        }
+    }
+    if (!restore_apk_handoff()) {
+        log_.warn("cannot read pending APK records, reboot required");
+        return LockResult::Failed;
+    }
+    return LockResult::Handoff;
 }
 
 bool Syncer::refresh_packages(bool& changed_out) {
@@ -260,7 +401,11 @@ std::optional<RuleSet> Syncer::load_rules_if_changed(const std::filesystem::path
 }
 
 bool Syncer::sync_now(std::string_view reason, bool force_refresh) {
-    auto st_before = transport_.status();
+    return sync_now(reason, force_refresh, transport_.status());
+}
+
+bool Syncer::sync_now(std::string_view reason, bool force_refresh,
+                      const std::optional<kaux_status>& st_before) {
     if (!st_before) {
         const int error = transport_.last_errno();
         const auto state =
@@ -505,7 +650,8 @@ bool Syncer::sync_apks() {
     std::vector<ApkEntry> adds;
     for (const auto& [id, entry] : desired) {
         const auto have = published_apks_.find(id);
-        if (have == published_apks_.end() || have->second.phase == ApkPhase::Adding)
+        if (have == published_apks_.end() || have->second.phase == ApkPhase::Adding ||
+            have->second.phase == ApkPhase::Restored)
             adds.push_back(entry);
     }
 
@@ -673,51 +819,76 @@ void Syncer::update_status_prop(const std::string& desc) {
 }
 
 int Syncer::run_once() {
-    if (!opts_.state_dir.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(opts_.state_dir, ec);
-        const auto lock_path = opts_.state_dir / "sync.lock";
-        const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-            if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
-                lock_fd_ = fd;
-            } else {
-                pid_t pid = 0;
-                std::uint64_t before_seq = 0;
-                if (read_lock_state(fd, pid, before_seq) && pid != ::getpid() &&
-                    ::kill(pid, SIGUSR1) == 0) {
-                    bool done = false;
-                    for (int i = 0; i < 100; ++i) {
-                        ::usleep(50000);
-                        pid_t cur_pid = 0;
-                        std::uint64_t cur_seq = before_seq;
-                        if (read_lock_state(fd, cur_pid, cur_seq) && cur_seq != before_seq) {
-                            done = true;
-                            break;
-                        }
-                        if (::kill(pid, 0) != 0)
-                            break;
-                    }
-                    ::close(fd);
-                    std::printf("tosya-sync: signaled running daemon (pid=%lld)%s\n",
-                                static_cast<long long>(pid), done ? " -- sync completed" : "");
-                    return 0;
-                }
-                ::close(fd);
+    const auto lock = acquire_instance_lock(LockMode::Once);
+    if (lock == LockResult::Failed)
+        return 1;
+    if (lock == LockResult::Duplicate) {
+        // The owner may clear previous-sync while publishing its PID. Only
+        // the lock, never the absence of the marker, permits a direct sync.
+        pid_t pid = 0;
+        std::uint64_t before_seq = 0;
+        if (!read_lock_state(lock_fd_, pid, before_seq) || pid == ::getpid() ||
+            ::kill(pid, SIGUSR1) != 0) {
+            log_.warn("sync.lock is busy and cannot forward the sync request");
+            return 1;
+        }
+        bool done = false;
+        for (int i = 0; i < 100; ++i) {
+            ::usleep(50000);
+            pid_t cur_pid = 0;
+            std::uint64_t cur_seq = before_seq;
+            if (read_lock_state(lock_fd_, cur_pid, cur_seq) && cur_seq != before_seq) {
+                done = true;
+                break;
             }
+            if (::kill(pid, 0) != 0)
+                break;
+        }
+        std::printf("tosya-sync: signaled running daemon (pid=%lld)%s\n",
+                    static_cast<long long>(pid), done ? " -- sync completed" : "");
+        return 0;
+    }
+    if (lock == LockResult::Handoff) {
+        // Invalidate before the first kernel change. An empty lock could be
+        // accepted as idle, so leave an explicitly incomplete snapshot.
+        if (::pwrite(lock_fd_, &kIncompleteHandoff, 1, 0) != 1) {
+            log_.warn("cannot invalidate pending APK records");
+            return 1;
         }
     }
-    return sync_now("once", true) ? 0 : 1;
+    // The directory swap can publish previous-sync while this sync is in
+    // progress. Without a restored snapshot we only know our own additions.
+    const auto initial = transport_.status();
+    const bool complete = lock == LockResult::Handoff || empty_apk_table(initial);
+    const bool synced = sync_now("once", true, initial);
+    return save_apk_handoff(complete) && synced ? 0 : 1;
 }
 
 int Syncer::run_daemon() {
-    if (!acquire_instance_lock())
-        return opts_.quiet ? 0 : 1;
+    const auto lock = acquire_instance_lock(LockMode::Daemon);
+    if (lock == LockResult::Duplicate || lock == LockResult::Failed) {
+        release_instance_lock();
+        return lock == LockResult::Duplicate && opts_.quiet ? 0 : 1;
+    }
 
     Watcher watcher;
     if (!watcher.open(opts_.config_override, opts_.packages_xml, opts_.users_dir, opts_.app_root,
-                      log_))
+                      log_)) {
+        release_instance_lock();
         return 1;
+    }
+
+    // Only a daemon with a published PID can accept forwarded syncs or retire.
+    if (!write_lock_state()) {
+        release_instance_lock();
+        return 1;
+    }
+    if (lock == LockResult::Handoff) {
+        const auto marker = opts_.state_dir / "previous-sync";
+        if (::unlink(marker.c_str()) != 0 && errno != ENOENT)
+            log_.warn("cannot clear handoff marker " + marker.string() + ": " +
+                      std::strerror(errno));
+    }
 
     if (sync_now("startup", false))
         watcher.clear_retry();
@@ -729,6 +900,11 @@ int Syncer::run_daemon() {
         if (!ev)
             return 1;
         if (ev->kind == WatchEvent::Kind::Shutdown) {
+            if (!save_apk_handoff()) {
+                if (!write_lock_state())
+                    return 1;
+                continue;
+            }
             log_.info("received termination signal; exiting cleanly");
             return 0;
         }
@@ -754,7 +930,8 @@ int Syncer::run_daemon() {
         case WatchEvent::Kind::ManualSync:
             ok = sync_now("manual", true);
             ++manual_seq_;
-            write_lock_state();
+            if (!write_lock_state())
+                return 1;
             break;
         case WatchEvent::Kind::Shutdown:
             return 0;
@@ -783,7 +960,7 @@ int Syncer::cmd_status() {
         return 1;
     }
     std::printf("tosya status (abi=v%u):\n", st->version);
-    std::printf("  flags:       0x%02x [%s%s%s%s%s%s%s%s]\n", st->flags,
+    std::printf("  flags:       0x%02x [%s%s%s%s%s%s%s%s%s]\n", st->flags,
                 (st->flags & KAUX_F_FIND_USER) ? "FIND_USER " : "",
                 (st->flags & KAUX_F_COMMIT_CREDS) ? "COMMIT_CREDS " : "",
                 (st->flags & KAUX_F_LOOKUP_FAST) ? "LOOKUP_FAST " : "",
@@ -791,6 +968,7 @@ int Syncer::cmd_status() {
                 (st->flags & KAUX_F_UNLOCK_INODE) ? "UNLOCK_INODE " : "",
                 (st->flags & KAUX_F_EVICT) ? "EVICT " : "",
                 (st->flags & KAUX_F_APKS) ? "APKS " : "",
+                (st->flags & KAUX_F_APKS_PENDING) ? "APKS_PENDING " : "",
                 (st->flags & KAUX_F_HIDDEN) ? "HIDDEN" : "");
     std::printf("  dir hiding:  guards=%u names=%u failed=%u updates=%u\n", st->hidden_guards,
                 st->hidden_names, st->hidden_failed, st->names_updates);

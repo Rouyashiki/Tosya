@@ -122,16 +122,65 @@ if [ -d /data/adb/modules/hma-uidfake ] && [ ! -f /data/adb/modules/hma-uidfake/
   ui_print "! Note: legacy hma-uidfake is still enabled; disable it before rebooting."
 fi
 
-if [ -x "$MODPATH/bin/tosya-sync" ] && "$MODPATH/bin/tosya-sync" ping >/dev/null 2>&1; then
+# KernelSU can still fall back to a reboot after customize.sh returns. Keep
+# the live daemon running and preserve its flock across the directory swap.
+prepare_sync_update() {
+  _live=/data/adb/modules/tosya
+  _lock="$_live/state/sync.lock"
+  [ "${KSU_HAS_HOT_INSTALL:-}" = true ] || return 1
+  # Test the callback's exact flock operation on an uncontended staged file.
+  flock -n 9 9< "$MODPATH/bin/tosya-sync" 2>/dev/null || return 1
+  [ ! -L "$_lock" ] || return 1
+  if [ ! -e "$_lock" ]; then
+    (umask 077; : >> "$_lock") || return 1
+  fi
+  # A running pre-handoff daemon only writes PID and sequence number.
+  # The callback checks again after the swap in case the PID was being rewritten.
+  if [ -f "$_lock" ] && read -r _pid _seq _protocol < "$_lock"; then
+    case "$_pid" in
+      "" | *[!0-9]*) ;;
+      *) [ "$_protocol" = apks-v1 ] || return 1 ;;
+    esac
+  fi
+  [ -f "$_lock" ] || return 1
+  # A free, empty lock allows the replacement to check for an empty kernel
+  # table. A daemon rewriting its PID can briefly leave an empty locked file.
+  _idle=
+  if { flock -n 9 && [ "$(stat -Lc %s /proc/self/fd/9)" = 0 ]; } 9< "$_lock"; then
+    _idle=" idle"
+  fi
+  ln "$_lock" "$MODPATH/state/sync.lock" &&
+    stat -c "%d:%i$_idle" "$_live/bin/tosya-sync" > "$MODPATH/state/previous-sync"
+}
+
+_ping_rc=1
+if [ -x "$MODPATH/bin/tosya-sync" ]; then
+  _ping_rc=0
+  "$MODPATH/bin/tosya-sync" ping >/dev/null 2>&1 || _ping_rc=$?
+fi
+
+# After an interrupted swap the live executable may differ from the lock
+# holder. Preserve the original handoff even if the new ping failed.
+if [ "$_mgr" = "KernelSU" ] && [ -e /data/adb/modules/tosya/state/previous-sync ]; then
+  ui_print "! Previous sync update is still pending. Please REBOOT to apply this update."
+elif [ "$_ping_rc" -eq 0 ]; then
   if [ "$_mgr" = "KernelSU" ] && [ -f "$MODPATH/ko/tosya.ko" ] && \
      [ -f "/data/adb/modules/tosya/ko/tosya.ko" ] && \
      cmp -s "$MODPATH/ko/tosya.ko" "/data/adb/modules/tosya/ko/tosya.ko"; then
-    MODULE_HOT_INSTALL_REQUEST=true
-    ui_print "- Kernel tosya.ko unchanged; hot-updating userspace sync daemon."
+    if prepare_sync_update; then
+      MODULE_HOT_INSTALL_REQUEST=true
+      MODULE_HOT_RUN_SCRIPT=start-sync.sh
+      ui_print "- Kernel tosya.ko unchanged; requesting a hot update of the sync daemon."
+    else
+      ui_print "! Hot update unavailable. Please REBOOT to use the new sync daemon."
+    fi
   else
     ui_print "! Existing tosya kernel module is active in RAM."
     ui_print "! Please REBOOT once so the newly flashed tosya.ko replaces it."
   fi
+elif [ "$_ping_rc" -eq 3 ]; then
+  ui_print "! Older tosya kernel module is active in RAM (ABI mismatch)."
+  ui_print "! Please REBOOT once so the newly flashed tosya.ko replaces it."
 elif [ "$_mgr" = "KernelSU" ]; then
   MODULE_HOT_INSTALL_REQUEST=true
   ui_print "- Reboot to auto-load at post-fs-data (protected by 1-boot crash guard),"

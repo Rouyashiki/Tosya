@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -19,6 +20,7 @@
 namespace tosya_sync {
 
 struct SyncOptions {
+    enum class StartMode : std::uint8_t { Normal, Handoff, Boot };
     std::filesystem::path config_override;
     std::filesystem::path packages_xml = kDefaultPackagesXml;
     std::filesystem::path users_dir = kDefaultUsersDir;
@@ -27,6 +29,8 @@ struct SyncOptions {
     std::filesystem::path log_path;
     std::filesystem::path status_prop_path;
     bool once = false;
+    StartMode start_mode = StartMode::Normal;
+    std::chrono::milliseconds handoff_timeout = std::chrono::seconds{30};
     bool quiet = false;
     bool verbose = false;
 };
@@ -50,7 +54,6 @@ public:
     Syncer(Syncer&&) = delete;
     Syncer& operator=(Syncer&&) = delete;
 
-    [[nodiscard]] bool acquire_instance_lock();
     [[nodiscard]] bool sync_now(std::string_view reason, bool force_refresh = false);
     [[nodiscard]] bool handle_app_dirs(const std::vector<std::string>& dirs);
     [[nodiscard]] int run_once();
@@ -61,19 +64,27 @@ public:
     [[nodiscard]] int cmd_status();
 
 private:
+    enum class LockMode : std::uint8_t { Daemon, Once };
+    enum class LockResult : std::uint8_t { Ready, Handoff, Duplicate, Failed };
     enum class Connection : std::uint8_t { Reachable, Unreachable, AbiMismatch };
     using ApkId = std::pair<std::uint32_t, std::uint64_t>;
-    enum class ApkPhase : std::uint8_t { Confirmed, Adding, Dropping };
+    enum class ApkPhase : std::uint8_t { Confirmed, Adding, Dropping, Restored };
     struct PublishedApk {
         ApkEntry entry;
         ApkPhase phase = ApkPhase::Adding;
     };
 
+    [[nodiscard]] LockResult acquire_instance_lock(LockMode mode);
+    void release_instance_lock();
     [[nodiscard]] bool refresh_packages(bool& changed_out);
     [[nodiscard]] std::optional<RuleSet> load_rules_if_changed(
         const std::filesystem::path& cfg_path, Tool hint, bool& changed_out);
+    [[nodiscard]] bool sync_now(std::string_view reason, bool force_refresh,
+                                const std::optional<kaux_status>& st_before);
     [[nodiscard]] bool sync_apks();
-    void write_lock_state() const;
+    [[nodiscard]] bool save_apk_handoff(bool complete = true) const;
+    [[nodiscard]] bool restore_apk_handoff();
+    [[nodiscard]] bool write_lock_state() const;
     void update_status_prop(const std::string& desc);
     [[nodiscard]] std::string format_active_summary(const kaux_status& st) const;
 

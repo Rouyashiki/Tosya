@@ -39,3 +39,11 @@ target_link_libraries(tosya-sync PRIVATE tosya_sync_core)
 target_compile_options(tosya-sync PRIVATE
   -Wall -Wextra -fno-exceptions -fno-rtti)
 tosya_enable_clang_tidy(tosya-sync CXX)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(syncer_test EXCLUDE_FROM_ALL tests/syncer_test.cpp)
+  target_link_libraries(syncer_test PRIVATE tosya_sync_core)
+  target_link_options(syncer_test PRIVATE
+    "LINKER:--wrap=flock,--wrap=pread,--wrap=pwrite,--wrap=ftruncate")
+  target_compile_options(syncer_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+endif()

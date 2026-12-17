@@ -5,17 +5,7 @@ mkdir -p "$MODDIR/state"
 . "$MODDIR/load.sh"
 
 tosya_load "$MODDIR" manual >>"$MODDIR/state/sync.log" 2>&1
-
-if [ -x "$MODDIR/bin/tosya-sync" ]; then
-  (
-    trap '' HUP
-    exec "$MODDIR/bin/tosya-sync" \
-      --quiet \
-      --state-dir "$MODDIR/state" \
-      --log "$MODDIR/state/sync.log" \
-      --status-prop "$MODDIR/module.prop"
-  ) </dev/null >/dev/null 2>&1 &
-fi
+sh "$MODDIR/start-sync.sh" --boot
 
 # Fallback crash-guard cleanup for root managers without boot-completed.sh.
 (
