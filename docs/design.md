@@ -8,13 +8,20 @@ One file per mechanism, so that what can be swapped is a swap of a file and not 
 callsite.c        unified ARM64 callsite BL hook engine: single-pass .text scan,
                   shared RO/X near-island veneers, and batch stop_machine publication
 inline_alloc.c    private near-island page allocation and RW/NX to RO/X sealing
-hooks.c           all five callsite BL handlers (find_user, commit_creds, lookup_fast,
-                  unlock_new_inode, evict) and nameidata offset discovery
+a64_scan.c        abstract interpreter for recovering struct nameidata offsets from lookup_fast
+hooks.c           callsite BL handlers and install/fallback orchestration
+hooks_asm.S       zero-stack, zero-PAC ARM64 fast-path stubs with asm-offsets
 patch.c           kallsyms resolution, safe text reads, and atomic batch instruction patching
-inode_hook.c      the apk side: registered application APKs have ->open replaced
-dir_hook.c        protected data directories: a per-inode i_op copy whose ->lookup hides a name
-tag.c status.c    the identity record, and what the module reports about itself
-policy.c          the rules, and the query the hooks ask
+inode_hook.c      per-file file_operations shadow open for naming isolated children
+inode_index.c     RCU-published two-bucket cuckoo index for tracked (dev, ino) pairs
+dir_mask.c        name hashing, synthetic mask generation, and generational mask pool
+dir_index.c       per-parent single-cacheline 3-way bucket index
+dir_guard.c       VFS i_op guards, lookup masking, write/rename guards, and publication
+dir_hook.c        parent directory registration, per-boot 128-bit random seed, and cgroup uid_<n>
+policy.c          hot-path UID hiding query and RCU snapshot lifecycle
+policy_build.c    caller rule-group folding and target-line layout builder
+tag.c status.c    per-task birth identity tags and module status reporting
+netlink.c         privileged Generic Netlink v10 BEGIN/BATCH/END control plane
 ```
 
 ## Unified callsite BL hook
@@ -25,17 +32,20 @@ kernel text (`[_stext, _etext)`) that target the hooked symbol.
 | target | role |
 | --- | --- |
 | `find_user` | UID existence queries (`getpriority`, `setpriority`, `ioprio_get`, `ioprio_set`) |
-| `commit_creds` | identity birth tracking when a process commits new credentials |
-| `lookup_fast` | fast dcache walk masking for hidden package data directories |
-| `unlock_new_inode` | shadow newly instantiated APK/lib inodes before unlock |
-| `evict` | reclaim shadow records when inodes are evicted |
+| `commit_creds` | identity birth tracking when credential setters commit new credentials |
+| `lookup_fast` / `__d_lookup_rcu` | fast dcache walk masking for hidden package data directories |
+| `d_lookup` / `__d_lookup` | dcache lookup masking on create/unlink/mkdir/O_CREAT paths |
+| `d_alloc_parallel` | in-lookup dentry masking on cold miss paths |
+| `security_inode_rename` | cross-directory rename write guard for protected parents |
+| `unlock_new_inode` | shadow newly instantiated APK/lib inodes and rebind dormant directory guards |
+| `evict` / `android_vh_evict` | reclaim shadow and directory guard records on inode eviction |
 
 The original function bodies are never modified or relocated: no displaced-prefix trampoline,
 no PAC/BTI prologue re-signing, no syscall table patching, and no LSM hook list patching.
 Each handler calls the native function directly through a `__nocfi` wrapper using its resolved
 raw symbol address.
 
-If any call site cannot reach its handler within ARM64's ±128 MiB `BL` range, a single shared
+If any call site cannot reach its handler within ARM64's +/-128 MiB `BL` range, a single shared
 near-island page (allocated RW/NX outside the kernel image and sealed RO/X before publication)
 holds 16-byte `LDR x16, #8; BR x16; .quad target` veneers. `BR x16` preserves `LR`, `SP`,
 arguments, `NZCV`, and Shadow Call Stack (`x18`), and lands on `BTI c` / `PAC*SP`. All
@@ -54,248 +64,172 @@ setpriority / ioprio_set         -> -ESRCH when the request reaches USER lookup
 ```
 
 The USER branches of `getpriority`, `setpriority`, `ioprio_get`, and `ioprio_set` use `find_user()`
-to look up an existing `user_struct`. The inline hook first calls `policy_query`, then selects either
-the requested UID or its policy replacement and calls the native lookup through the trampoline.
-Hidden targets normally take a native miss without first acquiring the hidden user's reference.
-An absent UID also reaches `policy_query`, closing a pending identity window on this path.
+to look up an existing `user_struct`. The fast-path stub in `hooks_asm.S` bypasses RCU for
+unruled callers, targets below `10000`, and root (`fsuid == 0`). For ruled callers (and pending
+isolated children when wildcard rules are active), `tosya_find_user_ruled()` queries the
+RCU-published policy snapshot and selects either the original UID or `uid | POLICY_UID_MASK_BIT`
+(bit 30) via `csel`. Because bit 30 lies above `2 * UIDHASH_BITS` for every Linux UID hash table,
+the masked UID hashes into the target's own bucket without needing a replacement pool or runtime
+hash probing, while never matching a real UID or `INVALID_UID`. If the native lookup still returns
+an object when masked, the hook releases it via `free_uid()` and returns `NULL`.
 
-Replacement UIDs are computed at policy-apply time, one per target, from an unassigned range and
-*into the target's own hash bucket*: for the additive hash every supported kernel uses, the bucket
-inverts in closed form -- a uid's low bits are free, which makes the value four instructions -- so a
-hidden lookup walks exactly the chain the target's own lookup would, with no search and no probe. A
-kernel whose hash is a different form is recognised and warned about rather than modelled, and its
-targets are still hidden from the same window, because hiding wins over sharing a bucket. If a replacement becomes live later, the hook releases
-that unrelated result and returns `NULL`; it never returns the replacement user's object. This guard
-adds work on a collision. Hash detection, bucket contents, cache state, and contention still affect
-latency, so neither equal cost nor timing indistinguishability is guaranteed.
-
-### What that measures
-
-On a device (`uidbench`, paired sampling, 35280 samples per class) the hidden-against-absent
-difference lands at +0.3 to +4.0 ns across runs, while two uids that do not exist differ from each
-other by 8 to 25 ns, so the ratio the tool prints stays between 0.04 and 0.28 -- below one, which is
-its criterion for the hook hiding inside the natural uid-to-uid spread. The control class (the same
-hidden uid measured twice) is the same size as the signal, so the part attributable to hiding is
-inside the harness's own noise. Absolute values drift by tens of percent between runs -- the same
-class has read 187, 210 and 287 ns on one device -- which is why only the paired numbers are
-compared.
-
-Without a device the work is counted instead (callgrind): a hidden lookup and an *unhidden* lookup in
-the same bucket execute the same instruction sequence with identical counts -- instructions, data
-reads and writes, L1 misses, branch outcomes. Against a uid whose bucket is empty the residue is one
-walk of one entry: six instructions, one extra read, no extra cache line, no extra mispredict.
-
-Three points separate the hook from the lookup it wraps, and they need the same device state to be
-comparable: boot without the module, boot with `uid_tier=tables`, and boot normally. The second and
-third differ by the inline layer alone -- both call the kernel's own `find_user()` -- and the third
-against the first is what the wrapping costs in total.
-
-PROCESS/PGRP paths avoid the new hook. Self/zero targets and some invalid ioprio requests can also
-bypass `find_user`, so pending-window closure is not identical to observing every syscall invocation.
-Other kernel callers of `find_user` do enter the policy hook; this implementation has no caller
-whitelist. There is no permanent kprobe or syscall tracepoint on these paths. Symbol resolution uses
-temporary initialization probes, which are immediately unregistered.
-
-The table fallback instead substitutes the UID argument in its wrapper before calling the original
-syscall. Both mechanisms use the birth tag for caller identity. The inline mechanism receives an
-ordinary `kuid_t` argument and leaves the syscall's `pt_regs` untouched.
-
-A slot is patched only when the value in it is one this module resolved: the entry's own symbol, the
-64-bit implementation, the compat wrapper under either of its names, in both the plain and the
-jump-table spelling. The number a syscall has is a hint for the first comparison, never the thing
-that decides -- a wrong number would otherwise be a hook on someone else's syscall, which is what a
-32-bit getpriority used to be before this was a comparison.
+Callers with identical hidden target sets are folded into shared group IDs (`cid[app]`). When at
+most 64 distinct rule groups exist, each target slot uses `struct uid_pair64` with an inline
+64-bit group mask; otherwise caller masks are interned in `mask_pool`.
 
 ## Hiding a package's data directories
 
-A hidden package's name is a directory under the trees that name it: `/data/user/<u>/<pkg>`,
-`/data/data/<pkg>` (the same inode as `/data/user/0/<pkg>`), and `/data/user_de/<u>/<pkg>`. The
-parent inodes are resolved at load, on `KAUX_CMD_REFRESH`, and at the end of every names stream -- a
-module loaded before `/data` was complete registered only what existed then, which is why the refresh
-sits in the set's path. Each parent gets a private copy of its `inode_operations` with only
-`->lookup` replaced; the shared const table is never written, and an inode that is not a protected
-parent keeps the table it had.
+A hidden package's name is a directory under `/data/user/<u>/<pkg>`, `/data/data/<pkg>` (sharing
+an inode with `/data/user/0/<pkg>`), `/data/user_de/<u>/<pkg>`, and cgroup UID directories under
+`/sys/fs/cgroup/apps/uid_<n>` and `/sys/fs/cgroup/system/uid_<n>` (derived automatically from the
+active UID policy pairs). Protected parent inodes are resolved at load, on `KAUX_CMD_REFRESH`, and
+at the end of every names stream. Each protected parent receives an embedded per-parent copy of
+`inode_operations` inside `g_dir_pool` (offset 0) so hot-path checks identify protected parents
+with a single address-range test, with no long-term `igrab()`/`dget()` pin and automatic
+dormant/rebind handling across `evict` and `unlock_new_inode`.
 
-The question the walk asks is about one dentry name, and the answer depends on who is asking, while
-the dcache is shared. So the answer is decided before the dcache is consulted: one inline hook on
-`lookup_fast(struct nameidata *)` reads the caller's app id from the birth tag, probes the published
-set a fixed number of pair slots -- the same run for every name, the caller's own slots and the
-wildcard's -- and then, with conditional selects and no branch on the answer, puts the entry's stored
-mask bytes and the hash the set published in place of the asked name, or leaves both alone. Nothing is
-allocated, no lock is taken, and the mask is not built in the walk: it is generated once when the set is
-published, keeps the length of the name it stands for, and is kept beside the name in the arena.
-
-A name hidden from somebody is then looked up, cached, and answered as a name nobody has: the
-filesystem is asked about the mask, finds nothing, and leaves the negative entry it leaves for any absent
-name, so the second walk is answered from the cache. That is the point of the mask: the hidden name and
-the absent name take the same path through the kernel and cost the caller the same. When the entry a
-lookup is about is already a stored mask, the replaced `->lookup` hashes it and returns without asking
-the filesystem at all; that branch exists for a walk that reached the slow path before the fast one could
-answer.
-
-Names are sent by `KAUX_KIND_NAMES`: a complete set of `ADD` records keyed by the caller's app uid,
-replaced whole at END. The published set is never written after it is handed over; a replacement is built
-on the side and published with one store, and the set it replaces is kept, not freed, because a walk that
-is past the fast hook can still hold a pointer into its mask bytes. The read side of `g_dir_sem` spans
-one lookup and the write side spans a set change, so a lookup never sees a set that is half applied.
-
-Two limits are worth stating. `inode_operations` has no owner the VFS could take a reference on, so the
-first protected parent pins the module and an armed module does not unload (it is already removed from the
-module list). And a walk that had already read the old `->lookup` at the moment a parent was being
-registered can still cache one entry after the registration's invalidation pass; the name is dropped again
-at the next set change, and a user's directories are normally created and cached before the stream that
-protects them arrives.
+At module initialization (`tosya_dir_init()`), the kernel generates a per-boot 128-bit random seed
+via `get_random_bytes()` to derive synthetic mask names (`~...` / `uid_~...`, syntactically
+disjoint from valid Android package names and cgroup `uid_<digits>`) and 64-bit fingerprints for
+each parent's single-cacheline 3-way bucket index (`dir_index.c`). When a ruled caller walks a
+hidden name, the lookup hook substitutes the precomputed mask and VFS hash before dcache
+consultation so hidden and absent names take the same negative-dentry path.
 
 ## Naming an isolated child
 
 An isolated process gets its uid at birth and nothing else says which app it came from:
 
-1. **Birth.** The preferred hook wraps `cap_task_fix_setuid`, which receives both old and proposed
-   credentials, including calls originating from 32-bit userspace. After the original callback
-   succeeds, the hook records eligible identity transitions. This is before `commit_creds`; another
-   LSM can still reject the change later. When the framework gives an app uid to a
-   fresh process, or `app_zygote` gives an isolated uid to one, the app id goes into bits 40..53 of
-   `thread_info.flags` (zero = untagged) and an isolated child also gets a pending bit above that
-   field. A task that is named already is left alone: its name came from the one transition that
-   gave it its identity.
-2. **Fallbacks.** If inline installation is refused in auto mode, the LSM pointer/static-call tier
-   is tried, then wrappers around the id setters. The LSM fallback also sees proposed credentials
-   before the commit; setter wrappers sample the two ends of the syscall. Status identifies which
-   mechanism installed. Neither callback-based tier is a post-commit notification.
-3. **The first file of its code it opens.** The pending bit says a child is waiting. Registered
-   application APKs have their `->open` replaced with a copy of the inode's
-   `file_operations` that differs in that one member, and the record behind the copy is the app id:
-   the first open of that file names the whole thread group, with no lookup and no walk. The inode is
-   held while its fields are read and only for that -- a path resolves to a dentry, not to a committed
-   inode, and the package manager frees the one it is replacing while the helper is still sending the
-   new one. Nothing is stored about the inode: a record keeps the numbers it was made for and the
-   table to put back, is never handed to another file, and carries this module as the owner of its
-   table -- so an open file keeps the module loaded and the table cannot be given back while one is
-   still using it. At unload each file is found again from the path it was registered with. The app
-   id is taken from inside the uid (`uid % 100000`), because a user id is the high part of it: read
-   as a whole number, an app of a secondary user looks like an isolated uid and would never be named.
-4. **Before the module loads.** `tosya_tag_prime()` derives the same tag for every running task
-   from its uid. A successful inline installation stays loaded until reboot.
+1. **Birth.** The caller-scoped `commit_creds` callsite hook inside `__sys_setuid`,
+   `__sys_setreuid`, `__sys_setresuid`, and `__sys_setfsuid` stores a one-based app tag in bits
+   40..53 of `thread_info.flags`. Both `tosya_tag_adopt()` and `tosya_tag_prime()` encode the tag
+   as `(uid % 100000) % TOSYA_APP_SPAN + 1`, where `TOSYA_APP_SPAN` is 10000. UID 10000 gets
+   tag 1. Zero means untagged. Isolated children (`uid % 100000 >= 90000`) get pending bit 55
+   across the thread group. Non-root birth tags are immutable. When root (`old_uid == 0`)
+   transitions to an app UID, it replaces inherited tags.
+2. **First shadowed APK open.** Tracked `(dev, ino)` APK/library records live in an RCU-published
+   two-bucket cuckoo index (`inode_index.c`) and replace `inode->i_fop` with a per-record copy
+   whose `->open` (`tosya_shadow_open`) names the pending thread group from `s->app` on first open.
+   Reclaimed inodes are marked lock-free in `evict` and freed via RCU on the next APK stream `END`.
+3. **Already-running tasks.** `tosya_tag_prime()` derives tags for tasks running before module
+   load.
 
-## Policy and APK synchronization
+## Policy, APK, and directory synchronization
 
-The kernel half takes two blobs over its netlink family and nothing else: the (caller, target) policy,
-and the APK paths whose inodes are named after the package a process was born from. Whoever produces
-them is the userspace half, and this repository does not ship one: the two blobs and the shapes in
-`kaux.h` are the whole contract, and a device that never pushes them is a device that hides nothing.
+`tosya-sync` (built under `src/tools/tosya-sync/`) watches HMA and HMA-OSS configuration files,
+preset caches, `/data/system/packages.xml` (ABX binary and text XML), `/data/system/users`, and
+`/data/app`, then pushes the resolved UID pairs, hidden package names, and tracked APK `(dev, ino)`
+records to `tosya.ko` over Generic Netlink v10.
 
-A readable, empty policy clears it; a policy that does not fit, or a caller that is not an app uid, is
-refused and the previous one stays in force. APK messages are deltas with an add/confirm/drop ledger, so
-a lost reply cannot leave a shadow nobody retires; an add batch is confirmed only when the status reports
- the expected count and zero failures, and uncertain additions are retried one by one.
+A readable, empty policy clears the active policy. If the kernel rejects a `POLICY` or `NAMES`
+stream before publication, the previous snapshot stays active. An error from `END` can also
+occur after publication. A directory index rebuild can fail after the new policy takes effect,
+and a `NAMES` stream can publish the accepted names and return `-EIO` for rejected records.
+
+APK messages are incremental `ADD`/`DEL` deltas reconciled by `(dev, ino)` with
+per-batch status confirmation and single-record retry on partial failure.
+After a `DEL`, a cached inode can still point to a parked file operations table. When the
+same inode is added again, the kernel recovers its original operations from that table
+so that opening the file cannot call the wrapper recursively.
+
+During a KernelSU userspace update, both installations share the same `state/sync.lock` inode.
+The daemon advertises `apks-v1` after its PID and manual sync sequence. With a pending
+`previous-sync` marker, the retiring daemon replaces that line under the exclusive lock with
+an `apks-v1` line, a 32-bit record count and the corresponding `kaux_apk_rec` entries.
+
+If the lock is busy, `--once` forwards its request to the running daemon or fails.
+When it acquires the lock during a handoff, it reads the saved records and invalidates
+the first byte of the header before syncing. The writer restores that byte only after
+writing all records and setting the file length. A process interruption or a short write
+leaves the snapshot unreadable, so activation waits for a reboot.
+
+The new daemon reconciles removed APKs and changed UIDs and retries pending deletions.
+If an unchanged APK's `ADD` lost its confirmation, the daemon retries the `ADD` directly.
+
+The installer appends `idle` to `previous-sync` only when it can lock an empty `sync.lock`.
+If the callback finds a daemon that started later, it clears `idle` before requesting
+shutdown. After acquiring the exclusive lock, the replacement checks the marker and
+verifies that `/proc/self/exe` and the installed `bin/tosya-sync` refer to the same file.
+An Action process still running the old executable exits without consuming the handoff.
+
+A standalone `--once` run before the update can leave an empty lock while the kernel
+still holds APK records. An empty lock requires `idle`, a zero APK count and a clear
+`KAUX_F_APKS_PENDING` flag. A missing confirmation or a leftover PID requires a reboot.
+If the marker appears during `--once`, that process can transfer its records only if
+the initial kernel status confirmed an empty table with no pending updates. A later
+count cannot tell it which records existed before the sync.
+
+Boot discards the previous kernel's records. If the old daemon lacks transfer support, its
+identity cannot be verified or the lock stays busy for 30 probes, activation requires a reboot.
+If a standalone sync takes the lock after the shell probe, the replacement daemon waits up to
+30 seconds. A timeout or watcher startup failure leaves the handoff available for retry.
+Once its watcher opens, the daemon writes the PID and sequence number, sets the file
+length, then publishes the first byte. Only the daemon clears the marker after all
+three steps succeed. A failed PID write stops activation and leaves the marker in place.
 
 ## Patch writes
 
-`patch.c` uses the running kernel's `aarch64_insn_patch_text_nosync` helper for native fixmap geometry,
-locking and instruction-cache maintenance. Trampolines are populated and checked before publication;
-a failure leaves only unreachable scratch code. This path does not walk `init_mm` using the
-module's structure layout.
-
-Entry publication uses `tosya_patch_insn`: validate the aligned kernel-text address, stop all
-online CPUs, compare the expected instruction, and write exactly one replacement word through the
-native helper. Cache maintenance finishes while CPUs remain stopped, and every participating CPU
-executes ISB before resuming. In the checked ARM64 ACK implementations the helper's four-byte
-nofault write is one aligned `STR W`; an error leaves that instruction unchanged. A missing helper
-or mismatched instruction refuses publication without attempting a multibyte entry patch.
-
-The module takes a reference before publishing either entry and retains it permanently on success.
-Normal unload is therefore unavailable until reboot. Restoring the entry alone would not drain
-threads preempted inside a setuid hook or trampoline. Tier teardown keeps its registry while any
-inline hook is active, and module initialization must not return an error after publication.
-
-The legacy alias writer remains for LSM/syscall data-slot fallbacks. It checks the kernel/module
-range, calibrates its page-table walk only when that path is first needed, and finishes cache
-maintenance inside the stopped phase. Its bulk-write error can still mean a changed prefix; it is
-not the single-instruction transaction API and must not be used for inline entry publication.
+`patch.c` uses the running kernel's `aarch64_insn_patch_text_nosync` helper inside `stop_machine()`
+for atomic batch publication (`tosya_patch_insns`). Every expected instruction word is verified
+before any site is modified; cache maintenance finishes while CPUs are stopped, and every
+participating CPU executes `ISB` before resuming. The module holds a permanent reference before
+publishing callsite hooks, so an active module stays loaded until reboot.
 
 ## Diagnostics
 
 Diagnostics sit behind a static key (jump label): with the key off the branch is a NOP.
 
-```
+```sh
 /data/adb/ksud insmod /data/local/tmp/tosya.ko debug=1
 ```
 
-What the module is doing is also readable where a user looks: `KAUX_CMD_STATUS` answers with the
-entry counts for both tables, how many apk inodes are held and how many of an apply failed, which
-mechanism is in place for each of the two questions by name (`uid_tier`, `setuid_tier` -- "inline
-find_user", "syscall tables", "inline cap_task_fix_setuid", "lsm: cap_task_fix_setuid", "syscall
-setters", empty when nothing installed there), the geometry this module was built for, and the last
-failure. One name per family, written by the runner from the registry, is what makes that line
-answerable: the two used to report through different schemes, and the inline path filled the LSM
-field with the bare function name, so "inline cap_task_fix_setuid" and the LSM hook behind it read
-the same. The userspace half reads it and can write the one-line summary into the module description,
-which is where KernelSU and Magisk show a module's state, and compares the module's geometry against
-the running kernel's config (`/proc/config.gz`).
-
-## Invariants
-
-- Hidden targets normally redirect to a native lookup miss. A live replacement is released and
-  rejected rather than being returned as the target's user object.
-- Replacement selection aims for the target's bucket using the detected UID hash. The inherited
-  detector has a default formula when detection fails; this is not proof of bucket equivalence on
-  every vendor kernel.
-- The policy table fixes its target-probe count when a layout is built. Its UID-hash layout uses
-  the detected bucket to select a line and slot; caller masks are interned rather than repeated for
-  each target. Replacement selection uses `csel`, reducing branches on the hiding decision.
-  Caller lookup, identity handling, and the native UID lookup still have their own control flow.
-  `scripts/lookup_model.py` models policy table accesses, not total kernel execution time.
-- Replacements come from 40001..44096 (outside all Android app/sandbox/PCC/isolated UID ranges)
-  and are selected arithmetically for the detected UID hash. The inline path retains its
-  live-replacement collision guard in case a UID in that window becomes live.
-- The inline entry accepts a normal function argument and does not rewrite syscall `pt_regs`.
-- The kernel only compares numbers; whatever needs a path, a package name or JSON happens in
-  the userspace half, and what arrives is checked for shape and size.
-- A rejected update changes nothing: a policy that does not fit, a caller that is not an app uid, a
-  group larger than the tables -- each is logged and the previous policy stays in force, because
-  half a policy is the state that leaks.
+Runtime state is queried via `KAUX_CMD_STATUS` (`tosya-sync status`), which reports hook and
+subsystem flags (`KAUX_F_*`), active APK shadow counts and failures, hidden directory name/guard
+counts, update counters, and `last_error`.
 
 ## Trust
 
-- The netlink family is `GENL_ADMIN_PERM`: only root can push a policy, both blobs are
-  length-checked before they are parsed, and nothing is copied back out except the status.
-- Nothing the kernel reads comes from a place an app can write: both blobs arrive over a family that
-  requires CAP_NET_ADMIN, and the kernel keeps no path or package name of its own.
-- The tag still uses bits 40..53 of `thread_info.flags` and pending bit 55. Removing syscall hooks
-  does not remove this shared-field dependency or reserve these bits against other kernel modules.
-- The hooked syscalls take at most three arguments, which is what the register object they receive
-  covers.
-- Normal runs print no addresses; the two init lines that do are behind the debug key.
-- Timing indistinguishability is not guaranteed; measure with `uidbench` on the running kernel.
+- The Generic Netlink family `tosya` sets `GENL_ADMIN_PERM` on every command. For `BATCH`, the
+  handler checks the sender before enforcing the 4-byte `COUNT` and 32 KiB `RECORDS` limit.
+  If either length is invalid, the owner's stream closes and `END` cannot publish a partial set.
+- Nothing the kernel reads comes from an app-writable path; the per-boot 128-bit mask/fingerprint
+  key stays internal to kernel memory and is never exported over Netlink.
+- The identity tag uses bits 40..53 and pending bit 55 of `thread_info.flags`, updated with
+  `cmpxchg` to preserve concurrent kernel `TIF_*` mutations.
+- Timing indistinguishability is not guaranteed on all hardware; verify with `uidbench` on the
+  target kernel.
 
 ## Protocol
 
-Little endian, defined once in `include/kaux.h`, which the module and the userspace helpers share.
-The family is named after the module, `tosya`, because generic netlink families share one namespace:
-a generic name could be taken by another module, and clients resolve the family by name. The family
-version is 8 and the kernel rejects any request that does not carry it with `-EPROTONOSUPPORT`.
-`struct kaux_status` carries magic, size (164 bytes) and version so a reader built for another layout
-refuses it rather than misreading fields.
+Little-endian Generic Netlink v10, defined once in `src/include/kaux.h` and shared by `tosya.ko`
+and `tosya-sync`. Family name is `tosya`, family version is `10` (mismatched versions receive
+`-EPROTONOSUPPORT`), and `struct kaux_status` carries `magic`, `size` (60 bytes), and `version`.
 
 ```
-KAUX_CMD_PING     (1)  no payload, ACK only
-KAUX_CMD_BEGIN    (2)  blob: struct kaux_begin { u32 kind } (POLICY=0, APKS=1, TOKEN=4, NAMES=5)
-KAUX_CMD_BATCH    (3)  blob: struct kaux_batch { u32 count } followed by count self-delimited records
-KAUX_CMD_END      (4)  optional blob: struct kaux_end { u32 flags } (KAUX_END_F_DEFER_DIR=0x1)
-KAUX_CMD_STATUS   (5)  reply: KAUX_ATTR_STATUS = struct kaux_status (164 bytes)
-KAUX_CMD_REFRESH  (6)  no payload: re-scan protected parent directories and index newly added guards
+KAUX_CMD_PING     (1)  no attributes -> ACK
+KAUX_CMD_BEGIN    (2)  KAUX_ATTR_KIND (u32: POLICY=0, APKS=1, NAMES=2)
+KAUX_CMD_BATCH    (3)  KAUX_ATTR_COUNT (u32) + KAUX_ATTR_RECORDS (binary, <= 32 KiB)
+KAUX_CMD_END      (4)  optional KAUX_ATTR_FLAGS (u32: KAUX_END_F_DEFER_DIR=0x1)
+KAUX_CMD_STATUS   (5)  reply: KAUX_ATTR_STATUS = struct kaux_status (60 bytes)
+KAUX_CMD_REFRESH  (6)  no attributes: re-scan protected parent directories
 ```
 
-Family `tosya`, all commands `GENL_ADMIN_PERM`; a batch payload over 32 KiB is rejected before
-parsing. `POLICY` and `NAMES` streams are staged and atomically swapped on `END` (with
-`KAUX_END_F_DEFER_DIR` letting a `POLICY` stream skip an intermediate directory index rebuild when a
-`NAMES` stream immediately follows). `APKS` records apply incrementally per batch and rebuild the
-cuckoo index at `END`.
+Record layouts inside `KAUX_ATTR_RECORDS`:
+
+- `KAUX_KIND_POLICY (0)`: `count` x `struct kaux_policy_rec` (8 bytes: `caller, target`).
+- `KAUX_KIND_APKS (1)`: `count` x `struct kaux_apk_rec` (24 bytes, 8-byte aligned: `ino, op, uid, dev, pad`).
+- `KAUX_KIND_NAMES (2)`: `count` x (`struct kaux_name_rec` (8 bytes: `caller, name_len`) + `name_len` bytes zero-padded to 4 bytes).
+
+`POLICY` and `NAMES` streams are staged and atomically swapped at `END` (`KAUX_END_F_DEFER_DIR`
+lets a `POLICY` stream skip an intermediate directory index rebuild when a `NAMES` stream
+immediately follows). `APKS` records apply incrementally per batch and rebuild the cuckoo index
+at `END`. The kernel sets `KAUX_F_APKS_PENDING` before applying the first record of a batch.
+After an abort or timeout, the reported APK count can be stale. Only an APK `END` that
+recounts the table clears this flag.
 
 | limit | value |
-|---|---|
+| --- | --- |
 | `(caller, target)` pairs (`POLICY_MAX_PAIRS`) | 65536 |
-| callers (`POLICY_MAX_CALLERS`) | 4096 |
+| caller rule groups (`POLICY_MAX_CALLERS`) | 4096 |
 | apk/lib records (`TOSYA_APK_MAX`) | 65536 |
 | protected parent dirs (`TOSYA_DIR_MAX`) | 1024 |
 | hidden names per set (`TOSYA_HIDDEN_MAX`) | 8192 |

@@ -1,36 +1,26 @@
 # Build
 
-Use Linux with CMake 3.22+, GNU make, Python 3, and the matching DDK kernel tree and compiler
-for each KMI. The optional measurement tool below is the one thing in this tree that wants an
-Android NDK.
+Use Linux with CMake 3.22+, GNU make, Ninja, Python 3, the matching DDK kernel tree and compiler
+for each KMI, and an Android NDK (`r30` / `30.0.16248370` in CI) for cross-compiling `tosya-sync`
+and `uidbench`.
 
-Each KMI builds with its DDK compiler so that Clang CFI and shadow call stack
-instrumentation match. Kbuild links the module and writes its objects into
-`build/kmi/<KMI>`, a directory holding symlinks to `src/`.
-Host tests use the system compiler and linker from `getconf PATH`. Set `CLANG_FORMAT`
-to select a specific formatter.
+Each KMI builds with its DDK compiler so that Clang CFI and shadow call stack instrumentation
+match. Kbuild links the module and writes its objects into `build/kmi/<KMI>`, a directory holding
+symlinks to `src/`. Host tests use the system compiler and linker from `getconf PATH`. Set
+`CLANG_FORMAT` to select a specific formatter.
 
-## Package build
+## Kernel module build
 
 With all default DDKs under `/opt/ddk`:
 
 ```sh
 cmake -S . -B build -DDDK_ROOT=/opt/ddk
-cmake --build build -j8
+cmake --build build --target ko -j8
 ```
 
-Every KMI is built: android12-5.10, android13-5.10, android13-5.15, android14-5.15,
-android14-6.1, android15-6.6, android16-6.12, android17-6.18-kg5 and android17-6.18-kg6. The 5.x four used to sit
-behind an option that was off by default; the guard that answers the reason for that is in
-`src/patch.c`, and keeping them out of the build only meant they were never built.
-
-Modules go to `build/ko`, and that is all this tree produces: there is no package, no
-userspace loader and no boot script here any more. The repository with the userspace half
-packages these modules and loads them.
-
-There is no version metadata in this tree. The tag lookup and the versionCode arithmetic that
-used to name the package, and the git plumbing that fed them, went with the packaging: the
-module's version is the one the repository that packages it carries.
+Every KMI is built: `android12-5.10`, `android13-5.10`, `android13-5.15`, `android14-5.15`,
+`android14-6.1`, `android15-6.6`, `android16-6.12`, `android17-6.18-kg5`, and
+`android17-6.18-kg6`. Built `.ko` files are placed in `build/ko/`.
 
 ## Separate KMI builds
 
@@ -56,45 +46,57 @@ TOSYA_KBUILD_JOBS=8 bash scripts/build-kmi.sh \
   build/kmi/android14-6.1 build/ko/android14-6.1_arm64_tosya.ko
 ```
 
-Collect the desired modules in `build/ko`, then package them with the NDK:
+To keep kernel diagnostics enabled, append `1` after the output filename as the fifth argument
+to `scripts/build-kmi.sh`. For CMake builds, pass `-DTOSYA_DEBUG=ON` when configuring the build.
+Normal builds leave diagnostics off. The `debug=1` module parameter enables them for 60 seconds
+after load.
+
+## Userspace tools and module packaging
+
+Cross-compile `tosya-sync` and `uidbench` with the Android NDK:
 
 ```sh
-cmake -S . -B build -DTOSYA_USE_PREBUILT_KO=ON
-cmake --build build -j8
+cmake -S src/tools -B build/tools -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a \
+  -DANDROID_PLATFORM=android-31 \
+  -DANDROID_STL=c++_static \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build/tools --target tosya-sync uidbench --parallel "$(nproc)"
 ```
 
-Prebuilt mode packages the files present in `build/ko`; keep that directory limited
-to the intended candidate. `TOSYA_DEBUG=ON` enables permanent kernel diagnostics.
-Normal packages leave it off; the `debug=1` module parameter enables them for 60 seconds.
+Package all 9 KMI `.ko` files, `tosya-sync`, `uidbench`, and `module/` scripts into a flashable
+ZIP (`Tosya-vX.X.X-YYYYY-all-kmi-arm64.zip`):
+
+```sh
+python3 scripts/pack-module.py \
+  --ko-dir build/ko \
+  --sync-bin build/tools/tosya-sync \
+  --uidbench build/tools/uidbench \
+  --out-dir dist
+```
 
 ## Loading
 
-Install the zip through KernelSU and reboot. `customize.sh` selects the matching
-KMI. `post-fs-data.sh` loads early; `service.sh` retries if needed . Both prefer `/data/adb/ksud insmod` and use the bundled loader only
-when ksud is absent. Logs are in the installed module's `state/sync.log`.
+Install the ZIP through KernelSU, APatch, or Magisk and reboot. `customize.sh` selects the
+matching KMI. `post-fs-data.sh` loads early with a 1-boot crash guard; `service.sh` retries if
+needed and starts the `tosya-sync` daemon. Logs are written to
+`/data/adb/modules/tosya/state/sync.log`.
 
-For manual loading from a root shell on a boot without this module active:
+For manual loading from a root shell on a boot without the module active:
 
 ```sh
-/data/adb/ksud insmod /data/local/tmp/tosya.ko 'uid_tier=inline setuid_tier=inline'
+/data/adb/ksud insmod /data/local/tmp/tosya.ko
 ```
 
-Forcing the inline tiers disables fallback for that attempt. Normal package loading
-uses automatic selection; check module status for the installed mechanisms and
-errors. Published inline hooks remain loaded until reboot, so updating package
-files does not replace the running module. A vermagic release-string difference
-alone does not establish incompatibility, but the loader cannot repair incompatible
-KMI structure layouts.
+Published callsite hooks pin the module until reboot, so updating `tosya.ko` requires a reboot to
+replace the active module in RAM.
 
 ## uidbench
 
-This optional measurement tool is not a package component. Cross-compile it and
-run as an app uid with hiding rules:
+`uidbench` is packaged alongside `tosya-sync` under `bin/uidbench`. Run it as an app uid with
+hiding rules to compare hidden, absent, and unhooked lookup latency:
 
 ```sh
-"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang" \
-  -O2 -static -o uidbench src/tools/uidbench.c
+uidbench --hidden 10400,10401 --absent 10500 --rounds 200000 --block 64 --pin 4
 ```
-
-It samples hidden, absent and unhooked cases in one round. Compare latency on a
-controlled device workload; functional success alone does not establish a speedup.

@@ -3,10 +3,9 @@ project(tosya LANGUAGES NONE)
 
 # Usage:
 #   cmake -S . -B build -DDDK_ROOT=/opt/ddk
-#   cmake --build build                     # default target: every KMI module
-#   cmake --build build --target ko         # the same, by name
-#   cmake --build build --target ko-android14-6.1
-# Everything is written into build/ only: kmi/  ko/  dist/
+#   cmake --build build --target ko -j8            # Build every KMI module
+#   cmake --build build --target ko-android14-6.1  # Build one KMI module
+# Kbuild writes objects to build/kmi/ and the build script copies modules to build/ko/.
 
 set(DDK_ROOT "/opt/ddk" CACHE PATH "DDK root (provides kdir/ and clang/)")
 option(TOSYA_USE_PREBUILT_KO "Package existing kernel modules from build/ko" OFF)
