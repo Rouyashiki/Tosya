@@ -112,11 +112,8 @@ void tosya_tag_prime(void)
 	pr_info("tosya: %u task(s) primed from the running system\n", primed);
 }
 
-void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid)
+void tosya_tag_note(u32 old_uid, u32 new_uid)
 {
-	(void)before_sid;
-	(void)after_sid;
-
 	if ((new_uid % 100000u) >= TOSYA_ISOLATED_START) {
 		/*
 		 * An isolated child. Nothing in its own state names the app it belongs to: the context is

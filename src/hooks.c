@@ -189,7 +189,7 @@ noinline __used int __nocfi tosya_commit_creds_slow(struct cred *new)
 	if (ret == 0 && interesting && after >= TOSYA_APP_MIN &&
 	    (after % 100000u) >= TOSYA_APP_MIN) {
 		tosya_tag_adopt(before, after);
-		tosya_tag_note(0, 0, before, after);
+		tosya_tag_note(before, after);
 	}
 	return ret;
 }

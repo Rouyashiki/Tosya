@@ -259,22 +259,6 @@ bool tosya_read(const void *src, void *dst, size_t len)
 	return patch_copy_from_nofault(dst, src, len) == 0;
 }
 
-void tosya_debug_dump(const char *name, unsigned long addr, unsigned long size)
-{
-	u8 buf[64];
-	unsigned long n = size < sizeof(buf) ? size : sizeof(buf);
-	unsigned long i;
-
-	if (!TOSYA_DEBUG_ON() || n == 0)
-		return;
-	if (!tosya_read((const void *)addr, buf, n))
-		return;
-	pr_info("tosya: %s at %#lx, %lu of %lu bytes:\n", name, addr, n, size);
-	for (i = 0; i < n; i += 16)
-		pr_info("tosya:  %*phN\n", (int)(n - i < 16 ? n - i : 16),
-			buf + i);
-}
-
 bool tosya_text_range(unsigned long *start, unsigned long *end)
 {
 	if (!g_text_start || !g_core_text_end ||
@@ -386,15 +370,4 @@ int tosya_patch_insns(const struct tosya_insn_patch *patches, size_t count)
 	ret = stop_machine(patch_insns_stopped, &req, cpu_online_mask);
 	mutex_unlock(&g_patch_mutex);
 	return ret ? ret : req.result;
-}
-
-int tosya_patch_insn(void *dst, u32 expected, u32 replacement)
-{
-	const struct tosya_insn_patch one = {
-		.addr = dst,
-		.expected = expected,
-		.replacement = replacement,
-	};
-
-	return tosya_patch_insns(&one, 1);
 }

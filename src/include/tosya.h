@@ -46,7 +46,6 @@ static inline bool tosya_package_name_ok(const u8 *name, u32 len)
  */
 #define POLICY_WAY 8
 #define POLICY_PROBE_MAX 4
-#define POLICY_CLINE_WAY 8
 #define POLICY_MIN_LINES 16
 #define POLICY_MAX_LINES 32768
 #define POLICY_MAX_CALLERS 4096
@@ -353,13 +352,10 @@ static __always_inline u32 policy_query(uid_t target)
 	return policy_query_ruled((u32)target, app);
 }
 
-// The first bytes of a symbol about to be copied, when the debug key is on.
-void tosya_debug_dump(const char *name, unsigned long addr, unsigned long size);
-
 void tosya_apk_remove(void); // put every inode back (module exit)
 void tosya_tag_adopt(u32 old_uid, u32 new_uid);
 void tosya_tag_prime(void);
-void tosya_tag_note(u32 before_sid, u32 after_sid, u32 old_uid, u32 new_uid);
+void tosya_tag_note(u32 old_uid, u32 new_uid);
 
 /*
  * The status the userspace half reads over netlink (include/kaux.h). hooks.c
@@ -400,7 +396,6 @@ struct tosya_insn_patch {
 
 /* Compare and publish aligned kernel instructions atomically while CPUs are
  * stopped. A nonzero return means no instruction was modified. */
-int tosya_patch_insn(void *dst, u32 expected, u32 replacement);
 int tosya_patch_insns(const struct tosya_insn_patch *patches, size_t count);
 bool tosya_text_range(unsigned long *start, unsigned long *end);
 

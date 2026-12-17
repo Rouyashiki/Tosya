@@ -4,11 +4,11 @@
 #
 #   scripts/sc-objdump.sh [ko]        default: build/ko/android14-6.1_arm64_tosya.ko
 #
-# tosya_lookup_fast_hook() is the entry the VFS branches into on every component walk.
-# tosya_dir_walk_last() is everything it does before calling the function it displaced, and the
-# perfect-table lookup (one displacement read and one slot read) is inlined into it. Whatever is
-# not in their callee set cannot run in a query; the second half shows where the allocation, the
-# hashing and the string compare the design forbids actually are.
+# tosya_lookup_fast_asm / tosya_d_lookup_rcu_asm / tosya_d_lookup_asm are the zero-stack
+# fast-path entries the VFS branches into on every component walk, and tosya_dir_lookup_fast /
+# tosya_dir_d_lookup_rcu / tosya_dir_d_lookup are the guarded slow paths for ruled callers.
+# Whatever is not in their callee set cannot run in a query; the second half shows where the
+# allocation, hashing and string compare the design forbids actually live.
 set -eu
 cd "$(dirname "$0")/.."
 ko=${1:-build/ko/android14-6.1_arm64_tosya.ko}
@@ -20,7 +20,7 @@ dis=$("$objdump" -dr --no-show-raw-insn "$ko")
 forbidden='kvalloc|kvzalloc|kvcalloc|kvfree|kfree|kmalloc|kzalloc|vmalloc|vfree|full_name_hash|memcmp|strncmp|strlen|down_read|down_write|mutex_lock|synchronize_rcu'
 
 echo "== the query path (one walk, every branch it can take)"
-for fn in tosya_lookup_fast_hook tosya_dir_walk_last; do
+for fn in tosya_lookup_fast_asm tosya_dir_lookup_fast tosya_d_lookup_rcu_asm tosya_dir_d_lookup_rcu tosya_d_lookup_asm tosya_dir_d_lookup; do
   body=$(printf '%s\n' "$dis" | awk -v f="<$fn>:" \
     'index($0, f) && /^[0-9a-f]+ /{p=1} p&&/^$/{exit} p')
   if [ -z "$body" ]; then
