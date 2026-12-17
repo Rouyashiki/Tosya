@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -62,15 +61,13 @@ public:
     [[nodiscard]] int cmd_status();
 
 private:
+    enum class Connection : std::uint8_t { Reachable, Unreachable, AbiMismatch };
     using ApkId = std::pair<std::uint32_t, std::uint64_t>;
     enum class ApkPhase : std::uint8_t { Confirmed, Adding, Dropping };
     struct PublishedApk {
         ApkEntry entry;
         ApkPhase phase = ApkPhase::Adding;
     };
-
-    [[nodiscard]] bool ensure_token(const std::optional<kaux_status>& st);
-    [[nodiscard]] std::optional<std::array<std::uint32_t, 4>> load_or_create_token();
 
     [[nodiscard]] bool refresh_packages(bool& changed_out);
     [[nodiscard]] std::optional<RuleSet> load_rules_if_changed(
@@ -99,17 +96,13 @@ private:
     std::optional<RuleSet> cached_rules_;
     std::vector<std::uint32_t> last_users_;
 
-    std::array<std::uint32_t, 4> local_token_{};
-    bool have_local_token_ = false;
-    bool token_pushed_ = false;
-
     bool policy_pushed_ = false;
     bool names_pushed_ = false;
     bool apks_synced_ = false;
     bool apk_retry_pending_ = false;
     bool warned_no_config_ = false;
     bool warned_no_users_ = false;
-    bool warned_unreachable_ = false;
+    Connection connection_ = Connection::Reachable;
     std::set<std::string, std::less<>> warned_missing_presets_;
 
     std::vector<PolicyPair> pushed_pairs_;

@@ -109,10 +109,9 @@ int tosya_dir_init(void);
 void tosya_dir_exit(void);
 void tosya_dir_refresh(void);
 void tosya_dir_names_reset(void);
-int tosya_dir_name_add(u32 op, u32 caller, const u8 *name, u32 len);
+int tosya_dir_name_add(u32 caller, const u8 *name, u32 len);
 int tosya_dir_names_apply(void);
 int tosya_dir_names_reapply(void);
-void tosya_token_get(u32 out[4]);
 struct qstr;
 void tosya_dir_uid_pairs(const u32 *pairs, u32 words);
 struct dir_guard;
@@ -183,8 +182,7 @@ void tosya_apk_shadow_reclaim(struct inode *inode);
 void tosya_apk_shadow_sweep(void);
 void tosya_apk_stream_lock(void);
 void tosya_apk_stream_unlock(void);
-int tosya_apk_stream_locked(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
-			    u32 bytes);
+int tosya_apk_stream_locked(u32 op, u32 uid, u32 dev, u64 ino);
 u32 tosya_apk_stream_finish(void);
 
 void tosya_tag_name(u32 app);

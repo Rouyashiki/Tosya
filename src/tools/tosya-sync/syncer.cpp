@@ -6,7 +6,6 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -70,43 +69,6 @@ constexpr std::size_t kMaxConfigBytes = std::size_t{16} * 1024 * 1024;
         h *= 0x100000001b3ull;
     }
     return h;
-}
-
-[[nodiscard]] bool fill_random_bytes(void* buf, std::size_t len) {
-    auto* p = static_cast<std::uint8_t*>(buf);
-    std::size_t off = 0;
-    while (off < len) {
-        const ssize_t n = ::getrandom(p + off, len - off, 0);
-        if (n > 0) {
-            off += static_cast<std::size_t>(n);
-            continue;
-        }
-        if (n < 0 && errno == EINTR)
-            continue;
-        break;
-    }
-    if (off == len)
-        return true;
-
-    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return false;
-    while (off < len) {
-        const ssize_t n = ::read(fd, p + off, len - off);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR)
-                continue;
-            ::close(fd);
-            return false;
-        }
-        off += static_cast<std::size_t>(n);
-    }
-    ::close(fd);
-    return true;
-}
-
-[[nodiscard]] bool token_nonzero(const std::array<std::uint32_t, 4>& tok) {
-    return (tok[0] | tok[1] | tok[2] | tok[3]) != 0u;
 }
 
 [[nodiscard]] bool dir_matches_pkg(std::string_view leaf, std::string_view pkg) {
@@ -201,78 +163,6 @@ bool Syncer::acquire_instance_lock() {
         return false;
     }
     write_lock_state();
-    return true;
-}
-
-std::optional<std::array<std::uint32_t, 4>> Syncer::load_or_create_token() {
-    if (have_local_token_)
-        return local_token_;
-
-    std::filesystem::path tok_path;
-    if (!opts_.state_dir.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(opts_.state_dir, ec);
-        tok_path = opts_.state_dir / ".token";
-        const int fd = ::open(tok_path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            std::array<std::uint32_t, 4> disk{};
-            const ssize_t n = ::read(fd, disk.data(), sizeof(disk));
-            ::close(fd);
-            if (std::cmp_equal(n, sizeof(disk)) && token_nonzero(disk)) {
-                local_token_ = disk;
-                have_local_token_ = true;
-                return local_token_;
-            }
-        }
-    }
-
-    std::array<std::uint32_t, 4> fresh{};
-    for (int i = 0; i < 4; ++i) {
-        if (!fill_random_bytes(fresh.data(), sizeof(fresh)))
-            return std::nullopt;
-        if (token_nonzero(fresh))
-            break;
-    }
-    if (!token_nonzero(fresh))
-        fresh[0] = 0x544f5359u;
-
-    if (!tok_path.empty()) {
-        const auto tmp = tok_path.string() + ".tmp";
-        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-            const ssize_t w = ::write(fd, fresh.data(), sizeof(fresh));
-            (void)::fsync(fd);
-            ::close(fd);
-            if (std::cmp_equal(w, sizeof(fresh)))
-                (void)::rename(tmp.c_str(), tok_path.c_str());
-            else
-                (void)::unlink(tmp.c_str());
-        }
-    }
-
-    local_token_ = fresh;
-    have_local_token_ = true;
-    return local_token_;
-}
-
-bool Syncer::ensure_token(const std::optional<kaux_status>& st) {
-    if (token_pushed_)
-        return true;
-    const auto tok = load_or_create_token();
-    if (!tok) {
-        log_.warn("failed to initialize 16-byte mask token");
-        return false;
-    }
-    if (st.has_value() && std::memcmp(st->token, tok->data(), sizeof(st->token)) == 0) {
-        token_pushed_ = true;
-        return true;
-    }
-    if (!transport_.push_token(*tok)) {
-        log_.warn("push_token failed (errno=" + std::to_string(transport_.last_errno()) + ")");
-        return false;
-    }
-    token_pushed_ = true;
-    log_.debug("installed persistent 16-byte mask token");
     return true;
 }
 
@@ -372,16 +262,26 @@ std::optional<RuleSet> Syncer::load_rules_if_changed(const std::filesystem::path
 bool Syncer::sync_now(std::string_view reason, bool force_refresh) {
     auto st_before = transport_.status();
     if (!st_before) {
-        if (!warned_unreachable_) {
-            warned_unreachable_ = true;
-            log_.warn("tosya netlink family unreachable (errno=" +
-                      std::to_string(transport_.last_errno()) + ")");
-            update_status_prop("[waiting] tosya.ko not reachable");
+        const int error = transport_.last_errno();
+        const auto state =
+            error == EPROTONOSUPPORT ? Connection::AbiMismatch : Connection::Unreachable;
+        if (connection_ != state) {
+            connection_ = state;
+            if (state == Connection::AbiMismatch) {
+                log_.warn("tosya.ko netlink ABI mismatch (expected v" +
+                          std::to_string(KAUX_FAMILY_VERSION) + "); reboot required");
+                update_status_prop("[reboot required] tosya.ko ABI mismatch");
+            } else {
+                log_.warn("tosya netlink family unreachable (errno=" + std::to_string(error) + ")");
+                update_status_prop("[waiting] tosya.ko not reachable");
+            }
         }
         return false;
     }
-    if (warned_unreachable_) {
-        warned_unreachable_ = false;
+    if (connection_ != Connection::Reachable) {
+        connection_ = Connection::Reachable;
+        last_prop_desc_.clear();
+        warned_no_config_ = false;
         log_.info("tosya netlink family reachable again");
     }
 
@@ -392,9 +292,6 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh) {
             return false;
         }
     }
-
-    if (!ensure_token(st_before))
-        return false;
 
     const auto disc = discover_active_config(opts_.config_override);
     if (!disc) {
@@ -574,11 +471,10 @@ bool Syncer::sync_apks() {
         if (desired.size() >= NetlinkClient::kMaxApks)
             break;
         desired.try_emplace(id, ApkEntry{
+                                    .ino = id.second,
                                     .op = KAUX_OP_ADD,
                                     .uid = app_uid,
                                     .dev = id.first,
-                                    .ino = id.second,
-                                    .path = std::move(apk_path),
                                 });
     }
 
@@ -591,8 +487,7 @@ bool Syncer::sync_apks() {
             want->second.uid != pub.entry.uid) {
             ApkEntry del = pub.entry;
             del.op = KAUX_OP_DEL;
-            del.path.clear();
-            drops.push_back(std::move(del));
+            drops.push_back(del);
             pub.phase = ApkPhase::Dropping;
         }
     }
@@ -875,8 +770,16 @@ int Syncer::run_daemon() {
 int Syncer::cmd_status() {
     const auto st = transport_.status();
     if (!st) {
-        (void)std::fprintf(stderr, "tosya-sync: status failed (errno=%d: %s)\n",
-                           transport_.last_errno(), std::strerror(transport_.last_errno()));
+        if (transport_.last_errno() == EPROTONOSUPPORT) {
+            (void)std::fprintf(
+                stderr,
+                "tosya-sync: status failed: active tosya.ko ABI mismatch (expected v%u; reboot "
+                "required)\n",
+                KAUX_FAMILY_VERSION);
+        } else {
+            (void)std::fprintf(stderr, "tosya-sync: status failed (errno=%d: %s)\n",
+                               transport_.last_errno(), std::strerror(transport_.last_errno()));
+        }
         return 1;
     }
     std::printf("tosya status (abi=v%u):\n", st->version);
@@ -896,10 +799,7 @@ int Syncer::cmd_status() {
                 "updates=%u\n",
                 st->apk_inodes, st->apk_offered, st->apk_failed, st->apk_failed_total,
                 st->apk_updates);
-    std::printf("  token:       %08x%08x%08x%08x\n", st->token[0], st->token[1], st->token[2],
-                st->token[3]);
-    std::printf("  kernel:      va_bits=%u page_shift=%u last_error=%d\n", st->va_bits,
-                st->page_shift, st->last_error);
+    std::printf("  last_error:  %d\n", st->last_error);
     return 0;
 }
 

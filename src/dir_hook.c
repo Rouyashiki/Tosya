@@ -22,6 +22,7 @@
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/namei.h>
+#include <linux/random.h>
 #include <linux/rcupdate.h>
 #include <linux/rwsem.h>
 #include <linux/sched.h>
@@ -39,6 +40,13 @@
 #define DIR_SCAN_MAX 64
 
 static DEFINE_MUTEX(g_dir_refresh_lock);
+/* Per-boot 128-bit random seed for directory masks and bucket fingerprints. */
+static u32 g_dir_key[4];
+
+void tosya_dir_key_get(u32 out[4])
+{
+	memcpy(out, g_dir_key, sizeof(g_dir_key));
+}
 
 static int dir_register_path(const char *path)
 {
@@ -163,14 +171,11 @@ void tosya_dir_names_reset(void)
  * uid; the app id inside it is what the query is keyed by, exactly as the uid
  * policy is.
  */
-int tosya_dir_name_add(u32 op, u32 caller, const u8 *name, u32 len)
+int tosya_dir_name_add(u32 caller, const u8 *name, u32 len)
 {
 	u32 app;
 	int rc;
 
-	// A names stream is the whole set: END replaces what the kernel holds.
-	if (op != KAUX_OP_ADD)
-		return -EINVAL;
 	if (len == 0 || len > TOSYA_NAME_MAX ||
 	    !tosya_package_name_ok(name, len))
 		return -EINVAL;
@@ -285,6 +290,9 @@ void tosya_dir_guard_counts(u32 *live, u32 *dormant)
 
 int tosya_dir_init(void)
 {
+	get_random_bytes(g_dir_key, sizeof(g_dir_key));
+	if ((g_dir_key[0] | g_dir_key[1] | g_dir_key[2] | g_dir_key[3]) == 0u)
+		g_dir_key[0] = 0x544f5359u;
 	tosya_dir_refresh();
 	return 0;
 }

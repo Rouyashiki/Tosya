@@ -17,7 +17,7 @@ void print_usage(const char* prog) {
                        "commands:\n"
                        "  (default)                run background sync daemon\n"
                        "  --once                   sync once and exit\n"
-                       "  ping                     check tosya netlink v9 connectivity\n"
+                       "  ping                     check tosya netlink v10 connectivity\n"
                        "  status                   print tosya kernel status\n"
                        "  refresh                  trigger KAUX_CMD_REFRESH\n"
                        "  explain CALLER TARGET    explain one (caller, target) hiding "
@@ -28,7 +28,7 @@ void print_usage(const char* prog) {
                        "  --packages PATH          override packages.xml path\n"
                        "  --users-dir PATH         override /data/system/users directory\n"
                        "  --app-root PATH          override /data/app directory\n"
-                       "  --state-dir PATH         directory for .token and sync.lock\n"
+                       "  --state-dir PATH         directory for sync.lock\n"
                        "  --log PATH               rotating log file path (256 KiB cap)\n"
                        "  --status-prop PATH       module.prop whose description= is updated\n"
                        "  --quiet                  do not mirror log lines to stderr\n"
@@ -130,8 +130,11 @@ int main(int argc, char** argv) {
     log.configure(opts.log_path.string(), mirror_stderr, opts.verbose);
 
     tosya_sync::NetlinkClient nl;
-    if (cmd == "ping")
-        return nl.ping() ? 0 : 1;
+    if (cmd == "ping") {
+        if (nl.ping())
+            return 0;
+        return nl.last_errno() == EPROTONOSUPPORT ? 3 : 1;
+    }
     if (cmd == "refresh") {
         if (!nl.refresh()) {
             (void)std::fprintf(stderr, "tosya-sync: refresh failed (errno=%d: %s)\n",

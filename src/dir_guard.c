@@ -1353,7 +1353,7 @@ static bool dir_names_fill(struct dir_names *s, u64 gen)
 	seen = kvzalloc((size_t)(1u << bits) * sizeof(u32), GFP_KERNEL);
 	if (seen == NULL)
 		return false;
-	tosya_token_get(key);
+	tosya_dir_key_get(key);
 	s->key_words[0] = key[0];
 	s->key_words[1] = key[1];
 	s->key_words[2] = key[2];

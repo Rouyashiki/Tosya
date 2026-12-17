@@ -389,21 +389,25 @@ static void scenario_no_reuse(void)
  * itself until the stack is gone. */
 static void scenario_readd(void)
 {
+	const u32 dev = tosya_encode_dev(g_sb.s_dev);
+
 	setup_a(1);
-	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
-	tosya_index_rebuild_locked();
-	tosya_apk_shadow_apply(g_a);
-	shadow_drop_id(tosya_encode_dev(g_sb.s_dev), 100);
-	/* Putting the file back is the sweep's work in the kernel, and the host has no cache to
-	 * sweep: it happens here so that the second table is built from the file's own operations. */
-	g_a->i_fop = &ops_a;
-	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
-	tosya_index_rebuild_locked();
-	tosya_apk_shadow_apply(g_a);
+	assert(shadow_arm(dev, 100, 10123) == 0);
+	assert(tosya_apk_stream_finish() == 1);
+	shadow_drop_id(dev, 100);
+	assert(tosya_apk_stream_finish() == 0);
+	/* DEL parks the record. The cached inode still uses its table. */
+	assert(g_a->i_fop == &g_shadow[0]->fops);
+	assert(shadow_arm(dev, 100, 10456) == 0);
+	assert(tosya_apk_stream_finish() == 1);
 	assert(g_shadow_n == 2);
+	assert(g_a->i_fop == &g_shadow[1]->fops);
 	assert(g_shadow[1]->orig_open != tosya_shadow_open);
 	assert(g_shadow[1]->orig_open == open_a);
-	assert(open_through(&g_shadow[1]->fops, g_a) == 11);
+	assert(g_shadow[1]->orig_fops == &ops_a);
+	assert(open_through(g_a->i_fop, g_a) == 11);
+	tosya_apk_remove();
+	assert(g_a->i_fop == &ops_a);
 }
 
 // Unloading puts every file back and gives the records away.

@@ -96,18 +96,47 @@ static struct tosya_shadow *shadow_find_locked(u32 dev, u64 ino)
 	return NULL;
 }
 
+/* A cached inode can still reference a parked table after DEL. Only
+ * unwrap a table we own for this exact inode, under g_shadow_lock.
+ */
+static const struct file_operations *
+shadow_original_locked(const struct tosya_shadow *s,
+		       const struct file_operations *cur)
+{
+	u32 i;
+
+	for (i = 0; i < g_shadow_n; i++) {
+		struct tosya_shadow *old = g_shadow[i];
+
+		if (cur != &old->fops)
+			continue;
+		if (old->dev != s->dev || old->ino != s->ino ||
+		    !READ_ONCE(old->parked) || READ_ONCE(old->reclaimed))
+			return NULL;
+		return READ_ONCE(old->orig_fops);
+	}
+	return NULL;
+}
+
 /* Populate s->fops from the first matching inode; caller holds g_shadow_lock. */
-static void shadow_build(struct tosya_shadow *s,
+static bool shadow_build(struct tosya_shadow *s,
 			 const struct file_operations *cur)
 {
-	struct file_operations copy = *cur;
+	struct file_operations copy;
 
+	if (cur->open == tosya_shadow_open) {
+		cur = shadow_original_locked(s, cur);
+		if (cur == NULL || cur->open == tosya_shadow_open)
+			return false;
+	}
+	copy = *cur;
 	copy.open = tosya_shadow_open;
 	copy.owner = THIS_MODULE;
 	WRITE_ONCE(s->orig_open, cur->open);
 	s->fops = copy;
 	smp_wmb();
 	WRITE_ONCE(s->orig_fops, cur);
+	return true;
 }
 
 static int shadow_arm(u32 dev, u64 ino, u32 uid)
@@ -193,21 +222,18 @@ static bool shadow_apply(struct inode *inode, bool locked)
 	if (cur == NULL || cur == &s->fops)
 		return false;
 	if (READ_ONCE(s->orig_fops) == NULL) {
-		if (locked) {
-			if (READ_ONCE(s->orig_fops) == NULL)
-				shadow_build(s, cur);
-			else if (cur != READ_ONCE(s->orig_fops))
-				return false;
-		} else {
+		bool ready;
+
+		if (!locked)
 			mutex_lock(&g_shadow_lock);
-			if (READ_ONCE(s->orig_fops) == NULL) {
-				shadow_build(s, cur);
-			} else if (cur != READ_ONCE(s->orig_fops)) {
-				mutex_unlock(&g_shadow_lock);
-				return false;
-			}
+		if (READ_ONCE(s->orig_fops) == NULL)
+			ready = shadow_build(s, cur);
+		else
+			ready = cur == READ_ONCE(s->orig_fops);
+		if (!locked)
 			mutex_unlock(&g_shadow_lock);
-		}
+		if (!ready)
+			return false;
 	} else if (cur != READ_ONCE(s->orig_fops)) {
 		return false;
 	}
@@ -322,12 +348,8 @@ void tosya_apk_stream_unlock(void)
 	mutex_unlock(&g_shadow_lock);
 }
 
-int tosya_apk_stream_locked(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
-			    u32 bytes)
+int tosya_apk_stream_locked(u32 op, u32 uid, u32 dev, u64 ino)
 {
-	(void)bytes;
-	(void)path;
-
 	if (op == KAUX_OP_DEL) {
 		shadow_drop_id(dev, ino);
 		return 0;

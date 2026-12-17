@@ -15,9 +15,6 @@
 static struct kaux_status g_status = {
 	.magic = KAUX_STATUS_MAGIC,
 	.version = KAUX_FAMILY_VERSION,
-	// what this build assumes; the userspace half checks it against the running kernel
-	.va_bits = CONFIG_ARM64_VA_BITS,
-	.page_shift = PAGE_SHIFT,
 };
 void tosya_status_get(struct kaux_status *out)
 {
@@ -48,6 +45,7 @@ void tosya_status_set_apks(unsigned int inodes, unsigned int expected,
 			   unsigned int failed)
 {
 	g_status.apk_inodes = inodes;
+	g_status.flags &= ~KAUX_F_APKS_PENDING;
 	g_status.apk_offered = expected;
 	g_status.apk_failed = failed;
 	/*

@@ -305,6 +305,7 @@ static inline u64 dir_tail8(const u8 *name, u32 len)
 	return dir_edge8(name, len, true);
 }
 
+void tosya_dir_key_get(u32 out[4]);
 u64 dir_hash(const u8 *name, u32 len);
 void dir_mask_make(const u32 key[4], u64 name_hash, const u8 *name, u32 len,
 		   u8 *out);

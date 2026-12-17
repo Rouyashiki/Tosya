@@ -1,18 +1,24 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * kaux.h - generic netlink wire format shared between tosya.ko and userspace.
+ * kaux.h - Generic Netlink v10 wire format shared between tosya.ko and userspace.
  *
  *   KAUX_CMD_PING     -> ACK
- *   KAUX_CMD_BEGIN    blob = struct kaux_begin (POLICY / APKS / TOKEN / NAMES)
- *   KAUX_CMD_BATCH    blob = struct kaux_batch + self-delimited records
- *   KAUX_CMD_END      optional blob = struct kaux_end (commits staged set / rebuilds index)
- *   KAUX_CMD_STATUS   -> reply: KAUX_ATTR_STATUS = struct kaux_status (84 bytes)
+ *   KAUX_CMD_BEGIN    KAUX_ATTR_KIND (u32: POLICY / APKS / NAMES)
+ *   KAUX_CMD_BATCH    KAUX_ATTR_COUNT (u32) + KAUX_ATTR_RECORDS (binary)
+ *   KAUX_CMD_END      optional KAUX_ATTR_FLAGS (u32: KAUX_END_F_*)
+ *   KAUX_CMD_STATUS   -> reply: KAUX_ATTR_STATUS = struct kaux_status (60 bytes)
  *   KAUX_CMD_REFRESH  re-scan protected parent directories
  *
- * Little-endian, 4-byte aligned, no packing.
+ * Little-endian, naturally aligned, no packing.
  */
 #ifndef TOSYA_KAUX_H
 #define TOSYA_KAUX_H
+
+#ifdef __KERNEL__
+#include <linux/types.h>
+#else
+#include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 #define KAUX_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
@@ -21,13 +27,16 @@
 #endif
 
 #define KAUX_FAMILY_NAME "tosya"
-#define KAUX_FAMILY_VERSION 9u
+#define KAUX_FAMILY_VERSION 10u
+#define KAUX_BATCH_BYTES 32768u
 
-// One attribute carries the payload in either direction.
 enum {
 	KAUX_ATTR_UNSPEC,
-	KAUX_ATTR_BLOB, // request payload
-	KAUX_ATTR_STATUS, // struct kaux_status, on a STATUS reply
+	KAUX_ATTR_KIND, /* u32: KAUX_KIND_* (KAUX_CMD_BEGIN) */
+	KAUX_ATTR_FLAGS, /* u32: KAUX_END_F_* (optional on KAUX_CMD_END) */
+	KAUX_ATTR_COUNT, /* u32: record count (KAUX_CMD_BATCH) */
+	KAUX_ATTR_RECORDS, /* binary: record payload (KAUX_CMD_BATCH) */
+	KAUX_ATTR_STATUS, /* binary: struct kaux_status (KAUX_CMD_STATUS reply) */
 	__KAUX_ATTR_MAX
 };
 #define KAUX_ATTR_MAX (__KAUX_ATTR_MAX - 1)
@@ -39,98 +48,70 @@ enum {
 	KAUX_CMD_BATCH,
 	KAUX_CMD_END,
 	KAUX_CMD_STATUS,
-	KAUX_CMD_REFRESH, // resolve the protected directories again (a user was added)
+	KAUX_CMD_REFRESH, /* resolve protected directories again (e.g. user added) */
 	__KAUX_CMD_MAX
 };
 #define KAUX_CMD_MAX (__KAUX_CMD_MAX - 1)
 
-// What a stream is carrying. Both kinds may be uploaded in the same session.
+/* Stream kinds accepted by KAUX_CMD_BEGIN (KAUX_ATTR_KIND). */
 #define KAUX_KIND_POLICY 0u
 #define KAUX_KIND_APKS 1u
-/* The package names a caller may not see under the data directories. A stream is the whole set:
- * ADD records only, and END replaces what the kernel holds. Names travel in the clear because
- * they never leave kernel memory: nothing an app can read holds them. */
-#define KAUX_KIND_NAMES 5u
-/* Sixteen bytes: the name both halves use for their exchange, worked out from an installation's
- * own secret. It travels here so that the half that has no way to read the secret can still know it. */
-#define KAUX_KIND_TOKEN 4u
+/* Package names hidden under protected data directories; replaced whole at END. */
+#define KAUX_KIND_NAMES 2u
 #define KAUX_KIND_MAX KAUX_KIND_NAMES
 
-// What a record does. Added to a set or taken out of it.
+/* Record operations for KAUX_KIND_APKS (incremental add/drop ledger). */
 #define KAUX_OP_ADD 0u
 #define KAUX_OP_DEL 1u
 #define KAUX_OP_MAX KAUX_OP_DEL
 
-struct kaux_begin {
-	unsigned int kind; // KAUX_KIND_*
-};
-
-/* Optional flags on KAUX_CMD_END (absent or 0 = apply immediately). */
+/* Optional flags on KAUX_CMD_END (KAUX_ATTR_FLAGS; absent or 0 = apply immediately). */
 #define KAUX_END_F_DEFER_DIR 0x1u
 
-struct kaux_end {
-	unsigned int flags;
+/* One APK/library shadow record (fixed 24 bytes, 8-byte aligned). */
+struct kaux_apk_rec {
+	uint64_t ino; /* st_ino of the APK or library */
+	uint32_t op; /* KAUX_OP_* */
+	uint32_t uid;
+	uint32_t dev; /* encoded st_dev */
+	uint32_t pad; /* must be 0 */
 };
 
-struct kaux_batch {
-	unsigned int count; // records that follow, each self-delimited
+/* One policy line: (caller, target) uid pair. */
+struct kaux_policy_rec {
+	uint32_t caller;
+	uint32_t target;
 };
 
 /*
- * The two record layouts. A record is a fixed head and, for an apk, the path
- * bytes it names, zero pad to a four byte boundary; the next record starts at
- * the head plus that. The head is a multiple of four, so a record's own length
- * is too, and a batch can be walked without a length prefix.
+ * One hidden name header: who may not see it (0 = every caller, otherwise an
+ * app uid), followed by name_len bytes zero-padded to a 4-byte boundary.
  */
-struct kaux_apk_rec {
-	unsigned int op; // KAUX_OP_*
-	unsigned int uid;
-	unsigned int dev; // st_dev of the apk or library
-	unsigned int ino_low; // st_ino, which is 64 bit but stored 32 here
-	unsigned int ino_high;
-	unsigned int path_bytes; // bytes that follow this head
-};
-#define KAUX_APK_REC_WORDS 6u
-
-// One policy line: (caller, target) uid pair.
-struct kaux_policy_rec {
-	unsigned int caller;
-	unsigned int target;
-};
-#define KAUX_POLICY_REC_WORDS 2u
-
-/* One hidden name: who may not see it (0 = every caller, otherwise an app uid), and the bytes
- * that follow this head, zero padded to a four byte boundary. */
 struct kaux_name_rec {
-	unsigned int op; // KAUX_OP_ADD
-	unsigned int caller;
-	unsigned int name_len;
+	uint32_t caller;
+	uint32_t name_len;
 };
-#define KAUX_NAME_REC_WORDS 3u
 
-/* What the module is doing, for the userspace half to show a user. Fixed size, so a
- * mismatch between the two ends is a checked error and not a misread. */
+/* Fixed-size module status returned in KAUX_ATTR_STATUS. */
 struct kaux_status {
-	unsigned int magic; // KAUX_STATUS_MAGIC
-	unsigned int size; // sizeof(struct kaux_status)
-	unsigned int version; // KAUX_FAMILY_VERSION
-	unsigned int flags; // KAUX_F_*
-	unsigned int apk_inodes;
-	unsigned int apk_offered;
-	unsigned int apk_failed; // last apply
-	unsigned int apk_failed_total; // since load
-	int last_error;
-	unsigned int apk_updates;
-	unsigned int hidden_names;
-	unsigned int hidden_guards;
-	unsigned int hidden_failed;
-	unsigned int va_bits; // build-time CONFIG_ARM64_VA_BITS
-	unsigned int page_shift; // build-time PAGE_SHIFT
-	unsigned int token[4];
-	unsigned int policy_updates;
-	unsigned int names_updates;
+	uint32_t magic; /* KAUX_STATUS_MAGIC */
+	uint32_t size; /* sizeof(struct kaux_status) */
+	uint32_t version; /* KAUX_FAMILY_VERSION */
+	uint32_t flags; /* KAUX_F_* */
+	uint32_t apk_inodes;
+	uint32_t apk_offered;
+	uint32_t apk_failed; /* last apply */
+	uint32_t apk_failed_total; /* since load */
+	int32_t last_error;
+	uint32_t apk_updates;
+	uint32_t hidden_names;
+	uint32_t hidden_guards;
+	uint32_t hidden_failed;
+	uint32_t policy_updates;
+	uint32_t names_updates;
 };
-// the protocol's marker; "kaux" as bytes, kept as it is
+
+/* Protocol marker ("kaux" in little-endian bytes). */
 #define KAUX_STATUS_MAGIC 0x7875616bu
 
 /* Callsite hook installation and runtime subsystem flags reported via status. */
@@ -139,24 +120,21 @@ struct kaux_status {
 #define KAUX_F_LOOKUP_FAST 0x4u
 #define KAUX_F_UNLOCK_INODE 0x8u
 #define KAUX_F_EVICT 0x10u
-// the last stream left every entry in place
+/* The last APK stream left every entry in place. */
 #define KAUX_F_APKS 0x20u
-// the directory guard is protecting at least one parent
+/* The directory guard is protecting at least one parent (live or dormant). */
 #define KAUX_F_HIDDEN 0x40u
 #define KAUX_F_D_LOOKUP 0x80u
+/* APK records may have changed since the last END counted active inodes. */
+#define KAUX_F_APKS_PENDING 0x100u
 
-KAUX_STATIC_ASSERT(sizeof(struct kaux_begin) == 4,
-		   "kaux_begin is the wire image");
-KAUX_STATIC_ASSERT(sizeof(struct kaux_end) == 4, "kaux_end is the wire image");
-KAUX_STATIC_ASSERT(sizeof(struct kaux_batch) == 4,
-		   "kaux_batch is the wire image");
 KAUX_STATIC_ASSERT(sizeof(struct kaux_apk_rec) == 24,
 		   "kaux_apk_rec is the wire image");
 KAUX_STATIC_ASSERT(sizeof(struct kaux_policy_rec) == 8,
 		   "kaux_policy_rec is the wire image");
-KAUX_STATIC_ASSERT(sizeof(struct kaux_name_rec) == 12,
+KAUX_STATIC_ASSERT(sizeof(struct kaux_name_rec) == 8,
 		   "kaux_name_rec is the wire image");
-KAUX_STATIC_ASSERT(sizeof(struct kaux_status) == 84,
+KAUX_STATIC_ASSERT(sizeof(struct kaux_status) == 60,
 		   "kaux_status is the wire image");
 
 #endif
