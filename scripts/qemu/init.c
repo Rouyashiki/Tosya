@@ -29,55 +29,73 @@
 #include <sys/wait.h>
 #include "../../src/include/kaux.h"
 
-#define CMD_PING 1
-#define CMD_BEGIN 2
-#define CMD_BATCH 3
-#define CMD_END 4
-#define CMD_STATUS 5
-#define ATTR_BLOB 1
-#define KIND_APKS 1u
-#define KIND_NAMES 5u
-#define OP_ADD 0u
-#define OP_DEL 1u
 #define NFILES 64
 #define NTHREADS 8
 #define NROUNDS 400
 
 static int g_fd = -1;
 static int g_family = -1;
-static unsigned int g_failed, g_failed_total;
 
-struct rec {
-	unsigned int op, uid, dev, ino_low, ino_high, path_bytes;
+struct nl_attr_spec {
+	unsigned short type;
+	const void *data;
+	int len;
 };
 
-static int send_cmd(int cmd, const void *blob, int len)
+static int send_cmd_attrs(int cmd, unsigned short flags,
+			  const struct nl_attr_spec *attrs, int nattrs)
 {
-	char buf[8192];
+	/* Allow a record batch just over the limit for the rejection check. */
+	char buf[KAUX_BATCH_BYTES + 64];
 	struct nlmsghdr *nlh = (void *)buf;
 	struct genlmsghdr *gh;
 	int total = NLMSG_HDRLEN + GENL_HDRLEN;
 
 	memset(buf, 0, sizeof(buf));
 	nlh->nlmsg_type = g_family;
-	/*
-	 * ACK, so a stream that is refused says so: without it a handler that returns an error is
-	 * silent, and the only way to tell a refusal from an answer is to stop waiting for one.
-	 */
-	nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	nlh->nlmsg_flags = flags;
 	nlh->nlmsg_seq = 1;
 	gh = (void *)NLMSG_DATA(nlh);
 	gh->cmd = cmd;
 	gh->version = KAUX_FAMILY_VERSION;
-	if (blob != NULL && len > 0) {
+	for (int i = 0; i < nattrs; i++) {
 		struct nlattr *a = (void *)(buf + total);
-		a->nla_type = ATTR_BLOB;
-		a->nla_len = NLA_HDRLEN + len;
-		memcpy((char *)a + NLA_HDRLEN, blob, len);
+
+		if (attrs[i].len < 0 ||
+		    attrs[i].len > (int)sizeof(buf) - total - NLA_HDRLEN)
+			return -1;
+		a->nla_type = attrs[i].type;
+		a->nla_len = NLA_HDRLEN + attrs[i].len;
+		if (attrs[i].data != NULL && attrs[i].len > 0)
+			memcpy((char *)a + NLA_HDRLEN, attrs[i].data,
+			       (size_t)attrs[i].len);
 		total += NLA_ALIGN(a->nla_len);
 	}
 	nlh->nlmsg_len = total;
 	return send(g_fd, buf, total, 0);
+}
+
+static int send_begin_cmd(unsigned int kind)
+{
+	struct nl_attr_spec a = { KAUX_ATTR_KIND, &kind, (int)sizeof(kind) };
+
+	return send_cmd_attrs(KAUX_CMD_BEGIN, NLM_F_REQUEST | NLM_F_ACK, &a, 1);
+}
+
+static int send_batch_cmd(unsigned int count, const void *records, int len)
+{
+	struct nl_attr_spec a[2] = {
+		{ KAUX_ATTR_COUNT, &count, (int)sizeof(count) },
+		{ KAUX_ATTR_RECORDS, records, len },
+	};
+
+	return send_cmd_attrs(KAUX_CMD_BATCH, NLM_F_REQUEST | NLM_F_ACK, a,
+			      len > 0 ? 2 : 1);
+}
+
+static int send_end_cmd(void)
+{
+	return send_cmd_attrs(KAUX_CMD_END, NLM_F_REQUEST | NLM_F_ACK, NULL, 0);
 }
 
 // One reply, read once: this test asks and looks, it does not pipeline.
@@ -86,71 +104,116 @@ static int recv_into(char *buf, int size)
 	return recv(g_fd, buf, size, 0);
 }
 
-static int status_read(unsigned int *inodes, unsigned int *offered,
-		       unsigned int *updates)
+static int status_read(struct kaux_status *st)
 {
 	char buf[8192];
 	int n;
 
-	send_cmd(CMD_STATUS, NULL, 0);
+	if (send_cmd_attrs(KAUX_CMD_STATUS, NLM_F_REQUEST, NULL, 0) < 0)
+		return -1;
 	n = recv_into(buf, sizeof(buf));
-	if (n < 0)
+	if (n < (int)(NLMSG_HDRLEN + GENL_HDRLEN))
 		return -1;
 	struct nlmsghdr *nlh = (void *)buf;
-	if (nlh->nlmsg_type == NLMSG_ERROR)
+	if (nlh->nlmsg_type == NLMSG_ERROR ||
+	    nlh->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN)
 		return -1;
+	int msg_len = (int)nlh->nlmsg_len < n ? (int)nlh->nlmsg_len : n;
 	struct genlmsghdr *gh = (void *)NLMSG_DATA(nlh);
-	int left = nlh->nlmsg_len - NLMSG_HDRLEN - GENL_HDRLEN;
+	int left = msg_len - NLMSG_HDRLEN - GENL_HDRLEN;
 	struct nlattr *a = (void *)((char *)gh + GENL_HDRLEN);
-	for (; left > 0; left -= NLA_ALIGN(a->nla_len),
-			 a = (void *)((char *)a + NLA_ALIGN(a->nla_len))) {
-		if ((a->nla_type & NLA_TYPE_MASK) == 2 &&
-		    a->nla_len >= NLA_HDRLEN + sizeof(struct kaux_status)) {
-			const struct kaux_status *st =
-				(const void *)((char *)a + NLA_HDRLEN);
-			*inodes = st->apk_inodes;
-			*offered = st->apk_offered;
-			*updates = st->apk_updates;
-			g_failed = st->apk_failed;
-			g_failed_total = st->apk_failed_total;
+	for (; left >= NLA_HDRLEN && a->nla_len >= NLA_HDRLEN &&
+	       a->nla_len <= left;
+	     left -= NLA_ALIGN(a->nla_len),
+	     a = (void *)((char *)a + NLA_ALIGN(a->nla_len))) {
+		if ((a->nla_type & NLA_TYPE_MASK) == KAUX_ATTR_STATUS &&
+		    a->nla_len >= NLA_HDRLEN + sizeof(*st)) {
+			memcpy(st, (char *)a + NLA_HDRLEN, sizeof(*st));
+			if (st->magic != KAUX_STATUS_MAGIC ||
+			    st->size != sizeof(*st) ||
+			    st->version != KAUX_FAMILY_VERSION)
+				return -1;
 			return 0;
 		}
 	}
 	return -1;
 }
 
+static int read_ack(int sent)
+{
+	struct {
+		struct nlmsghdr hdr;
+		struct nlmsgerr err;
+	} reply;
+
+	/* An error ACK can also echo the request after this fixed header. */
+	if (sent < 0 ||
+	    recv_into((char *)&reply, sizeof(reply)) < (int)sizeof(reply) ||
+	    reply.hdr.nlmsg_type != NLMSG_ERROR)
+		return -EPROTO;
+	return reply.err.error;
+}
+
+/* Exercise Generic Netlink attribute parsing before the module's doit handler. */
+static int check_batch_abort(int oversized)
+{
+	static const unsigned char large[KAUX_BATCH_BYTES + 1];
+	const struct kaux_policy_rec pair = { 10123u, 10124u };
+	const uint32_t count = 1;
+	const struct nl_attr_spec short_count[] = {
+		{ KAUX_ATTR_COUNT, &count, sizeof(count) - 1 },
+		{ KAUX_ATTR_RECORDS, &pair, sizeof(pair) },
+	};
+	struct kaux_status before, after;
+	int batch_rc, end_rc;
+
+	if (status_read(&before) ||
+	    read_ack(send_begin_cmd(KAUX_KIND_POLICY)) ||
+	    read_ack(send_batch_cmd(1, &pair, sizeof(pair))))
+		return -1;
+
+	if (oversized)
+		batch_rc = read_ack(send_batch_cmd(1, large, sizeof(large)));
+	else
+		batch_rc = read_ack(send_cmd_attrs(KAUX_CMD_BATCH,
+						   NLM_F_REQUEST | NLM_F_ACK,
+						   short_count, 2));
+	end_rc = read_ack(send_end_cmd());
+	if (status_read(&after))
+		return -1;
+	printf("init: %s BATCH=%d END=%d policy_updates=%u->%u\n",
+	       oversized ? "oversized RECORDS" : "short COUNT", batch_rc,
+	       end_rc, before.policy_updates, after.policy_updates);
+	return batch_rc != -EINVAL || end_rc != -EPERM ||
+	       before.policy_updates != after.policy_updates;
+}
+
 /*
- * A names stream: the same framing as the apk records, with a record per (caller, name). What the
- * module keeps is the names a caller may not see; the walk asks it before a name is looked up.
+ * A names stream: 8-byte kaux_name_rec headers followed by 4-byte-padded bytes.
  */
 static int push_names(const char *const *names, const unsigned int *callers,
 		      int n)
 {
 	char blob[8192];
-	unsigned int count = n;
-	unsigned int kind = KIND_NAMES;
 	char reply[256];
-	int at = 4;
+	int at = 0;
 	int got;
 
-	memcpy(blob, &count, 4);
 	for (int i = 0; i < n; i++) {
-		unsigned int op = OP_ADD;
+		struct kaux_name_rec r;
 		unsigned int len = (unsigned int)strlen(names[i]);
-		unsigned int padded = (len + 3) & ~3u;
+		unsigned int padded = (len + 3u) & ~3u;
 
-		memcpy(blob + at, &op, 4);
-		at += 4;
-		memcpy(blob + at, &callers[i], 4);
-		at += 4;
-		memcpy(blob + at, &len, 4);
-		at += 4;
+		r.caller = callers[i];
+		r.name_len = len;
+		memcpy(blob + at, &r, sizeof(r));
+		at += (int)sizeof(r);
 		memcpy(blob + at, names[i], len);
 		memset(blob + at + len, 0, padded - len);
 		at += (int)padded;
 	}
 
-	send_cmd(CMD_BEGIN, &kind, 4);
+	send_begin_cmd(KAUX_KIND_NAMES);
 	got = recv_into(reply, sizeof(reply));
 	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
 	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
@@ -158,7 +221,7 @@ static int push_names(const char *const *names, const unsigned int *callers,
 		       ((struct nlmsgerr *)NLMSG_DATA(reply))->error);
 		return -1;
 	}
-	send_cmd(CMD_BATCH, blob, at);
+	send_batch_cmd((unsigned int)n, blob, at);
 	got = recv_into(reply, sizeof(reply));
 	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
 	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
@@ -166,7 +229,7 @@ static int push_names(const char *const *names, const unsigned int *callers,
 		       ((struct nlmsgerr *)NLMSG_DATA(reply))->error);
 		return -1;
 	}
-	send_cmd(CMD_END, NULL, 0);
+	send_end_cmd();
 	got = recv_into(reply, sizeof(reply));
 	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
 	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
@@ -178,40 +241,25 @@ static int push_names(const char *const *names, const unsigned int *callers,
 }
 
 /*
- * A policy stream: the (caller, target uid) pairs, two words each. The directory half derives the uid
- * names from them; nothing else about the stream changes.
+ * A policy stream: the (caller, target uid) pairs, two words each.
  */
 static int push_policy(const unsigned int *pairs, int npairs)
 {
-	unsigned char blob[8192];
-	unsigned int count = (unsigned int)npairs;
-	unsigned int kind = 0u; /* KAUX_KIND_POLICY */
 	char reply[256];
-	int at = 4;
 	int got;
 
-	/*
-	 * One record is {caller, target}, eight bytes: the kernel appends the pairs directly to its
-	 * pair buffer and hands them to both halves.
-	 */
-	memcpy(blob, &count, 4);
-	for (int i = 0; i < npairs; i++) {
-		memcpy(blob + at, &pairs[i * 2], 4);
-		at += 4;
-		memcpy(blob + at, &pairs[i * 2 + 1], 4);
-		at += 4;
-	}
-	send_cmd(CMD_BEGIN, &kind, 4);
+	send_begin_cmd(KAUX_KIND_POLICY);
 	got = recv_into(reply, sizeof(reply));
 	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
 	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0)
 		return -1;
-	send_cmd(CMD_BATCH, blob, at);
+	send_batch_cmd((unsigned int)npairs, pairs,
+		       npairs * (int)sizeof(struct kaux_policy_rec));
 	got = recv_into(reply, sizeof(reply));
 	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
 	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0)
 		return -1;
-	send_cmd(CMD_END, NULL, 0);
+	send_end_cmd();
 	got = recv_into(reply, sizeof(reply));
 	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
 	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0)
@@ -219,46 +267,24 @@ static int push_policy(const unsigned int *pairs, int npairs)
 	return 0;
 }
 
-static int push_adds(const struct rec *recs, int n, const char *const *paths)
+static int push_apks(const struct kaux_apk_rec *recs, int n)
 {
-	char blob[8192];
-	unsigned int count = n;
-	int at = 4;
-
-	memcpy(blob, &count, 4);
-	for (int i = 0; i < n; i++) {
-		// A drop carries no path, and the caller says so by passing no array at all.
-		int plen = (paths != NULL && paths[i] != NULL) ?
-				   (int)strlen(paths[i]) :
-				   0;
-		memcpy(blob + at, &recs[i], sizeof(recs[i]));
-		at += sizeof(recs[i]);
-		if (plen > 0) {
-			memcpy(blob + at, paths[i], plen);
-			at += (plen + 3) & ~3;
-		}
-	}
-	unsigned int kind = KIND_APKS;
 	char reply[256];
 	int got;
 
 	printf("init: push BEGIN send\n");
-	send_cmd(CMD_BEGIN, &kind, 4);
+	send_begin_cmd(KAUX_KIND_APKS);
 	printf("init: push BEGIN sent\n");
 	got = recv_into(reply, sizeof(reply));
 	printf("init: push BEGIN reply %d\n", got);
-	/*
-	 * A request is answered by an error message in either case, and the ones that worked carry a
-	 * zero: a reply of that type is a refusal only when the error is not one.
-	 */
 	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
 	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
 		printf("init: BEGIN refused: %d\n",
 		       ((struct nlmsgerr *)NLMSG_DATA(reply))->error);
 		return -1;
 	}
-	printf("init: push BATCH %d bytes\n", at);
-	send_cmd(CMD_BATCH, blob, at);
+	printf("init: push BATCH %d bytes\n", n * (int)sizeof(*recs));
+	send_batch_cmd((unsigned int)n, recs, n * (int)sizeof(*recs));
 	printf("init: push BATCH sent\n");
 	got = recv_into(reply, sizeof(reply));
 	printf("init: push BATCH reply %d\n", got);
@@ -269,7 +295,7 @@ static int push_adds(const struct rec *recs, int n, const char *const *paths)
 		return -1;
 	}
 	printf("init: push END send\n");
-	send_cmd(CMD_END, NULL, 0);
+	send_end_cmd();
 	got = recv_into(reply, sizeof(reply));
 	printf("init: push END reply %d\n", got);
 	return 0;
@@ -319,20 +345,28 @@ static int ueventd_by_name(const char *name, const char *sysname)
 	return 0;
 }
 
-// One switch from the kernel command line: the records then carry a number no file can have.
+// Match whole arguments, including when the last one ends at the procfs newline.
 static int cmdline_has(const char *word)
 {
-	char buf[512];
-	int fd = open("/proc/cmdline", O_RDONLY), n;
+	FILE *file = fopen("/proc/cmdline", "r");
+	char *line = NULL, *args, *arg;
+	size_t capacity = 0;
+	int found = 0;
 
-	if (fd < 0)
+	if (!file)
 		return 0;
-	n = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (n <= 0)
-		return 0;
-	buf[n] = 0;
-	return strstr(buf, word) != NULL;
+	if (getline(&line, &capacity, file) > 0) {
+		args = line;
+		while ((arg = strsep(&args, " \t\r\n\v\f")) != NULL) {
+			if (strcmp(arg, word) == 0) {
+				found = 1;
+				break;
+			}
+		}
+	}
+	free(line);
+	fclose(file);
+	return found;
 }
 
 static unsigned long long now_us(void)
@@ -485,37 +519,6 @@ static void load(const char *path)
 {
 	int fd, rc;
 
-	/*
-	 * The module is loaded the way the device loads it when a loader is present: through the module's own
-	 * lkmloader, which resolves the symbols this kernel does not export before the module is asked for
-	 * them. A bare finit_module is what a kernel with every symbol exported needs, and it is the fallback.
-	 */
-	if (access("/lkmloader", X_OK) == 0) {
-		pid_t pid = fork();
-
-		if (pid == 0) {
-			execl("/lkmloader", "lkmloader", path, (char *)NULL);
-			printf("init: exec lkmloader: %s\n", strerror(errno));
-			_exit(127);
-		}
-		{
-			int status;
-
-			if (wait_child(pid, &status) < 0) {
-				atomic_fetch_add(&g_errors, 1);
-				return;
-			}
-			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-				atomic_fetch_add(&g_errors, 1);
-			printf("init: lkmloader -> exit %d (%s)\n",
-			       WIFEXITED(status) ? WEXITSTATUS(status) : -1,
-			       WIFEXITED(status) && WEXITSTATUS(status) == 0 ?
-				       "loaded" :
-				       "failed");
-			return;
-		}
-	}
-
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		printf("init: open %s: %s\n", path, strerror(errno));
@@ -561,55 +564,6 @@ static void mix_cand(char *out, const char *base, unsigned int len,
 }
 #endif
 
-/* Run the optional state daemon check and reap only the child we started. */
-static void check_stated(void)
-{
-	pid_t pid;
-
-	mkdir("/stated-root", 0700);
-	int salt =
-		open("/stated-root/.salt", O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (salt >= 0) {
-		unsigned char secret[32];
-		for (int i = 0; i < (int)sizeof(secret); i++)
-			secret[i] = (unsigned char)(i * 7 + 3);
-		(void)!write(salt, secret, sizeof(secret));
-		close(salt);
-	}
-	pid = fork();
-	if (pid < 0) {
-		atomic_fetch_add(&g_errors, 1);
-		printf("init: fork stated: %s\n", strerror(errno));
-		return;
-	}
-	if (pid == 0) {
-		setenv("STATED_ROOT", "/stated-root", 1);
-		setenv("STATED_PEER_UID", "0", 1);
-		execl("/stated", "stated", (char *)NULL);
-		printf("init: exec stated: %s\n", strerror(errno));
-		_exit(127);
-	}
-	sleep(4);
-	printf("init: stated log:\n");
-	int log = open("/stated-root/daemon.log", O_RDONLY);
-	if (log >= 0) {
-		char buf[4096];
-		ssize_t got = read(log, buf, sizeof(buf) - 1);
-		if (got > 0) {
-			buf[got] = '\0';
-			printf("%s", buf);
-		}
-		close(log);
-	}
-	if (kill(pid, SIGKILL) < 0 && errno != ESRCH) {
-		atomic_fetch_add(&g_errors, 1);
-		printf("init: kill stated: %s\n", strerror(errno));
-		return;
-	}
-	if (wait_child(pid, NULL) < 0)
-		atomic_fetch_add(&g_errors, 1);
-}
-
 int main(void)
 {
 	struct sockaddr_nl sa;
@@ -618,9 +572,9 @@ int main(void)
 	char names_buf[NFILES][64];
 	const char *names[NFILES];
 	unsigned long long inos[NFILES];
-	struct rec recs[NFILES];
-	unsigned int inodes = 0, offered = 0, updates = 0;
-	int sc_mode;
+	struct kaux_apk_rec recs[NFILES];
+	struct kaux_status status = { 0 };
+	int sc_mode, netlink_only;
 	int n, i;
 
 	int rc;
@@ -634,7 +588,10 @@ int main(void)
 	fs_mount("proc", "/proc", "proc");
 	fs_mount("sysfs", "/sys", "sysfs");
 	// The command line is only readable once proc is up, which is why this is not a declaration.
-	sc_mode = cmdline_has("tosya.sc");
+	netlink_only = cmdline_has("tosya.netlink");
+	sc_mode = !netlink_only && cmdline_has("tosya.sc");
+	if (netlink_only)
+		goto load_module;
 	/*
 	 * The files are on a disk, not in the initramfs: their inode numbers have to be the same ones
 	 * a second look would find, and a tmpfs hands out new numbers from a counter every time.
@@ -687,11 +644,9 @@ int main(void)
 	mkdir("/data", 0755);
 	if (mount("/work/data", "/data", NULL, MS_BIND, NULL) != 0)
 		printf("init: bind /data: %s\n", strerror(errno));
+load_module:
 	if (!cmdline_has("tosya.noload"))
 		load("/tosya.ko");
-
-	if (cmdline_has("tosya.stated") && access("/stated", X_OK) == 0)
-		check_stated();
 
 	/*
 	 * The ratio a native-root detector reads: syscall 45 is truncate on an unpatched kernel, and the
@@ -699,7 +654,7 @@ int main(void)
 	 * that it adds nothing that grows with the name, so the ratio must stay where the kernel puts it.
 	 * The side-channel run has its own timer and skips this one.
 	 */
-	if (!sc_mode) {
+	if (!sc_mode && !netlink_only) {
 		char longpath[128];
 		char shortpath[33];
 		enum { ITER = 20000 };
@@ -821,29 +776,50 @@ int main(void)
 		nlh->nlmsg_len = total;
 		send(g_fd, buf, total, 0);
 		n = recv(g_fd, buf, sizeof(buf), 0);
-		if (n > 0) {
+		if (n >= (int)(NLMSG_HDRLEN + GENL_HDRLEN)) {
 			struct nlmsghdr *r = (void *)buf;
-			struct genlmsghdr *rg = (void *)NLMSG_DATA(r);
-			int left = r->nlmsg_len - NLMSG_HDRLEN - GENL_HDRLEN;
-			struct nlattr *ra = (void *)((char *)rg + GENL_HDRLEN);
-			for (; left > 0;
-			     left -= NLA_ALIGN(ra->nla_len),
-			     ra = (void *)((char *)ra + NLA_ALIGN(ra->nla_len)))
-				if ((ra->nla_type & NLA_TYPE_MASK) ==
-				    CTRL_ATTR_FAMILY_ID) {
-					unsigned short id;
-					memcpy(&id, (char *)ra + NLA_HDRLEN, 2);
-					g_family = id;
-				}
+			if (r->nlmsg_type != NLMSG_ERROR &&
+			    r->nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN) {
+				int msg_len = (int)r->nlmsg_len < n ?
+						      (int)r->nlmsg_len :
+						      n;
+				struct genlmsghdr *rg = (void *)NLMSG_DATA(r);
+				int left = msg_len - NLMSG_HDRLEN - GENL_HDRLEN;
+				struct nlattr *ra =
+					(void *)((char *)rg + GENL_HDRLEN);
+				for (; left >= NLA_HDRLEN &&
+				       ra->nla_len >= NLA_HDRLEN &&
+				       ra->nla_len <= left;
+				     left -= NLA_ALIGN(ra->nla_len),
+				     ra = (void *)((char *)ra +
+						   NLA_ALIGN(ra->nla_len)))
+					if ((ra->nla_type & NLA_TYPE_MASK) ==
+						    CTRL_ATTR_FAMILY_ID &&
+					    ra->nla_len >= NLA_HDRLEN + 2) {
+						unsigned short id;
+						memcpy(&id,
+						       (char *)ra + NLA_HDRLEN,
+						       2);
+						g_family = id;
+					}
+			}
 		}
 	}
 	printf("init: %d cpus, family %d\n", (int)sysconf(_SC_NPROCESSORS_ONLN),
 	       g_family);
 	if (g_family <= 0) {
-		if (!cmdline_has("tosya.noload"))
+		if (netlink_only || !cmdline_has("tosya.noload"))
 			atomic_fetch_add(&g_errors, 1);
 		printf("init: no family, stopping\n");
 		goto out;
+	}
+	if (!sc_mode) {
+		if (check_batch_abort(0))
+			atomic_fetch_add(&g_errors, 1);
+		if (check_batch_abort(1))
+			atomic_fetch_add(&g_errors, 1);
+		if (netlink_only)
+			goto out;
 	}
 
 	/* The files exist once, so their names and numbers are real, and then their inodes are let go:
@@ -863,54 +839,50 @@ int main(void)
 	n = dir_inos("/work", names, inos, NFILES);
 	printf("init: %d files named from the directory\n", n);
 	for (i = 0; i < n; i++) {
-		recs[i].op = OP_ADD;
+		recs[i].ino = (uint64_t)inos[i];
+		recs[i].op = KAUX_OP_ADD;
 		recs[i].uid = 10000u + 123u;
 		recs[i].dev = 0;
-		recs[i].ino_low = (unsigned int)inos[i];
-		recs[i].ino_high = (unsigned int)(inos[i] >> 32);
-		recs[i].path_bytes = (unsigned int)strlen(names[i]);
+		recs[i].pad = 0;
 		char p[128];
 		snprintf(p, sizeof(p), "/work/%s", names[i]);
 		if (stat(p, &st) == 0) {
-			recs[i].dev = (unsigned int)st.st_dev;
-			recs[i].ino_low = (unsigned int)st.st_ino;
-			recs[i].ino_high =
-				(unsigned int)((unsigned long long)st.st_ino >>
-					       32);
+			recs[i].dev = (uint32_t)st.st_dev;
+			recs[i].ino = (uint64_t)st.st_ino;
 		}
 	}
 	g_nomatch = cmdline_has("tosya.nomatch");
 	g_tprev = now_us();
 	if (g_nomatch)
 		for (i = 0; i < n; i++)
-			recs[i].ino_high = 1u; /* a number no file can have */
+			recs[i].ino |= 1ULL
+				       << 32; /* a number no file can have */
 	// One stream per file: the module answers each end with its own line saying how many of its
 	// records met an inode, so a file that was never met is named by the pair.
 	if (cmdline_has("tosya.probe")) {
 		for (i = 0; i < n; i++) {
-			struct rec one = recs[i];
+			struct kaux_apk_rec one = recs[i];
 			struct stat st;
 			char p[128];
 			int sr;
 
 			snprintf(p, sizeof(p), "/work/%s", names[i]);
 			sr = stat(p, &st);
-			one.path_bytes = 0;
-			printf("init: probe %d %s low=%u high=%u dev=%u stat=%d",
-			       i, names[i], one.ino_low, one.ino_high, one.dev,
+			printf("init: probe %d %s ino=%llu dev=%u stat=%d", i,
+			       names[i], (unsigned long long)one.ino, one.dev,
 			       sr);
 			puts("");
-			push_adds(&one, 1, NULL);
+			push_apks(&one, 1);
 		}
 	}
 	printf("init: pushing %d records\n", n);
-	push_adds(recs, n, names);
-	status_read(&inodes, &offered, &updates);
+	push_apks(recs, n);
+	status_read(&status);
 	printf("init: t_push %llu ms", (now_us() - g_tprev) / 1000ull);
 	puts("");
 	g_tprev = now_us();
-	printf("init: after push: inodes=%u offered=%u updates=%u\n", inodes,
-	       offered, updates);
+	printf("init: after push: inodes=%u offered=%u updates=%u\n",
+	       status.apk_inodes, status.apk_offered, status.apk_updates);
 
 	// The side-channel hunt: the whole run is its own experiments, and it powers off at the end.
 	if (sc_mode)
@@ -920,10 +892,8 @@ int main(void)
 	 * The directory half. The records above named this process's own apk, and the open loop below
 	 * is what gives it that identity -- so the walk that follows is the one an app makes.
 	 */
-	status_read(&inodes, &offered, &updates);
+	status_read(&status);
 	{
-		static const char *const hidden_names[] = { "com.hidden.one" };
-		static const char *const other_names[] = { "com.hidden.two" };
 		struct stat d;
 		unsigned long long t0;
 		int r_hidden, r_visible, r_de, r_other;
@@ -1232,12 +1202,12 @@ int main(void)
 		if (fd >= 0)
 			close(fd);
 	}
-	status_read(&inodes, &offered, &updates);
+	status_read(&status);
 	printf("init: t_opens %llu ms", (now_us() - g_tprev) / 1000ull);
 	puts("");
 	g_tprev = now_us();
-	printf("init: after opens: inodes=%u offered=%u updates=%u\n", inodes,
-	       offered, updates);
+	printf("init: after opens: inodes=%u offered=%u updates=%u\n",
+	       status.apk_inodes, status.apk_offered, status.apk_updates);
 
 	/* Eight threads through create, open, read and unlink while the ledger is pushed again: the
 	 * index, the records and the two locks are all under contention for real here. */
@@ -1245,33 +1215,34 @@ int main(void)
 	int started = start_workers(th);
 
 	for (int round = 0; round < 40; round++) {
-		push_adds(recs, n, names);
+		push_apks(recs, n);
 		usleep(20000);
 	}
 	join_workers(th, started);
-	status_read(&inodes, &offered, &updates);
+	status_read(&status);
 	printf("init: t_stress %llu ms", (now_us() - g_tprev) / 1000ull);
 	puts("");
 	g_tprev = now_us();
 	printf("init: stress: %d ops, %d errors, inodes=%u updates=%u\n",
-	       atomic_load(&g_done), atomic_load(&g_errors), inodes, updates);
+	       atomic_load(&g_done), atomic_load(&g_errors), status.apk_inodes,
+	       status.apk_updates);
 
 	// Dropping what was named, with the push that follows it, gives the records back.
 	for (i = 0; i < n; i++) {
-		recs[i].op = OP_DEL;
-		recs[i].path_bytes = 0;
+		recs[i].op = KAUX_OP_DEL;
 		char p[128];
 		snprintf(p, sizeof(p), "/work/%s", names[i]);
 		unlink(p);
 	}
 	drop_caches();
-	push_adds(recs, n, NULL);
-	status_read(&inodes, &offered, &updates);
+	push_apks(recs, n);
+	status_read(&status);
 	printf("init: t_drops %llu ms", (now_us() - g_tprev) / 1000ull);
 	puts("");
 	g_tprev = now_us();
 	printf("init: after drops: inodes=%u offered=%u updates=%u failed=%u total=%u\n",
-	       inodes, offered, updates, g_failed, g_failed_total);
+	       status.apk_inodes, status.apk_offered, status.apk_updates,
+	       status.apk_failed, status.apk_failed_total);
 
 #ifdef COLLIDE_PROBE
 	/*
@@ -1493,7 +1464,8 @@ int main(void)
 #endif
 
 out:
-	printf("init: done, %d errors\n", atomic_load(&g_errors));
+	printf("init: %sdone, %d errors\n", netlink_only ? "netlink " : "",
+	       atomic_load(&g_errors));
 	sync();
 	reboot(RB_POWER_OFF);
 	/*

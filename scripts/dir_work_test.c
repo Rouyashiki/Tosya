@@ -264,7 +264,7 @@ static bool tosya_tag_pending(void)
 
 static const u32 g_test_token[4] = { 0x11111111u, 0x22222222u, 0x33333333u,
 				     0x44444444u };
-void tosya_token_get(u32 out[4]);
+void tosya_dir_key_get(u32 out[4]);
 
 static void d_add(struct dentry *dentry, struct inode *inode)
 {
@@ -330,7 +330,7 @@ static inline void __set_bit(unsigned int nr, unsigned long *addr)
 
 #include "dir_work_block.inc"
 
-void tosya_token_get(u32 out[4])
+void tosya_dir_key_get(u32 out[4])
 {
 	memcpy(out, g_test_token, sizeof(g_test_token));
 }

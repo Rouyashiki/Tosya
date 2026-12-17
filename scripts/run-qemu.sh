@@ -17,6 +17,7 @@
 #   iommu out of the way, which is what lets the kernel read the table at all.
 #
 #   scripts/run-qemu.sh [kmi]        default: android14-6.1
+#   TOSYA_CMDLINE=tosya.netlink scripts/run-qemu.sh [kmi]  # Netlink checks only
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -40,13 +41,6 @@ ko=build/ko/${kmi}_arm64_tosya.ko
 mkdir -p "$root/root"
 "$cc" -static -O1 -g -std=gnu2x -o "$root/root/init" scripts/qemu/init.c
 cp "$ko" "$root/root/tosya.ko"
-# The device loads the module through lkmloader; the harness does the same when it is given one.
-if [ -n "${TOSYA_QEMU_LOADER:-}" ]; then
-  cp -f "$TOSYA_QEMU_LOADER" "$root/root/lkmloader"
-fi
-if [ -n "${TOSYA_QEMU_STATED:-}" ]; then
-  cp -f "$TOSYA_QEMU_STATED" "$root/root/stated"
-fi
 ( cd "$root/root" && find . | cpio -o -H newc --quiet > "../initramfs.cpio" )
 if [ -n "${TOSYA_QEMU_IMAGE:-}" ]; then
   cp -f "$TOSYA_QEMU_IMAGE" "$root/Image"
@@ -54,15 +48,25 @@ else
   "$objcopy" -O binary "$ddk/kdir/$kmi/vmlinux" "$root/Image"
 fi
 
+cmdline=${TOSYA_CMDLINE:-}
+netlink_only=false
+case " ${cmdline//[[:space:]]/ } " in
+  *' tosya.netlink '*)
+    netlink_only=true
+    expected='init: netlink done, 0 errors'
+    ;;
+  *' tosya.sc '*) expected='sc: done' ;;
+  *) expected='init: done, 0 errors' ;;
+esac
 img=$root/apks.img
-if [ ! -f "$img" ]; then
+if ! "$netlink_only"; then
   truncate -s 64M "$img"
   sgdisk -Z -n 1:2048:0 -c 1:userdata -t 1:8300 "$img" >/dev/null
   mke2fs -q -t ext4 -O ^orphan_file,^metadata_csum_seed,^64bit,^metadata_csum -I 256 -b 4096 \
     -E offset=$((2048 * 512)) -F "$img" 12288
 fi
 
-echo "== $kmi, 8 cpus, $(stat -c%s "$root/Image") byte image, $(stat -c%s "$img") byte disk"
+echo "== $kmi, 8 cpus, $(stat -c%s "$root/Image") byte image"
 # Deterministic timing: every instruction costs the same virtual time, the clock the guest reads is driven by
 # that count instead of the host's, and TCG runs in one thread so the same boot does the same count twice.
 extra=()
@@ -70,7 +74,10 @@ if [ -n "${TOSYA_QEMU_ICOUNT:-}" ]; then
   extra=(-accel "tcg,thread=single" -icount "shift=${TOSYA_QEMU_ICOUNT},sleep=off" -rtc clock=vm)
 fi
 disk_args=()
-if grep -q '^CONFIG_BLK_DEV_NVME=y$' "$ddk/kdir/$kmi/.config" 2>/dev/null; then
+if "$netlink_only"; then
+  # Generic Netlink is local to the guest and needs no disk or network card.
+  extra+=(-nic none)
+elif grep -q '^CONFIG_BLK_DEV_NVME=y$' "$ddk/kdir/$kmi/.config" 2>/dev/null; then
   disk_args=(
     -device pcie-root-port,id=pcie_port1,chassis=1,slot=1
     -device nvme,id=nvme_ctrl0,serial=nvme-123456,bus=pcie_port1
@@ -87,14 +94,10 @@ fi
 timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu max -smp 8 -m 2048 "${extra[@]}" \
   -kernel "$root/Image" -initrd "$root/initramfs.cpio" \
   "${disk_args[@]}" \
-  -append "console=ttyAMA0,115200 rdinit=/init loglevel=7 ${TOSYA_CMDLINE:-}" \
+  -append "console=ttyAMA0,115200 rdinit=/init loglevel=7 $cmdline" \
   -nographic -no-reboot < /dev/null | tee "$root/console.log"
 
-# A clean shutdown alone says nothing about the guest assertions.
-case " ${TOSYA_CMDLINE:-} " in
-  *' tosya.sc '*) expected='sc: done' ;;
-  *) expected='init: done, 0 errors' ;;
-esac
+# A clean shutdown or a success marker from a different mode is insufficient.
 if ! grep -aFxq -e "$expected" -e "$expected"$'\r' "$root/console.log"; then
   echo "Missing guest success marker: $expected" >&2
   exit 1

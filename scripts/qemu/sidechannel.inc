@@ -216,10 +216,9 @@ static int sc_publish(const struct sc_pub *pub, int n)
 {
 	char blob[8192];
 	char reply[256];
-	unsigned int kind = KIND_NAMES;
 	int at, start = 0, got;
 
-	send_cmd(CMD_BEGIN, &kind, 4);
+	send_begin_cmd(KAUX_KIND_NAMES);
 	got = recv_into(reply, sizeof(reply));
 	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
 	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
@@ -229,29 +228,25 @@ static int sc_publish(const struct sc_pub *pub, int n)
 	while (start < n) {
 		unsigned int count = 0;
 
-		at = 4;
+		at = 0;
 		while (start < n) {
+			struct kaux_name_rec r;
 			const int len = (int)strlen(pub[start].name);
 			const int pad = (len + 3) & ~3;
-			const unsigned int op = OP_ADD;
-			const unsigned int l = (unsigned int)len;
 
-			if (at + 12 + pad > 7900)
+			if (at + (int)sizeof(r) + pad > 7900)
 				break;
-			memcpy(blob + at, &op, 4);
-			at += 4;
-			memcpy(blob + at, &pub[start].caller, 4);
-			at += 4;
-			memcpy(blob + at, &l, 4);
-			at += 4;
+			r.caller = pub[start].caller;
+			r.name_len = (uint32_t)len;
+			memcpy(blob + at, &r, sizeof(r));
+			at += (int)sizeof(r);
 			memcpy(blob + at, pub[start].name, (size_t)len);
 			memset(blob + at + len, 0, (size_t)(pad - len));
 			at += pad;
 			count++;
 			start++;
 		}
-		memcpy(blob, &count, 4);
-		send_cmd(CMD_BATCH, blob, at);
+		send_batch_cmd(count, blob, at);
 		got = recv_into(reply, sizeof(reply));
 		if (got > 0 &&
 		    ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
@@ -260,7 +255,7 @@ static int sc_publish(const struct sc_pub *pub, int n)
 			return -1;
 		}
 	}
-	send_cmd(CMD_END, NULL, 0);
+	send_end_cmd();
 	got = recv_into(reply, sizeof(reply));
 	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
 	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
