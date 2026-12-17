@@ -1,0 +1,63 @@
+name: Clang-Tidy
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+      - "feat/**"
+    paths:
+      - ".github/workflows/clang-tidy.yml"
+      - "cmake/ClangTidy.cmake"
+      - "src/tools/**"
+      - "src/include/kaux.h"
+  pull_request:
+    branches:
+      - main
+      - dev
+    paths:
+      - ".github/workflows/clang-tidy.yml"
+      - "cmake/ClangTidy.cmake"
+      - "src/tools/**"
+      - "src/include/kaux.h"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  ANDROID_NDK_VERSION: "30.0.16248370"
+
+jobs:
+  clang-tidy:
+    name: clang-tidy (userspace)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Android SDK and pinned NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ndk;30.0.16248370
+
+      - name: Configure and run Android clang-tidy
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          test -n "$sdk_root"
+          ndk_root="$sdk_root/ndk/$ANDROID_NDK_VERSION"
+          toolchain="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64"
+          test -x "$toolchain/bin/clang-tidy"
+          "$toolchain/bin/clang-tidy" --version
+
+          cmake -S src/tools -B build/clang-tidy -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ndk_root/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-31 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTOSYA_ENABLE_CLANG_TIDY=ON \
+            -DTOSYA_CLANG_TIDY_PROGRAM="$toolchain/bin/clang-tidy"
+
+          cmake --build build/clang-tidy --target uidbench tosya-sync --parallel "$(nproc)"

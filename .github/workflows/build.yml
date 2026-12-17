@@ -1,23 +1,31 @@
-name: build
+name: Build Tosya Module
 
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
+    branches:
+      - main
+      - dev
+      - "feat/**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
-
-# One job per kernel family, in parallel, each inside the image that family is built in.
-#
 
 permissions:
   contents: read
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  ANDROID_NDK_VERSION: "30.0.16248370"
+
 jobs:
-  ko:
+  build-ko:
     name: tosya.ko (${{ matrix.kmi }})
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/ylarod/ddk:${{ matrix.kmi }}-20260828
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20261202
       options: --privileged
     strategy:
       fail-fast: false
@@ -30,22 +38,262 @@ jobs:
           - {kmi: android14-6.1, clang: clang-r487747c}
           - {kmi: android15-6.6, clang: clang-r510928}
           - {kmi: android16-6.12, clang: clang-r536225}
-          - {kmi: android17-6.18, clang: clang-r584948c}
+          - {kmi: android17-6.18-kg5, clang: clang-r584948c}
+          - {kmi: android17-6.18-kg6, clang: clang-r596125}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Check formatting
-        if: matrix.kmi == 'android17-6.18'
-        # Run once in the newest DDK image (clang-format 22); android12-5.10 carries clang-format 12
-        # which rejects InheritParentConfig and disagrees with modern clang-format on ternary wrapping.
-        run: bash scripts/check-format.sh
-      - name: Build
+
+      - name: Build kernel module
         run: |
           set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           TOSYA_KBUILD_JOBS="$(nproc)" bash scripts/build-kmi.sh \
             "${{ matrix.kmi }}" "${{ matrix.clang }}" \
             "$RUNNER_TEMP/stage/${{ matrix.kmi }}" \
             "out/${{ matrix.kmi }}_arm64_tosya.ko"
           NM="/opt/ddk/clang/${{ matrix.clang }}/bin/llvm-nm" \
-            bash scripts/check-undefined.sh out/*.ko
+            bash scripts/check-undefined.sh "out/${{ matrix.kmi }}_arm64_tosya.ko"
+
+      - name: Upload kernel module
+        uses: actions/upload-artifact@v7
+        with:
+          name: tosya-ko-${{ matrix.kmi }}
+          path: out/${{ matrix.kmi }}_arm64_tosya.ko
+          if-no-files-found: error
+
+  build-tools:
+    name: Build ARM64 userspace tools
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Android SDK and pinned NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ndk;30.0.16248370
+
+      - name: Build and strip tosya-sync and uidbench
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          test -n "$sdk_root"
+          ndk_root="$sdk_root/ndk/$ANDROID_NDK_VERSION"
+          toolchain="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64"
+          test -x "$toolchain/bin/clang"
+          test -x "$toolchain/bin/llvm-strip"
+
+          cmake -S src/tools -B build/tools -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ndk_root/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-31 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTOSYA_ENABLE_CLANG_TIDY=OFF
+          cmake --build build/tools --target tosya-sync uidbench --parallel "$(nproc)"
+
+          mkdir -p build/dist
+          cp build/tools/tosya-sync build/tools/uidbench build/dist/
+          "$toolchain/bin/llvm-strip" --strip-all build/dist/tosya-sync build/dist/uidbench
+          test -s build/dist/tosya-sync
+          test -s build/dist/uidbench
+          ls -lh build/dist/
+
+      - name: Upload userspace tools
+        uses: actions/upload-artifact@v7
+        with:
+          name: tosya-tools-arm64
+          path: |
+            build/dist/tosya-sync
+            build/dist/uidbench
+          if-no-files-found: error
+
+  package:
+    name: Package all-KMI module
+    needs: [build-ko, build-tools]
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+      version_code: ${{ steps.pack.outputs.version_code }}
+      zip_name: ${{ steps.pack.outputs.zip_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download kernel modules
+        uses: actions/download-artifact@v8
+        with:
+          pattern: tosya-ko-*
+          path: build/ko
+          merge-multiple: true
+
+      - name: Download userspace tools
+        uses: actions/download-artifact@v8
+        with:
+          name: tosya-tools-arm64
+          path: build/dist
+
+      - name: Test KMI mapping
+        run: bash scripts/test-kmi-map.sh
+
+      - name: Pack and verify module ZIP
+        id: pack
+        run: |
+          set -euo pipefail
+          python3 scripts/pack-module.py \
+            --ko-dir build/ko \
+            --sync-bin build/dist/tosya-sync \
+            --uidbench build/dist/uidbench \
+            --out-dir dist
+
+          shopt -s nullglob
+          zips=(dist/Tosya-*.zip)
+          if [ "${#zips[@]}" -ne 1 ]; then
+            echo "Expected exactly one Tosya module ZIP in dist/" >&2
+            exit 1
+          fi
+          zip_path="${zips[0]}"
+          zip_name="$(basename "$zip_path")"
+
+          module_prop="$(unzip -p "$zip_path" module.prop | tr -d '\r')"
+          version="$(sed -n 's/^version=//p' <<< "$module_prop")"
+          version_code="$(sed -n 's/^versionCode=//p' <<< "$module_prop")"
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]
+          [[ "$version_code" =~ ^[0-9]+$ ]]
+          [[ "$version" == *-"$version_code" ]]
+          [[ "$zip_name" == "Tosya-${version}-all-kmi-arm64.zip" ]]
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
+          echo "zip_name=$zip_name" >> "$GITHUB_OUTPUT"
+          unzip -Z1 "$zip_path" | sort
+
+      - name: Upload module ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: tosya-module-${{ steps.pack.outputs.version }}
+          path: dist/Tosya-*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: package
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download module ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: tosya-module-${{ needs.package.outputs.version }}
+          path: dist
+
+      - name: Prepare release metadata and checksum
+        id: meta
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(Tosya-*-all-kmi-arm64.zip)
+          if [ "${#packages[@]}" -ne 1 ]; then
+            echo "Expected exactly one all-KMI Tosya module ZIP." >&2
+            exit 1
+          fi
+
+          module_prop="$(unzip -p "${packages[0]}" module.prop | tr -d '\r')"
+          version="$(sed -n 's/^version=//p' <<< "$module_prop")"
+          version_code="$(sed -n 's/^versionCode=//p' <<< "$module_prop")"
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]
+          [[ "$version_code" =~ ^[0-9]+$ ]]
+          [[ "$version" == *-"$version_code" ]]
+          [[ "${packages[0]}" == "Tosya-${version}-all-kmi-arm64.zip" ]]
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag_name="$GITHUB_REF_NAME"
+            release_name="Tosya ${version}"
+          else
+            tag_name="ci-${GITHUB_RUN_ID}"
+            release_name="Tosya ${version} (CI ${GITHUB_RUN_NUMBER})"
+          fi
+
+          {
+            echo "version=$version"
+            echo "version_code=$version_code"
+            echo "tag_name=$tag_name"
+            echo "release_name=$release_name"
+          } >> "$GITHUB_OUTPUT"
+          sha256sum "${packages[0]}" > SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.meta.outputs.release_name }}
+          prerelease: false
+          make_latest: legacy
+          overwrite_files: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/Tosya-*-all-kmi-arm64.zip
+            dist/SHA256SUMS
+          body: |
+            Automated all-KMI module build.
+
+            - Version: `${{ steps.meta.outputs.version }}`
+            - Version code: `${{ steps.meta.outputs.version_code }}`
+            - Ref: `${{ github.ref_name }}`
+            - Commit: `${{ github.sha }}`
+            - Build: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  post-telegram:
+    name: Post module to Telegram
+    needs: package
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Download module ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: tosya-module-${{ needs.package.outputs.version }}
+          path: dist
+
+      - name: Upload module ZIP to Telegram
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          SESSION_STRING: ${{ secrets.SESSION_STRING }}
+          MESSAGE_THREAD_ID: ${{ secrets.MESSAGE_THREAD_ID }}
+          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TITLE: "Tosya Module (all KMI)"
+          VERSION: ${{ needs.package.outputs.version }}
+          VERSION_CODE: ${{ needs.package.outputs.version_code }}
+          BRANCH: ${{ github.ref_name }}
+          ZIP_NAME: ${{ needs.package.outputs.zip_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "BOT_TOKEN or CHAT_ID is not set; skipping Telegram upload."
+            exit 0
+          fi
+          if [ -z "${COMMIT_MESSAGE:-}" ]; then
+            COMMIT_MESSAGE="$(git log -1 --pretty=%B)"
+            export COMMIT_MESSAGE
+          fi
+          python -m pip install --quiet telethon==1.34.0
+          test -f "dist/${ZIP_NAME}"
+          python scripts/tosyabot.py "dist/${ZIP_NAME}"

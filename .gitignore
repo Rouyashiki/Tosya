@@ -17,3 +17,6 @@ __pycache__/
 .scratch/
 /build*/
 .pi
+
+# Telegram bot session cache.
+scripts/.tosyabot_session

@@ -1,0 +1,40 @@
+name: ClangFormat check
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+
+      - name: Install clang-format
+        run: python -m pip install clang-format==22.1.8
+
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+          CLANG_FORMAT="$(command -v clang-format)"
+          version="$("$CLANG_FORMAT" --version)"
+          echo "$version"
+          [[ "$version" == *"22.1.8"* ]]
+          CLANG_FORMAT="$CLANG_FORMAT" bash scripts/check-format.sh
