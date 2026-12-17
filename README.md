@@ -1,68 +1,21 @@
 # Tosya
 
-> *Тося*
+ARM64 Android GKI kernel module (`tosya.ko`) for kernel-side UID existence and package data-directory hiding, paired with `tosya-sync`, a zero-dependency C++20 daemon that synchronizes Hide My Applist (HMA / HMA-OSS) rules over Generic Netlink v9. Maintained under [Rouyashiki](https://github.com/Rouyashiki).
 
-*This article is a stub. You can help the Z.A.T.O Wiki by expanding it.*
+## Components
 
-| | |
-|---|---|
-| **Full name** | Tosya (Тося) |
-| **Gender** | Female |
-| **Status** | Deceased |
-| **Hair** | Ear-length light grey, straight-cut bangs |
-| **Eyes** | Light green, red pupils |
-| **Wears** | School uniform, black apron, red pin |
-| **Nature** | Unresolved |
+- `tosya.ko`: Unified ARM64 callsite `BL` hook engine (`find_user`, `commit_creds`, `lookup_fast`, `unlock_new_inode`, `evict`) covering `android12-5.10`, `android13-5.10`, `android13-5.15`, `android14-5.15`, `android14-6.1`, `android15-6.6`, `android16-6.12`, `android17-6.18-kg5`, and `android17-6.18-kg6`.
+- `tosya-sync`: Event-driven HMA / HMA-OSS synchronizer and CLI (`ping`, `status`, `refresh`, `explain`, `list`) reading Android ABX and text `packages.xml`.
 
-**Tosya** is a character in Ferry/nopanamaman's visual novel, *Z.A.T.O // I Love the World and Everything In It*.
+## Installation
 
-## Appearance
+- **Requirements**: ARM64 device running a supported GKI kernel; KernelSU or APatch recommended (Magisk supported with fallback `insmod`).
+- Flash the module ZIP (`Tosya-vX.X.X-YYYYY-all-kmi-arm64.zip`) in your root manager and reboot.
+- Tap **Action** in the manager to inspect live kernel status, view recent logs, or trigger an immediate HMA sync.
 
-Tosya has short ear-length light grey hair, with chin-length strands framing her face and straight cut
-bangs down to just above her eyes. Her eyes are light green, with red pupils.
+## Documentation & License
 
-She wears the school uniform, which consists of a long-sleeved knee-length brown dress with a white
-lace trim along the bottom, and a plain white collar with a small white bow tied just underneath. A
-black apron with a large pocket is worn over top, a small red pin -- presumably a Komsomol's pin -- on
-the right side. Black pants are worn underneath. Over top, she wears a knee-length white button-up
-jacket.
-
-## Background
-
-Tosya is either an independent being created through the Code, or a manifestation of Asya's psyche.
-The game leaves the question open on purpose, and nothing about her seen from the outside tells the two
-apart: she is only ever herself in the answers she gives.
-
-*TBA*
-
-## Personality
-
-In the ending, Tosya displays expressions, poses, and mannerisms reminiscent of Marina, Ira, and Vadim.
-In the DLC, Ferry states that "Tosya holds similar poses to Vadim and Ira, while some of her expressions
-copy Marina's," suggesting that Tosya's personality incorporates traits of Asya's friends.
-
-## Relationships
-
-### Asya
-
-Asya is Tosya's closest companion and the person she loves most. Tosya regards Asya as her best friend
-and devotes herself to supporting and protecting her. Depending on the interpretation of the game's
-ending, Tosya is either an independent being created through the Code or a manifestation of Asya's
-psyche, making their relationship one of deep emotional dependence and mutual affection. The game
-intentionally leaves Tosya's true nature ambiguous.
-
-## Trivia
-
-*TBA*
-
-## See also
-
-* [Tosya](https://zato.fandom.com/wiki/Tosya) on the Z.A.T.O Wiki -- appearances, sprites, and the rest of the cast
-* [The Code](docs/design.md) -- what she is made of
-* [Putting her together](docs/build.md) -- how she is assembled, and how she is let out
-* [LICENSE](LICENSE) -- GPL-2.0
-
-----
-
-Article text adapted from the [Z.A.T.O Wiki](https://zato.fandom.com/wiki/Tosya) (CC BY-SA), where
-she comes from in the first place.
+- [Design](docs/design.md)
+- [Build](docs/build.md)
+- [Changelog](CHANGELOG.md)
+- [LICENSE](LICENSE) (GPL-2.0)
