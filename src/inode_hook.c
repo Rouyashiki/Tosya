@@ -335,7 +335,7 @@ int tosya_apk_stream_locked(u32 op, u32 uid, u32 dev, u64 ino, const char *path,
 	return shadow_arm(dev, ino, uid);
 }
 
-static u32 shadow_detach_reclaimed_locked(struct rcu_head **reap)
+static u32 shadow_detach_reclaimed_locked(struct tosya_shadow **reap)
 {
 	u32 i, detached = 0;
 
@@ -347,35 +347,33 @@ static u32 shadow_detach_reclaimed_locked(struct rcu_head **reap)
 			continue;
 		}
 		WRITE_ONCE(s->parked, true);
-		s->rcu.next = *reap;
-		*reap = &s->rcu;
+		s->reap_next = *reap;
+		*reap = s;
 		g_shadow[i] = g_shadow[--g_shadow_n];
 		detached++;
 	}
 	return detached;
 }
 
-static void shadow_restore_reclaimed_locked(struct rcu_head **reap)
+static void shadow_restore_reclaimed_locked(struct tosya_shadow **reap)
 {
 	while (*reap != NULL) {
-		struct tosya_shadow *s =
-			container_of(*reap, struct tosya_shadow, rcu);
+		struct tosya_shadow *s = *reap;
 
-		*reap = s->rcu.next;
-		s->rcu.next = NULL;
+		*reap = s->reap_next;
+		s->reap_next = NULL;
 		if (g_shadow_n < TOSYA_APK_MAX)
 			g_shadow[g_shadow_n++] = s;
 	}
 }
 
-static void shadow_free_reclaimed(struct rcu_head *reap)
+static void shadow_free_reclaimed(struct tosya_shadow *reap)
 {
 	while (reap != NULL) {
-		struct tosya_shadow *s =
-			container_of(reap, struct tosya_shadow, rcu);
+		struct tosya_shadow *s = reap;
 
-		reap = reap->next;
-		s->rcu.next = NULL;
+		reap = s->reap_next;
+		s->reap_next = NULL;
 		kvfree_rcu(s, rcu);
 	}
 }
@@ -383,7 +381,7 @@ static void shadow_free_reclaimed(struct rcu_head *reap)
 /* Publish rebuilt cuckoo index, sweep cached inodes, and RCU-free reclaimed records. */
 u32 tosya_apk_stream_finish(void)
 {
-	struct rcu_head *reap = NULL;
+	struct tosya_shadow *reap = NULL;
 	u32 i, left = 0, attached = 0;
 
 	mutex_lock(&g_shadow_lock);

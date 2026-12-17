@@ -21,7 +21,10 @@ struct tosya_shadow {
 	u64 ino;
 	bool parked;
 	bool reclaimed;
-	struct rcu_head rcu;
+	union {
+		struct tosya_shadow *reap_next;
+		struct rcu_head rcu;
+	};
 };
 
 #ifndef TOSYA_SHADOW_DEV_MAX
