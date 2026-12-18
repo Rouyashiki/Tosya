@@ -165,9 +165,11 @@ jobs:
           [[ "$version" == *-"$version_code" ]]
           [[ "$zip_name" == "Tosya-${version}-all-kmi-arm64.zip" ]]
 
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
-          echo "zip_name=$zip_name" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "version_code=$version_code"
+            echo "zip_name=$zip_name"
+          } >> "$GITHUB_OUTPUT"
           unzip -Z1 "$zip_path" | sort
 
       - name: Upload module ZIP
@@ -184,6 +186,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
     steps:
       - name: Download module ZIP
         uses: actions/download-artifact@v8
@@ -249,6 +255,49 @@ jobs:
             - Ref: `${{ github.ref_name }}`
             - Commit: `${{ github.sha }}`
             - Build: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  publish-update:
+    name: Publish Cloudflare Pages update feed
+    needs: release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Rouyashiki/Tosya'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: tosyaupdates-main
+      queue: max
+    env:
+      RELEASE_TAG: ${{ needs.release.outputs.tag_name }}
+      VERSION: ${{ needs.release.outputs.version }}
+      VERSION_CODE: ${{ needs.release.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the published module and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "Tosya-${VERSION}-all-kmi-arm64.zip" --pattern SHA256SUMS
+
+      - name: Prepare the update feed if the release is newer
+        id: feed
+        run: python3 scripts/pages-update.py prepare
+
+      - name: Deploy the production feed
+        if: steps.feed.outputs.publish == 'true'
+        id: pages
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy pages-payload --project-name=tosyaupdates --branch=main
+
+      - name: Verify the public feed and module download
+        if: steps.feed.outputs.publish == 'true'
+        env:
+          PAGES_ENVIRONMENT: ${{ steps.pages.outputs.pages-environment }}
+        run: python3 scripts/pages-update.py verify
 
   post-telegram:
     name: Post module to Telegram

@@ -1,0 +1,8 @@
+/
+  Cache-Control: no-cache
+/update.json
+  Cache-Control: no-store
+/changelog.md
+  Cache-Control: no-cache
+/SHA256SUMS
+  Cache-Control: no-cache

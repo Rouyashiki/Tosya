@@ -5,3 +5,4 @@ versionCode=10000
 author=Rouyashiki Developers
 description=Standalone kernel module, try to solve hma's some problem
 actionIcon=icon.png
+updateJson=https://tosyaupdates.rouyashiki.org/update.json

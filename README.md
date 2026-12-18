@@ -27,7 +27,7 @@ During installation, the matching kernel module for your device is selected auto
 ## Usage & Troubleshooting
 
 - **Check status & force sync**: Tap **Action** on the Tosya module in your root manager to inspect live kernel status, view recent sync logs, and trigger an immediate HMA sync (or load immediately on a fresh KernelSU install).
-- **Updating**: Flash the newer ZIP in your root manager. Reboot if the kernel module changes or if the installer or sync log reports that the running daemon cannot hand over its state.
+- **Updating**: Use the update button in a compatible root manager or flash the newer ZIP manually. If your installed version predates the [update feed](https://tosyaupdates.rouyashiki.org/), install a recent build manually once. Reboot if the kernel module changes or if the installer or sync log reports that the running daemon cannot hand over its state.
 - **Optional CLI** (root shell: `su -c /data/adb/modules/tosya/bin/tosya-sync <command>`):
   - `status` — show live kernel status and active rule counts.
   - `explain <caller> <target>` — show what the local HMA rules would do for this pair and why.
