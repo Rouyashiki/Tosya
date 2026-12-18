@@ -228,9 +228,18 @@ int tosya_dir_compat_prepare_reclaim(struct inode *inode)
 		goto out;
 	}
 	for (i = 0; i < g_sops_used; i++) {
-		if (native == g_sops[i].address &&
-		    memcmp(native, &g_sops[i].ops, sizeof(*native)) == 0)
+		struct super_operations partial;
+
+		if (native != g_sops[i].address)
+			continue;
+		if (memcmp(native, &g_sops[i].ops, sizeof(*native)) == 0)
 			goto out;
+		/* A published evict callback owns this immutable slot permanently.
+		 * Resume its missing put_super store without wrapping evict again. */
+		memcpy(&partial, &g_sops[i].ops, sizeof(partial));
+		partial.put_super = g_sops[i].native.put_super;
+		if (memcmp(native, &partial, sizeof(*native)) == 0)
+			goto patch_put_super;
 	}
 	if (i == COMPAT_CALLBACK_SLOTS) {
 		rc = -ENOSPC;
@@ -249,7 +258,6 @@ int tosya_dir_compat_prepare_reclaim(struct inode *inode)
 		g_sops[i].address = native;
 		g_sops[i].ops.evict_inode = g_evict[i];
 		g_sops[i].ops.put_super = g_put_super[i];
-		g_sops_used++;
 	}
 	/* kernfs_root_from_sb() compares s_op with kernfs_sops by address,
 	 * including inlined copies. Keep that identity for every filesystem.
@@ -259,11 +267,14 @@ int tosya_dir_compat_prepare_reclaim(struct inode *inode)
 		(unsigned long *)&native->evict_inode,
 		(unsigned long)g_sops[i].native.evict_inode,
 		(unsigned long)g_sops[i].ops.evict_inode);
-	if (rc == 0)
-		rc = tosya_patch_data_pointer(
-			(unsigned long *)&native->put_super,
-			(unsigned long)g_sops[i].native.put_super,
-			(unsigned long)g_sops[i].ops.put_super);
+	if (rc != 0)
+		goto out;
+	/* A failed first store publishes nothing, so its slot remains available. */
+	g_sops_used++;
+patch_put_super:
+	rc = tosya_patch_data_pointer((unsigned long *)&native->put_super,
+				      (unsigned long)g_sops[i].native.put_super,
+				      (unsigned long)g_sops[i].ops.put_super);
 out:
 	mutex_unlock(&g_sops_lock);
 	return rc;
