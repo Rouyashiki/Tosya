@@ -602,6 +602,8 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh,
     } else {
         // Do not leave a previous success visible if the final status read failed.
         report_status_failure();
+        // Keep the daemon's retry timer armed until the status can be refreshed.
+        return false;
     }
     return apk_ok;
 }
