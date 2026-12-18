@@ -110,6 +110,8 @@ struct dir_guard {
 		iop; // per-parent copy (offset 0 so (dir_guard *)i_op == g)
 	struct dir_index __rcu *idx;
 	struct inode *inode; // observed pointer while LIVE, no igrab()
+	struct super_block
+		*sb; // identity only; compat put_super retires dormant records
 	const struct inode_operations *orig;
 	unsigned long salt; // observed numeric parent dentry addr, no dget()
 	unsigned long pending_salt; // observed drift addr queued for rebuild

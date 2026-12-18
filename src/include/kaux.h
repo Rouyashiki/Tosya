@@ -127,6 +127,8 @@ struct kaux_status {
 #define KAUX_F_D_LOOKUP 0x80u
 /* APK records may have changed since the last END counted active inodes. */
 #define KAUX_F_APKS_PENDING 0x100u
+/* Directory-only REF-walk / s_op fallback; does not imply APK reclaim. */
+#define KAUX_F_DIR_COMPAT 0x200u
 
 KAUX_STATIC_ASSERT(sizeof(struct kaux_apk_rec) == 24,
 		   "kaux_apk_rec is the wire image");

@@ -7,17 +7,19 @@ One file per mechanism, so that what can be swapped is a swap of a file and not 
 ```
 callsite.c        unified ARM64 callsite BL hook engine: single-pass .text scan,
                   shared RO/X near-island veneers, and batch stop_machine publication
+probe.c           bounded caller inspection with distinct absent/unreadable results
 inline_alloc.c    private near-island page allocation and RW/NX to RO/X sealing
 a64_scan.c        abstract interpreter for recovering struct nameidata offsets from lookup_fast
 hooks.c           callsite BL handlers and install/fallback orchestration
 hooks_asm.S       zero-stack, zero-PAC ARM64 fast-path stubs with asm-offsets
-patch.c           kallsyms resolution, safe text reads, and atomic batch instruction patching
+patch.c           kallsyms resolution, safe reads, instruction batches, and core-data pointer writes
 inode_hook.c      per-file file_operations shadow open for naming isolated children
 inode_index.c     RCU-published two-bucket cuckoo index for tracked (dev, ino) pairs
 dir_mask.c        name hashing, synthetic mask generation, and generational mask pool
 dir_index.c       per-parent single-cacheline 3-way bucket index
 dir_guard.c       VFS i_op guards, lookup masking, write/rename guards, and publication
 dir_hook.c        parent directory registration, per-boot 128-bit random seed, and cgroup uid_<n>
+dir_compat.c      VFS comparison/reclaim callbacks and permission-reader synchronization
 policy.c          hot-path UID hiding query and RCU snapshot lifecycle
 policy_build.c    caller rule-group folding and target-line layout builder
 tag.c status.c    per-task birth identity tags and module status reporting
@@ -26,8 +28,9 @@ netlink.c         privileged Generic Netlink v10 BEGIN/BATCH/END control plane
 
 ## Unified callsite BL hook
 
-All kernel function interceptions use one mechanism: rewriting direct `BL` instructions in core
-kernel text (`[_stext, _etext)`) that target the hooked symbol.
+The direct backend rewrites `BL` instructions in core kernel text (`[_stext, _etext)`)
+that target the hooked symbol. Caller inspection selects reachable targets before installation;
+VFS callbacks and the eviction tracepoint provide the fallback paths described below.
 
 | target | role |
 | --- | --- |
@@ -38,7 +41,8 @@ kernel text (`[_stext, _etext)`) that target the hooked symbol.
 | `d_alloc_parallel` | in-lookup dentry masking on cold miss paths |
 | `security_inode_rename` | cross-directory rename write guard for protected parents |
 | `unlock_new_inode` | shadow newly instantiated APK/lib inodes and rebind dormant directory guards |
-| `evict` / `android_vh_evict` | reclaim shadow and directory guard records on inode eviction |
+| `evict` | reclaim shadow and directory guard records on inode eviction |
+| `d_splice_alias` | rebind dormant directory guards before alias publication in the VFS fallback |
 
 The original function bodies are never modified or relocated: no displaced-prefix trampoline,
 no PAC/BTI prologue re-signing, no syscall table patching, and no LSM hook list patching.
@@ -52,6 +56,50 @@ arguments, `NZCV`, and Shadow Call Stack (`x18`), and lands on `BTI c` / `PAC*SP
 rewritten `BL` instructions are verified and published atomically in a single `stop_machine()`
 pass via `aarch64_insn_patch_text_nosync()`, with a permanent module reference held prior to
 publication.
+
+## VFS fallback selection and lifetime
+
+Fallback selection uses the running kernel's symbols and verified call paths across supported
+KMIs. It does not depend on a device name or kernel release. Symbol ranges come from kallsyms
+size/offset lookup, with symbol walking as a fallback. Bounded caller probes distinguish a
+confirmed call, a completed negative scan, and an inspection error. Read failures and truncated
+negative scans propagate errors. Caller-restricted installation checks every available caller
+and cold section before publishing the batch.
+
+| Capability | Selection |
+| --- | --- |
+| Fast walk | Use verified `lookup_fast` calls with a recovered `nameidata` layout, or verified `__d_lookup_rcu` calls. |
+| REF lookup | Select `d_lookup` or `__d_lookup` from their reachable caller paths. |
+| General inode reclaim | Use `evict` only when reachable from `iput` / `iput_final`; otherwise try `android_vh_evict`. |
+| Directory VFS fallback | When direct fast-walk coverage is unavailable, verify all supplemental REF/alias paths and required installed hooks before enabling `DIR_COMPAT`. |
+
+The directory fallback is automatic by default; `dir_compat=0` disables it for diagnosis.
+Its current prerequisites include separate `__d_lookup` calls in `walk_component`,
+`path_lookupat` and `path_openat`, plus `f2fs_lookup` calling `d_splice_alias`. The latter
+covers alias publication when inode initialization inlines `unlock_new_inode`. Required UID,
+lookup, allocation, rename and inode-initialization hooks must also install successfully.
+
+For ruled lookups, the guarded `i_op->permission` callback converts an RCU walk to a REF walk
+with `-ECHILD`. Native permission checks remain in force. A parent `d_compare` callback rejects
+ruled positive cache matches, including inlined REF lookups, while preserving native comparison
+and other dentry operations. New aliases receive the same coverage before their REF walk proceeds.
+
+Directory retirement uses `s_op->evict_inode` and `s_op->put_super`. Each published callback
+retains an immutable native-operation snapshot, and the original `s_op` address is preserved
+for filesystems that compare table identity. A temporary RW/NX alias permits aligned pointer
+compare/exchange only within core kernel data. A partial write leaves valid, permanently owned
+callbacks and does not publish a guard. Fixed callback slots bound storage without retaining
+inode, dentry or superblock references. Unmount retires dormant guards before superblock reuse.
+
+First registration prepares reclaim and alias coverage before publishing the guard. Refresh
+reuses a live guard's installed reclaim chain and checks its current alias; it does not rerun
+first-install validation on a later owner's replacement operation table. Publishing an inode
+permission wrapper drains old readers before clearing `IOP_FASTPERM` when required.
+
+`DIR_COMPAT` reports directory coverage separately from `LOOKUP_FAST` and `EVICT`. In particular,
+directory reclaim callbacks do not supply general APK shadow retirement, so a missing `EVICT`
+capability remains visible in status. The extra comparisons and RCU-to-REF transitions can
+change lookup cost; direct hooks remain preferred when their paths are available.
 
 ## Queries
 

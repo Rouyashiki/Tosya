@@ -120,8 +120,11 @@ static int scan_range(unsigned long start, unsigned long end,
 		const size_t bytes = min_t(size_t, PAGE_SIZE, end - pc);
 		const size_t words = bytes / sizeof(u32);
 
-		if (!tosya_read((const void *)pc, st->chunk, bytes))
-			continue;
+		if (!tosya_read((const void *)pc, st->chunk, bytes)) {
+			pr_err("tosya: callsite text read failed at %#lx\n",
+			       pc);
+			return -EFAULT;
+		}
 		for (i = 0; i < words; i++) {
 			const u32 insn = st->chunk[i];
 			const unsigned long site = pc + i * sizeof(u32);
@@ -153,16 +156,6 @@ static int scan_range(unsigned long start, unsigned long end,
 				st->hits[st->nhits].orig_insn = insn;
 				st->hits[st->nhits].hook_idx = (u32)k;
 				st->nhits++;
-				if (arm64_branch(ARM64_BL, site,
-						 hooks[k].hook) == 0) {
-					st->need_veneer[k] = true;
-					st->any_veneer = true;
-					if (!st->veneer_min ||
-					    site < st->veneer_min)
-						st->veneer_min = site;
-					if (site > st->veneer_max)
-						st->veneer_max = site;
-				}
 				break;
 			}
 		}
@@ -210,6 +203,7 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 	/* Scan caller-scoped hooks only inside their allowlisted caller bodies. */
 	for (k = 0; k < count; k++) {
 		const char *const *c;
+		const size_t first = st.nhits;
 
 		if (!hooks[k].orig || !hooks[k].callers)
 			continue;
@@ -218,13 +212,17 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 			unsigned long addr = 0, size = 0;
 			int n;
 
-			if (!tosya_symbol_range(*c, &addr, &size)) {
-				pr_warn("tosya: callsite %s: caller %s not found\n",
-					hooks[k].name, *c);
+			rc = tosya_symbol_range(*c, &addr, &size);
+			if (rc) {
+				pr_warn("tosya: callsite %s: caller %s range unavailable (%d)\n",
+					hooks[k].name, *c, rc);
+				if (rc != -ENOENT)
+					break;
 			} else {
-				if (size > 32768UL)
-					size = 32768UL;
-				size &= ~3UL;
+				if (size > 32768UL) {
+					rc = -E2BIG;
+					break;
+				}
 				rc = scan_range(addr, addr + size, hooks, count,
 						1u << k, &st);
 				if (rc)
@@ -233,16 +231,30 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 			if (strstr(*c, ".cold"))
 				continue;
 			n = snprintf(cold, sizeof(cold), "%s.cold", *c);
-			if (n > 0 && (size_t)n < sizeof(cold) &&
-			    tosya_symbol_range(cold, &addr, &size)) {
-				if (size > 32768UL)
-					size = 32768UL;
-				size &= ~3UL;
+			if (n <= 0 || (size_t)n >= sizeof(cold)) {
+				rc = -ENAMETOOLONG;
+				break;
+			}
+			rc = tosya_symbol_range(cold, &addr, &size);
+			if (rc == 0) {
+				if (size > 32768UL) {
+					rc = -E2BIG;
+					break;
+				}
 				rc = scan_range(addr, addr + size, hooks, count,
 						1u << k, &st);
 				if (rc)
 					goto out;
+			} else if (rc != -ENOENT) {
+				break;
 			}
+		}
+		if (rc && rc != -ENOENT) {
+			pr_warn("tosya: callsite %s: incomplete caller scan (%d); skipped\n",
+				hooks[k].name, rc);
+			st.nhits = first;
+			hooks[k].orig = 0;
+			st.need_veneer[k] = false;
 		}
 	}
 
@@ -259,6 +271,21 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 	if (st.nhits == 0) {
 		rc = 0;
 		goto out;
+	}
+
+	/* Compute the island span only after incomplete caller sets were dropped. */
+	for (i = 0; i < st.nhits; i++) {
+		const unsigned long site = st.hits[i].site;
+
+		k = st.hits[i].hook_idx;
+		if (arm64_branch(ARM64_BL, site, hooks[k].hook))
+			continue;
+		st.need_veneer[k] = true;
+		st.any_veneer = true;
+		if (!st.veneer_min || site < st.veneer_min)
+			st.veneer_min = site;
+		if (site > st.veneer_max)
+			st.veneer_max = site;
 	}
 
 	if (st.any_veneer) {

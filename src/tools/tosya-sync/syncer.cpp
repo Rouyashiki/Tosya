@@ -31,6 +31,33 @@ constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uin
     return status && (status->flags & KAUX_F_APKS_PENDING) == 0 && status->apk_inodes == 0;
 }
 
+// A successful upload only describes the stream. Report kernel capabilities separately.
+[[nodiscard]] std::string health_summary(const kaux_status& st) {
+    std::string missing;
+    const auto require = [&](std::uint32_t flag, std::string_view feature) {
+        if ((st.flags & flag) == 0) {
+            if (!missing.empty())
+                missing += ", ";
+            missing += feature;
+        }
+    };
+    require(KAUX_F_FIND_USER, "UID lookup");
+    require(KAUX_F_COMMIT_CREDS, "UID tracking");
+    if ((st.flags & KAUX_F_DIR_COMPAT) == 0)
+        require(KAUX_F_LOOKUP_FAST, "fast directory lookup");
+    require(KAUX_F_D_LOOKUP, "directory updates");
+    require(KAUX_F_UNLOCK_INODE, "inode initialization");
+    require(KAUX_F_EVICT, "inode reclaim");
+    // hidden_guards counts live parents only. HIDDEN also covers dormant parents.
+    if (st.hidden_names != 0 && st.hidden_guards == 0)
+        require(KAUX_F_HIDDEN, "directory guards");
+    auto result =
+        missing.empty() ? std::string{"[active]"} : "[degraded] (missing " + missing + ")";
+    if (st.flags & KAUX_F_DIR_COMPAT)
+        result += " [directory compatibility]";
+    return result;
+}
+
 // Keep the shared inode. Publish the first byte last so readers cannot
 // mistake a partial write for a PID or a complete APK snapshot.
 [[nodiscard]] bool publish_lock_data(int fd, std::span<char> data) {
@@ -404,23 +431,26 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh) {
     return sync_now(reason, force_refresh, transport_.status());
 }
 
+void Syncer::report_status_failure() {
+    const int error = transport_.last_errno();
+    const auto state = error == EPROTONOSUPPORT ? Connection::AbiMismatch : Connection::Unreachable;
+    if (connection_ == state)
+        return;
+    connection_ = state;
+    if (state == Connection::AbiMismatch) {
+        log_.warn("tosya.ko netlink ABI mismatch (expected v" +
+                  std::to_string(KAUX_FAMILY_VERSION) + "); reboot required");
+        update_status_prop("[reboot required] tosya.ko ABI mismatch");
+    } else {
+        log_.warn("tosya netlink family unreachable (errno=" + std::to_string(error) + ")");
+        update_status_prop("[waiting] tosya.ko not reachable");
+    }
+}
+
 bool Syncer::sync_now(std::string_view reason, bool force_refresh,
                       const std::optional<kaux_status>& st_before) {
     if (!st_before) {
-        const int error = transport_.last_errno();
-        const auto state =
-            error == EPROTONOSUPPORT ? Connection::AbiMismatch : Connection::Unreachable;
-        if (connection_ != state) {
-            connection_ = state;
-            if (state == Connection::AbiMismatch) {
-                log_.warn("tosya.ko netlink ABI mismatch (expected v" +
-                          std::to_string(KAUX_FAMILY_VERSION) + "); reboot required");
-                update_status_prop("[reboot required] tosya.ko ABI mismatch");
-            } else {
-                log_.warn("tosya netlink family unreachable (errno=" + std::to_string(error) + ")");
-                update_status_prop("[waiting] tosya.ko not reachable");
-            }
-        }
+        report_status_failure();
         return false;
     }
     if (connection_ != Connection::Reachable) {
@@ -555,19 +585,23 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh,
         }
     }
 
+    const bool sync_files = need_eval || !apks_synced_ || apk_retry_pending_;
     bool apk_ok = true;
-    if (need_eval || !apks_synced_ || apk_retry_pending_) {
+    if (sync_files) {
         apk_ok = sync_apks();
         apks_synced_ = true;
         apk_retry_pending_ = !apk_ok;
     }
-    if (need_eval || !apk_ok || last_prop_desc_.empty()) {
-        if (const auto st_after = transport_.status()) {
-            std::string desc = format_active_summary(*st_after);
-            if (!apk_ok)
-                desc += " (apk retry pending)";
-            update_status_prop(desc);
-        }
+    // Guard state can change without a new policy. Reuse the initial read on idle passes.
+    const auto current = (sync_files || force_refresh) ? transport_.status() : st_before;
+    if (current) {
+        std::string desc = format_status_summary(*current);
+        if (!apk_ok)
+            desc += " (apk retry pending)";
+        update_status_prop(desc);
+    } else {
+        // Do not leave a previous success visible if the final status read failed.
+        report_status_failure();
     }
     return apk_ok;
 }
@@ -758,14 +792,14 @@ bool Syncer::handle_app_dirs(const std::vector<std::string>& dirs) {
     return ok;
 }
 
-std::string Syncer::format_active_summary(const kaux_status& st) const {
+std::string Syncer::format_status_summary(const kaux_status& st) const {
     char buf[256];
     (void)std::snprintf(buf, sizeof(buf),
-                        "[active] %zu callers, %zu uid / %u dir rules, %u apks, %u guards, "
+                        "%zu callers, %zu uid / %u dir rules, %u apks, %u guards, "
                         "flags=0x%02x",
                         active_callers_, pushed_pairs_.size(), st.hidden_names, st.apk_inodes,
                         st.hidden_guards, st.flags);
-    return buf;
+    return health_summary(st) + " " + buf;
 }
 
 void Syncer::update_status_prop(const std::string& desc) {
@@ -960,7 +994,7 @@ int Syncer::cmd_status() {
         return 1;
     }
     std::printf("tosya status (abi=v%u):\n", st->version);
-    std::printf("  flags:       0x%02x [%s%s%s%s%s%s%s%s%s]\n", st->flags,
+    std::printf("  flags:       0x%02x [%s%s%s%s%s%s%s%s%s%s]\n", st->flags,
                 (st->flags & KAUX_F_FIND_USER) ? "FIND_USER " : "",
                 (st->flags & KAUX_F_COMMIT_CREDS) ? "COMMIT_CREDS " : "",
                 (st->flags & KAUX_F_LOOKUP_FAST) ? "LOOKUP_FAST " : "",
@@ -969,7 +1003,8 @@ int Syncer::cmd_status() {
                 (st->flags & KAUX_F_EVICT) ? "EVICT " : "",
                 (st->flags & KAUX_F_APKS) ? "APKS " : "",
                 (st->flags & KAUX_F_APKS_PENDING) ? "APKS_PENDING " : "",
-                (st->flags & KAUX_F_HIDDEN) ? "HIDDEN" : "");
+                (st->flags & KAUX_F_HIDDEN) ? "HIDDEN " : "",
+                (st->flags & KAUX_F_DIR_COMPAT) ? "DIR_COMPAT" : "");
     std::printf("  dir hiding:  guards=%u names=%u failed=%u updates=%u\n", st->hidden_guards,
                 st->hidden_names, st->hidden_failed, st->names_updates);
     std::printf("  uid policy:  updates=%u\n", st->policy_updates);
@@ -978,6 +1013,7 @@ int Syncer::cmd_status() {
                 st->apk_inodes, st->apk_offered, st->apk_failed, st->apk_failed_total,
                 st->apk_updates);
     std::printf("  last_error:  %d\n", st->last_error);
+    std::printf("  health:      %s\n", health_summary(*st).c_str());
     return 0;
 }
 

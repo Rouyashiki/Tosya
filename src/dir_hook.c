@@ -145,6 +145,12 @@ static void dir_scan_users(const char *root)
  */
 void tosya_dir_refresh(void)
 {
+	if (!tosya_dir_evict_ready()) {
+		pr_info_once(
+			"tosya: directory registration skipped: inode reclaim unavailable\n");
+		tosya_status_set_hidden(dir_name_count(), dir_guard_count());
+		return;
+	}
 	mutex_lock(&g_dir_refresh_lock);
 	dir_scan_users("/data/user");
 	dir_scan_users("/data/user_de");

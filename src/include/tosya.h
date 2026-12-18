@@ -145,9 +145,12 @@ struct dentry *tosya_dir_d_alloc_parallel(
 	struct dentry *(*orig_fn)(struct dentry *, const struct qstr *,
 				  struct wait_queue_head *));
 void tosya_dir_evict_inode(struct inode *inode);
+struct super_block;
+void tosya_dir_forget_super(struct super_block *sb);
 void tosya_dir_rebind_inode(struct inode *inode);
 void tosya_dir_resolve_syms(void);
 void tosya_dir_set_evict_ready(bool ready);
+bool tosya_dir_evict_ready(void);
 bool tosya_lookup_fast_partial(void);
 extern u32 g_dir_dormant_n;
 u32 tosya_dir_name_count(void);
@@ -397,22 +400,24 @@ struct tosya_insn_patch {
 int tosya_patch_insns(const struct tosya_insn_patch *patches, size_t count);
 bool tosya_text_range(unsigned long *start, unsigned long *end);
 
-// Read kernel text through the nofault copy, for diagnostics only.
+// Read kernel text through the nofault copy for caller inspection and diagnostics.
 bool tosya_read(const void *src, void *dst, size_t len);
 int tosya_patch_init(void);
+/* Compare/exchange an aligned pointer in core kernel data through an RW/NX alias. */
+int tosya_patch_data_pointer(unsigned long *addr, unsigned long expected,
+			     unsigned long replacement);
 unsigned long tosya_sym(const char *name);
 
 /*
- * A symbol's address and its extent: the following symbol bounds it, which is
- * what copying a whole function needs to know.
+ * Resolve a complete, aligned function range inside core kernel text.
+ * Returns 0 on success or a negative errno with both outputs cleared.
  */
-bool tosya_symbol_range(const char *name, unsigned long *addr,
-			unsigned long *size);
+int tosya_symbol_range(const char *name, unsigned long *addr,
+		       unsigned long *size);
 
 /*
- * The address just past that symbol: the end of its body in kallsyms, which is
- * what a scan for a call site inside it has to stay within. Zero when the symbol
- * or its follower is unknown.
+ * Raw symbol entry address, without preferring a CFI jump-table entry.
+ * Returns zero when the name cannot be resolved.
  */
 unsigned long tosya_lookup_raw(const char *name);
 

@@ -15,6 +15,8 @@
 #include <linux/stop_machine.h>
 #include <linux/string.h>
 #include <linux/version.h>
+#include <linux/vmalloc.h>
+#include <asm/pgtable.h>
 
 #include "tosya.h"
 
@@ -22,8 +24,6 @@ static int probe_noop(struct kprobe *p, struct pt_regs *r)
 {
 	return 0;
 }
-
-#define TOSYA_USE_KCFI (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
 
 static unsigned long lookup_exported(const char *symbol)
 {
@@ -36,6 +36,8 @@ static unsigned long lookup_exported(const char *symbol)
 	unregister_kprobe(&kp);
 	return addr;
 }
+
+#define TOSYA_USE_KCFI (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
 
 static noinline unsigned long __nocfi lookup_name(const char *name)
 {
@@ -137,8 +139,8 @@ static int find_symbol_cb_mod(void *data, const char *name, struct module *mod,
 }
 #endif
 
-static noinline void __nocfi find_symbol(const char *name, struct find_ctx *ctx,
-					 bool prefer_cfi, bool allow_lto)
+static noinline int __nocfi find_symbol(const char *name, struct find_ctx *ctx,
+					bool prefer_cfi, bool allow_lto)
 {
 	ctx->name = name;
 	ctx->name_len = name ? strlen(name) : 0;
@@ -155,8 +157,9 @@ static noinline void __nocfi find_symbol(const char *name, struct find_ctx *ctx,
 			    void *) =
 			(void *)lookup_exported("kallsyms_on_each_symbol");
 
-		if (walk)
-			walk(find_symbol_cb, ctx);
+		if (!walk)
+			return -EOPNOTSUPP;
+		walk(find_symbol_cb, ctx);
 	}
 #else
 	{
@@ -165,14 +168,16 @@ static noinline void __nocfi find_symbol(const char *name, struct find_ctx *ctx,
 			    void *) =
 			(void *)lookup_exported("kallsyms_on_each_symbol");
 
-		if (walk)
-			walk(find_symbol_cb_mod, ctx);
+		if (!walk)
+			return -EOPNOTSUPP;
+		walk(find_symbol_cb_mod, ctx);
 	}
 #endif
 	if (!ctx->addr && ctx->lto_addr && !ctx->lto_ambiguous) {
 		ctx->addr = ctx->lto_addr;
 		ctx->next = ctx->lto_next;
 	}
+	return ctx->lto_ambiguous && !ctx->addr ? -ENOTUNIQ : 0;
 }
 
 unsigned long tosya_sym(const char *name)
@@ -217,17 +222,64 @@ unsigned long tosya_lookup_raw(const char *name)
 	}
 }
 
-bool tosya_symbol_range(const char *name, unsigned long *addr,
-			unsigned long *size)
+static int symbol_range_check(unsigned long addr, unsigned long size)
+{
+	unsigned long start, end;
+
+	if (!tosya_text_range(&start, &end))
+		return -EOPNOTSUPP;
+	if ((addr & 3UL) || (size & 3UL) || size < sizeof(u32) ||
+	    addr < start || addr >= end || size > end - addr)
+		return -ERANGE;
+	return 0;
+}
+
+int noinline __nocfi tosya_symbol_range(const char *name, unsigned long *addr,
+					unsigned long *size)
 {
 	struct find_ctx ctx;
+	unsigned long raw, bytes = 0, offset = 0;
+	int rc;
+	int (*lookup_size)(unsigned long, unsigned long *, unsigned long *);
 
-	find_symbol(name, &ctx, false, true);
-	if (!ctx.addr || ctx.next <= ctx.addr)
-		return false;
+	if (!addr || !size)
+		return -EINVAL;
+	*addr = 0;
+	*size = 0;
+	if (!name || !*name)
+		return -EINVAL;
+
+	/* Some GKI kernels compile the walker only with CONFIG_LIVEPATCH. */
+	raw = lookup_name(name);
+	lookup_size = (void *)lookup_exported("kallsyms_lookup_size_offset");
+	if (raw && lookup_size && lookup_size(raw, &bytes, &offset)) {
+		if (offset)
+			return -ERANGE;
+		rc = symbol_range_check(raw, bytes);
+		if (rc)
+			return rc;
+		*addr = raw;
+		*size = bytes;
+		return 0;
+	}
+
+	rc = find_symbol(name, &ctx, false, true);
+	if (rc) {
+		if (rc == -EOPNOTSUPP && !raw &&
+		    lookup_exported("kallsyms_lookup_name"))
+			return -ENOENT;
+		return rc;
+	}
+	if (!ctx.addr)
+		return -ENOENT;
+	if (ctx.next <= ctx.addr)
+		return -ERANGE;
+	rc = symbol_range_check(ctx.addr, ctx.next - ctx.addr);
+	if (rc)
+		return rc;
 	*addr = ctx.addr;
 	*size = ctx.next - ctx.addr;
-	return true;
+	return 0;
 }
 
 static unsigned long g_text_start;
@@ -370,4 +422,49 @@ int tosya_patch_insns(const struct tosya_insn_patch *patches, size_t count)
 	ret = stop_machine(patch_insns_stopped, &req, cpu_online_mask);
 	mutex_unlock(&g_patch_mutex);
 	return ret ? ret : req.result;
+}
+
+/* Preserve native operations-table identity. A temporary RW/NX alias changes
+ * one aligned pointer atomically, without relaxing the original mapping. */
+int __nocfi tosya_patch_data_pointer(unsigned long *addr,
+				     unsigned long expected,
+				     unsigned long replacement)
+{
+	struct page *(*to_page)(const void *);
+	void *(*map)(struct page **, unsigned int, unsigned long, pgprot_t);
+	void (*unmap)(const void *);
+	struct page *page;
+	void *alias;
+	unsigned long start, end, value, va = (unsigned long)addr;
+	int rc = 0;
+
+	if (!IS_ALIGNED(va, sizeof(*addr)))
+		return -EINVAL;
+	start = tosya_lookup_raw("__start_rodata");
+	end = tosya_lookup_raw("_end");
+	if (!start || end <= start || va < start || va >= end ||
+	    end - va < sizeof(*addr))
+		return -EOPNOTSUPP;
+	to_page = (void *)tosya_sym("vmalloc_to_page");
+	map = (void *)tosya_sym("vmap");
+	unmap = (void *)tosya_sym("vunmap");
+	if (!to_page || !map || !unmap)
+		return -EOPNOTSUPP;
+	if (!tosya_read(addr, &value, sizeof(value)))
+		return -EFAULT;
+	if (value != expected)
+		return -EBUSY;
+	page = to_page(addr);
+	if (!page)
+		return -EFAULT;
+	alias = map(&page, 1, VM_MAP, PAGE_KERNEL);
+	if (!alias)
+		return -ENOMEM;
+	mutex_lock(&g_patch_mutex);
+	if (cmpxchg((unsigned long *)((char *)alias + offset_in_page(va)),
+		    expected, replacement) != expected)
+		rc = -EBUSY;
+	mutex_unlock(&g_patch_mutex);
+	unmap(alias);
+	return rc;
 }

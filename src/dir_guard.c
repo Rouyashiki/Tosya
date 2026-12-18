@@ -24,6 +24,7 @@
 #include <linux/workqueue.h>
 
 #include "tosya.h"
+#include "dir_compat.h"
 #include "dir_internal.h"
 
 /* TOSYA_DIR_BEGIN: lifted by scripts/extract_dir.py */
@@ -396,6 +397,11 @@ static struct dentry *tosya_iop_lookup(struct inode *dir, struct dentry *dentry,
 void tosya_dir_set_evict_ready(bool ready)
 {
 	WRITE_ONCE(g_dir_evict_ready, ready);
+}
+
+bool tosya_dir_evict_ready(void)
+{
+	return READ_ONCE(g_dir_evict_ready);
 }
 
 void tosya_dir_resolve_syms(void)
@@ -861,12 +867,99 @@ static int tosya_iop_rename(struct inode *old_dir, struct dentry *old_dentry,
 }
 #endif /* __KERNEL__ */
 
+#ifdef __KERNEL__
+bool tosya_dir_compat_reject(const struct dentry *dentry,
+			     const struct qstr *name)
+{
+	const u32 app = dir_caller_app();
+	const struct dentry *parent;
+	struct dir_guard *g;
+	const u8 *bytes;
+	u32 hash;
+	bool hit = false;
+
+	if (app == POLICY_ID_NONE)
+		return false;
+	rcu_read_lock();
+	parent = READ_ONCE(dentry->d_parent);
+	g = dir_guard_of(d_backing_inode(parent));
+	bytes = name->name;
+	hash = name->hash;
+	if (g != NULL)
+		hit = dir_walk_guarded(g, parent, app, name, &bytes, &hash);
+	rcu_read_unlock();
+	return hit;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+static int __nocfi tosya_iop_permission(struct mnt_idmap *idmap,
+					struct inode *inode, int mask)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+static int __nocfi tosya_iop_permission(struct user_namespace *mnt_userns,
+					struct inode *inode, int mask)
+#else
+static int __nocfi tosya_iop_permission(struct inode *inode, int mask)
+#endif
+{
+	struct dir_guard *g = dir_guard_of(inode);
+	const struct inode_operations *orig;
+	u32 app;
+	bool ruled;
+	int rc;
+
+	if (g == NULL)
+		return -ESTALE;
+	orig = READ_ONCE(g->orig);
+	app = dir_caller_app();
+	ruled = app < TOSYA_APP_SPAN ?
+			tosya_caller_active(g_dir_callers, app) :
+			app == TOSYA_APP_SPAN &&
+				READ_ONCE(tosya_fast.dir_has_wild);
+	/* may_lookup() retries with references before consulting the dcache. */
+	if ((mask & MAY_NOT_BLOCK) && (mask & MAY_EXEC) && ruled)
+		return -ECHILD;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	rc = orig->permission != NULL ? orig->permission(idmap, inode, mask) :
+					generic_permission(idmap, inode, mask);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	rc = orig->permission != NULL ?
+		     orig->permission(mnt_userns, inode, mask) :
+		     generic_permission(mnt_userns, inode, mask);
+#else
+	rc = orig->permission != NULL ? orig->permission(inode, mask) :
+					generic_permission(inode, mask);
+#endif
+	if (rc != 0 || (mask & MAY_NOT_BLOCK) || !(mask & MAY_EXEC) || !ruled)
+		return rc;
+	/* A reclaimed parent may have a new dentry even while its inode survived.
+	 * Establish comparison before any REF cache lookup, including inline ones. */
+	return tosya_dir_compat_attach_alias(inode);
+}
+
+struct dentry *__nocfi tosya_dir_compat_lookup(
+	const struct dentry *parent, const struct qstr *name,
+	struct dentry *(*orig_fn)(const struct dentry *, const struct qstr *))
+{
+	const u32 app = dir_caller_app();
+	struct dir_guard *g;
+
+	if (app == POLICY_ID_NONE || parent == NULL)
+		return orig_fn(parent, name);
+	g = dir_guard_of(d_backing_inode(parent));
+	if (g == NULL)
+		return orig_fn(parent, name);
+	return tosya_dir_d_lookup(parent, name, g, app, orig_fn);
+}
+#endif
+
 static void dir_guard_init_iop(struct dir_guard *g,
 			       const struct inode_operations *orig)
 {
 	g->iop = *orig;
 	g->iop.lookup = tosya_iop_lookup;
 #ifdef __KERNEL__
+	if (tosya_dir_compat_ready())
+		g->iop.permission = tosya_iop_permission;
 	if (orig->atomic_open != NULL)
 		g->iop.atomic_open = tosya_iop_atomic_open;
 	if (orig->create != NULL)
@@ -929,6 +1022,27 @@ void tosya_dir_evict_inode(struct inode *inode)
 		dir_index_free(old_idx);
 }
 
+/* The compat superblock callback runs after native VFS inode eviction. */
+void tosya_dir_forget_super(struct super_block *sb)
+{
+	u32 i;
+
+	spin_lock(&g_dir_pool_lock);
+	for (i = 0; i < g_dir_pool_hwm; i++) {
+		struct dir_guard *g = &g_dir_pool[i];
+
+		if (g->sb != sb || g->state != DIR_GUARD_DORMANT)
+			continue;
+		g->state = DIR_GUARD_RETIRING;
+		g->sb = NULL;
+		g->dev = 0;
+		g->ino = 0;
+		if (g_dir_dormant_n != 0u)
+			WRITE_ONCE(g_dir_dormant_n, g_dir_dormant_n - 1u);
+	}
+	spin_unlock(&g_dir_pool_lock);
+}
+
 /*
  * Rebind a dormant protected parent when its directory inode is reloaded into
  * icache (unlock_new_inode). Lock-order safe: takes only g_dir_pool_lock.
@@ -939,6 +1053,9 @@ void tosya_dir_rebind_inode(struct inode *inode)
 	u32 hwm, i;
 	dev_t dev;
 	u64 ino;
+#ifdef __KERNEL__
+	bool rebound = false;
+#endif
 
 	if (inode == NULL || !S_ISDIR(inode->i_mode) ||
 	    READ_ONCE(g_dir_dormant_n) == 0u)
@@ -959,6 +1076,10 @@ void tosya_dir_rebind_inode(struct inode *inode)
 		if (g->state != DIR_GUARD_DORMANT || g->dev != dev ||
 		    g->ino != ino)
 			continue;
+#ifdef __KERNEL__
+		if (tosya_dir_compat_ready() && g->sb != inode->i_sb)
+			continue;
+#endif
 		if (orig == &g->iop)
 			break;
 		if (g->orig != orig) {
@@ -974,9 +1095,16 @@ void tosya_dir_rebind_inode(struct inode *inode)
 			WRITE_ONCE(g_dir_dormant_n, g_dir_dormant_n - 1u);
 		smp_wmb();
 		WRITE_ONCE(inode->i_op, &g->iop);
+#ifdef __KERNEL__
+		rebound = true;
+#endif
 		break;
 	}
 	spin_unlock(&g_dir_pool_lock);
+#ifdef __KERNEL__
+	if (rebound)
+		tosya_dir_compat_publish_inode(inode, false);
+#endif
 }
 
 void dir_rebuild_pending(void)
@@ -1144,6 +1272,15 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	spin_unlock(&g_dir_pool_lock);
 
 	if (already_live) {
+#ifdef __KERNEL__
+		/* Reuse the installed reclaim path. A later VFS owner can chain it
+		 * through a replacement s_op table outside the core-data patch range.
+		 * A new alias still needs its own comparison coverage. */
+		int rc = tosya_dir_compat_attach_dentry(dentry);
+
+		if (rc != 0)
+			return rc;
+#endif
 		if (need_idx) {
 			cur = rcu_dereference_protected(
 				g_dir_names, lockdep_is_held(&g_dir_lock));
@@ -1188,6 +1325,16 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 		pr_warn_once("tosya: no room for more protected directories\n");
 		return -ENOSPC;
 	}
+#ifdef __KERNEL__
+	{
+		int rc = tosya_dir_compat_prepare_reclaim(inode);
+
+		if (rc == 0)
+			rc = tosya_dir_compat_attach_dentry(dentry);
+		if (rc != 0)
+			return rc;
+	}
+#endif
 	if (retiring_any)
 		synchronize_rcu();
 
@@ -1282,6 +1429,7 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 		dir_guard_init_iop(g, orig);
 	}
 	g->inode = inode;
+	g->sb = inode->i_sb;
 	g->dev = dev;
 	g->ino = ino;
 	g->salt = (unsigned long)dentry;
@@ -1301,6 +1449,9 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	smp_wmb();
 	WRITE_ONCE(inode->i_op, &g->iop);
 	spin_unlock(&g_dir_pool_lock);
+#ifdef __KERNEL__
+	tosya_dir_compat_publish_inode(inode, orig->permission == NULL);
+#endif
 	return 0;
 }
 

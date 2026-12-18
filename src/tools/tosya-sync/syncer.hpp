@@ -85,8 +85,9 @@ private:
     [[nodiscard]] bool save_apk_handoff(bool complete = true) const;
     [[nodiscard]] bool restore_apk_handoff();
     [[nodiscard]] bool write_lock_state() const;
+    void report_status_failure();
     void update_status_prop(const std::string& desc);
-    [[nodiscard]] std::string format_active_summary(const kaux_status& st) const;
+    [[nodiscard]] std::string format_status_summary(const kaux_status& st) const;
 
     SyncOptions opts_;
     TosyaTransport& transport_;

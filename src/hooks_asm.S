@@ -12,6 +12,8 @@
  *     cross-section calls never overflow R_AARCH64_CONDBR19 under KASLR
  */
 #include <linux/linkage.h>
+/* The current-task register is KMI-specific (TPIDRRO_EL0 on 6.18 kg6). */
+#include <asm/assembler.h>
 
 #include "kmi_offsets.h"
 
@@ -38,7 +40,7 @@
 	.balign 16
 SYM_FUNC_START(tosya_commit_creds_asm)
 	bti	c
-	mrs	x9, sp_el0
+	get_current_task x9
 	ldr	x10, [x9]
 	ubfx	x10, x10, #40, #14
 	cbz	x10, .Lcc_slow
@@ -64,7 +66,7 @@ SYM_FUNC_END(tosya_commit_creds_asm)
 	.balign 16
 SYM_FUNC_START(tosya_find_user_asm)
 	bti	c
-	mrs	x13, sp_el0
+	get_current_task x13
 	ldr	x14, [x13]
 	ubfx	x9, x14, #40, #14
 	cbz	x9, .Lfu_tag_zero
@@ -111,7 +113,7 @@ SYM_FUNC_END(tosya_find_user_asm)
 	.balign 16
 SYM_FUNC_START(tosya_lookup_fast_asm)
 	bti	c
-	mrs	x13, sp_el0
+	get_current_task x13
 	ldr	x14, [x13]
 	ubfx	x9, x14, #40, #14
 	cbz	x9, .Llf_check_pending
@@ -172,7 +174,7 @@ SYM_FUNC_END(tosya_lookup_fast_asm)
 SYM_FUNC_START(tosya_d_lookup_rcu_asm)
 	bti	c
 	cbz	x0, .Ldlr_orig
-	mrs	x13, sp_el0
+	get_current_task x13
 	ldr	x14, [x13]
 	ubfx	x9, x14, #40, #14
 	cbz	x9, .Ldlr_check_pending
@@ -229,7 +231,7 @@ SYM_FUNC_END(tosya_d_lookup_rcu_asm)
 SYM_FUNC_START(tosya_d_lookup_asm)
 	bti	c
 	cbz	x0, .Ldl_orig
-	mrs	x13, sp_el0
+	get_current_task x13
 	ldr	x14, [x13]
 	ubfx	x9, x14, #40, #14
 	cbz	x9, .Ldl_check_pending
@@ -288,7 +290,7 @@ SYM_FUNC_END(tosya_d_lookup_asm)
 SYM_FUNC_START(tosya_d_alloc_parallel_asm)
 	bti	c
 	cbz	x0, .Ldap_orig
-	mrs	x13, sp_el0
+	get_current_task x13
 	ldr	x14, [x13]
 	ubfx	x9, x14, #40, #14
 	cbz	x9, .Ldap_check_pending

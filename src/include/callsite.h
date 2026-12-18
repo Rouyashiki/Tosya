@@ -41,6 +41,10 @@ size_t tosya_callsite_scan(const u32 *buf, unsigned long text_va, size_t words,
 			   size_t max_sites);
 
 #ifdef __KERNEL__
+/* Caller inspection returns 1 for a match, 0 for a completed negative scan,
+ * or a negative errno when coverage cannot be established. */
+int tosya_has_bl_to(const char *callee, const char *const *probes);
+
 struct tosya_callsite_hook {
 	const char *name;
 	const char *const
