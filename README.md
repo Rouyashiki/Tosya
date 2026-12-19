@@ -19,7 +19,9 @@ Tosya is an Android GKI kernel module companion for **Hide My Applist (HMA / HMA
 2. Download the latest `Tosya-*-all-kmi-arm64.zip` from [Releases](https://github.com/Rouyashiki/Tosya/releases) and flash it in your root manager.
 3. Reboot your device.
 
-During installation, the matching kernel module for your device is selected automatically. After booting, rules sync automatically in the background whenever your HMA configuration or installed apps change.
+The installer selects the kernel module automatically when it finds a unique KMI match. If prompted, press **Volume Up** to cycle through the KMIs in the ZIP and **Volume Down** to confirm the one your kernel was built for. Installation stops after 120 seconds without a volume key press.
+
+After booting, rules sync automatically in the background whenever your HMA configuration or installed apps change.
 
 > [!TIP]
 > Tosya disables itself on the next boot if its early-boot marker is still present. The marker is cleared at boot completion or after `service.sh` has waited 90 seconds, whichever comes first. Manual loads do not set the marker.

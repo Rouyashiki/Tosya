@@ -10,9 +10,10 @@ _arch="$(uname -m)"
 # 6.18.32-android17-5-g0123456789ab -> android17-6.18-kg5
 # 6.18.65-android17-6-gabcdef012345 -> android17-6.18-kg6
 kmi_from_uname() {
-  _r="$(uname -r)"
-  _branch="$(echo "$_r" | grep -oE 'android[0-9]+' | tail -n1)"
-  _ver="$(echo "$_r" | grep -oE '^[0-9]+\.[0-9]+' | head -n1)"
+  _r="$1"
+  _branch="$(printf '%s\n' "$_r" | grep -oE 'android[0-9]+' | tail -n1)"
+  _ver="$(printf '%s\n' "$_r" | grep -oE '^[0-9]+\.[0-9]+' | head -n1)"
+  [ -n "$_ver" ] || return 1
 
   if [ -n "$_branch" ]; then
     _kmi="${_branch}-${_ver}"
@@ -42,41 +43,69 @@ kmi_from_uname() {
     return
   fi
 
-  _cands=""
-  for _c in $(ls "$MODPATH/ko" 2>/dev/null | sed 's/_arm64_tosya\.ko$//' | sort -u); do
-    case "$_c" in
-    *-"$_ver" | *-"$_ver"-*)
-      _cands="$_cands $_c"
-      ;;
-    esac
+  # A release without an Android branch can still identify a unique module.
+  _only=""
+  for _ko in "$MODPATH"/ko/*-"$_ver"_arm64_tosya.ko "$MODPATH"/ko/*-"$_ver"-*_arm64_tosya.ko; do
+    [ -f "$_ko" ] || continue
+    [ -z "$_only" ] || return 1
+    _only="${_ko##*/}"
   done
-  _cands="${_cands# }"
-  [ "$(echo "$_cands" | wc -w)" -gt 1 ] && ui_print "! $(uname -r) fits $_cands; taking the first"
-  echo "${_cands%% *}"
+  [ -n "$_only" ] || return 1
+  echo "${_only%_arm64_tosya.ko}"
 }
 
-mkdir -p "$MODPATH/state"
-KMI="$(kmi_from_uname)"
-SRC=""
-[ -n "$KMI" ] && [ -f "$MODPATH/ko/${KMI}_arm64_tosya.ko" ] && SRC="$MODPATH/ko/${KMI}_arm64_tosya.ko"
+select_kmi() {
+  set --
+  for _ko in "$MODPATH"/ko/*_arm64_tosya.ko; do
+    [ -f "$_ko" ] || continue
+    _name="${_ko##*/}"
+    set -- "$@" "${_name%_arm64_tosya.ko}"
+  done
+  [ "$#" -gt 0 ] || abort "! No kernel modules in this package"
+  if ! command -v getevent >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
+    abort "! KMI selection requires getevent and timeout"
+  fi
 
-if [ -n "$SRC" ]; then
-  cp -f "$SRC" "$MODPATH/ko/tosya.ko"
-  echo "$KMI" > "$MODPATH/state/selected_kmi"
-  for f in "$MODPATH"/ko/*_arm64_tosya.ko; do
-    [ -e "$f" ] && rm -f "$f"
+  ui_print "- Select your kernel KMI (120s timeout)"
+  ui_print "- Volume Up: next (wraps), Volume Down: confirm"
+  _deadline=0
+  while :; do
+    # Ignore touch and key-up events without extending the wait for a press.
+    read -r _uptime _ < /proc/uptime || return 1
+    _now=${_uptime%%.*}
+    if [ "$_deadline" -eq 0 ]; then
+      ui_print "- KMI: $1"
+      _deadline=$((_now + 120))
+    fi
+    [ "$_now" -lt "$_deadline" ] || return 1
+    _event="$(timeout "$((_deadline - _now))" getevent -qlc 1 2>/dev/null)" || return 1
+    case "$_event" in
+      *KEY_VOLUMEUP*DOWN*)
+        set -- "$@" "$1"
+        shift
+        _deadline=0
+        ;;
+      *KEY_VOLUMEDOWN*DOWN*)
+        KMI="$1"
+        return 0
+        ;;
+      "") return 1 ;;
+    esac
   done
-  ui_print "- Matched $(uname -r) -> ${KMI}_arm64_tosya.ko"
-else
-  _want_ver="$(uname -r | grep -oE '^[0-9]+\.[0-9]+' | head -n1)"
-  for _f in "$MODPATH"/ko/*-"$_want_ver"_arm64_tosya.ko "$MODPATH"/ko/*-"$_want_ver"-*_arm64_tosya.ko; do
-    [ -e "$_f" ] || continue
-    cp -f "$_f" "$MODPATH/ko/tosya.ko.try"
-    break
-  done
-  ui_print "! No exact KMI match for $(uname -r) (parsed: ${KMI:-unknown})"
-  ui_print "! Available KMIs: $(ls "$MODPATH/ko" | tr '\n' ' ')"
+}
+
+_release="$(uname -r 2>/dev/null)" || _release=""
+if ! KMI="$(kmi_from_uname "$_release")" || [ ! -f "$MODPATH/ko/${KMI}_arm64_tosya.ko" ]; then
+  ui_print "! No unique KMI match for ${_release:-unknown kernel} (parsed: ${KMI:-unknown})"
+  select_kmi || abort "! Volume-key input failed or timed out after 120 seconds"
 fi
+
+mkdir -p "$MODPATH/state" || abort "! Cannot create module state directory"
+cp -f "$MODPATH/ko/${KMI}_arm64_tosya.ko" "$MODPATH/ko/tosya.ko" ||
+  abort "! Cannot install kernel module for $KMI"
+echo "$KMI" > "$MODPATH/state/selected_kmi" || abort "! Cannot save selected KMI"
+rm -f "$MODPATH"/ko/*_arm64_tosya.ko || abort "! Cannot remove unused kernel modules"
+ui_print "- Selected ${KMI}_arm64_tosya.ko for ${_release:-unknown kernel}"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 for f in "$MODPATH"/*.sh; do
