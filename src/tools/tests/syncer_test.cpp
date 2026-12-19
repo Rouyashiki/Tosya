@@ -125,6 +125,8 @@ std::string read_file(const std::filesystem::path& path) {
 
 bool check_status(const SyncOptions& opts, Logger& log) {
     Transport transport;
+    transport.st.flags = KAUX_F_FIND_USER | KAUX_F_COMMIT_CREDS | KAUX_F_LOOKUP_FAST |
+                         KAUX_F_D_LOOKUP | KAUX_F_UNLOCK_INODE | KAUX_F_EVICT;
     Syncer daemon(opts, transport, log);
     const auto check_failure = [&](int error, std::string_view message) {
         transport.error = error;
