@@ -152,8 +152,31 @@ Tool detect_config_tool(const JsonValue& root, const std::filesystem::path& path
     return Tool::Hma;
 }
 
-PresetCache load_preset_cache(const std::filesystem::path& config_path, std::string* warn_out) {
+PresetCache parse_preset_cache(const JsonValue& root, std::string source_path) {
     PresetCache out;
+    if (const auto* cache_obj = root.get_object("cache")) {
+        for (const auto& [preset_name, list_val] : *cache_obj) {
+            const auto* arr = list_val.as_array();
+            if (!arr)
+                continue;
+            auto& set = out.presets[preset_name];
+            for (const auto& item : *arr) {
+                if (const auto* s = item.as_string())
+                    set.insert(*s);
+            }
+        }
+    }
+    if (const auto* risky = root.get_array("riskyPackageCache")) {
+        for (const auto& item : *risky) {
+            if (const auto* s = item.as_string())
+                out.gms_connected.insert(*s);
+        }
+    }
+    out.source_path = std::move(source_path);
+    return out;
+}
+
+PresetCache load_preset_cache(const std::filesystem::path& config_path, std::string* warn_out) {
     const auto dir = config_path.parent_path();
     const std::filesystem::path candidates[] = {
         dir / kPresetCacheNew,
@@ -170,28 +193,9 @@ PresetCache load_preset_cache(const std::filesystem::path& config_path, std::str
                 *warn_out = "cannot parse " + cand.string() + ": " + parsed.error;
             continue;
         }
-        if (const auto* cache_obj = parsed.value->get_object("cache")) {
-            for (const auto& [preset_name, list_val] : *cache_obj) {
-                const auto* arr = list_val.as_array();
-                if (!arr)
-                    continue;
-                auto& set = out.presets[preset_name];
-                for (const auto& item : *arr) {
-                    if (const auto* s = item.as_string())
-                        set.insert(*s);
-                }
-            }
-        }
-        if (const auto* risky = parsed.value->get_array("riskyPackageCache")) {
-            for (const auto& item : *risky) {
-                if (const auto* s = item.as_string())
-                    out.gms_connected.insert(*s);
-            }
-        }
-        out.source_path = cand.string();
-        break;
+        return parse_preset_cache(*parsed.value, cand.string());
     }
-    return out;
+    return {};
 }
 
 RuleSet::RuleSet(Tool tool, JsonValue config, PresetCache cache)
@@ -370,6 +374,9 @@ ExpandedPolicy RuleSet::expand(const PackageDb& db, std::span<const std::uint32_
         }
     }
 
+    std::map<std::string, std::uint32_t, std::less<>> name_ids;
+    std::set<PolicyPair> uid_pairs;
+    std::set<NamePair> name_pairs;
     for (const auto& [caller_pkg, _] : *scope_) {
         const auto caller_uid_opt = db.uid_of(caller_pkg);
         if (!caller_uid_opt)
@@ -387,34 +394,54 @@ ExpandedPolicy RuleSet::expand(const PackageDb& db, std::span<const std::uint32_
             any_for_caller = true;
 
             if (is_valid_package_name(target_pkg)) {
-                out.dir_names.push_back(HiddenName{.caller = caller_app, .name = target_pkg});
+                auto [it, inserted] = name_ids.try_emplace(target_pkg, out.names.size() + 1u);
+                if (inserted) {
+                    if (out.names.size() == KAUX_MAX_NAMES) {
+                        out.error = E2BIG;
+                        return out;
+                    }
+                    out.names.push_back(target_pkg);
+                }
+                name_pairs.insert(NamePair{.caller = caller_app, .name_id = it->second});
+                if (name_pairs.size() > KAUX_MAX_PACKAGE_PAIRS) {
+                    out.error = E2BIG;
+                    return out;
+                }
             }
 
             const std::uint32_t target_app = target_info.uid % kUserUidSpan;
             if (target_app >= kFirstAppUid && target_app < kFirstAppUid + kAppUidSpan) {
                 if (users.empty()) {
-                    out.uid_pairs.push_back(PolicyPair{.caller = caller_app, .target = target_app});
+                    uid_pairs.insert(PolicyPair{.caller = caller_app, .target = target_app});
                 } else {
                     for (const std::uint32_t u : users) {
-                        out.uid_pairs.push_back(PolicyPair{
+                        const std::uint64_t target = (std::uint64_t{u} * kUserUidSpan) + target_app;
+                        if (target >= UINT32_MAX) {
+                            out.error = EOVERFLOW;
+                            return out;
+                        }
+                        uid_pairs.insert(PolicyPair{
                             .caller = caller_app,
-                            .target = (u * kUserUidSpan) + target_app,
+                            .target = static_cast<std::uint32_t>(target),
                         });
+                        if (uid_pairs.size() > KAUX_MAX_UID_PAIRS) {
+                            out.error = E2BIG;
+                            return out;
+                        }
                     }
                 }
+            }
+            if (uid_pairs.size() > KAUX_MAX_UID_PAIRS) {
+                out.error = E2BIG;
+                return out;
             }
         }
         if (any_for_caller)
             ++out.active_callers;
     }
 
-    std::ranges::sort(out.uid_pairs);
-    const auto uid_dup = std::ranges::unique(out.uid_pairs);
-    out.uid_pairs.erase(uid_dup.begin(), uid_dup.end());
-
-    std::ranges::sort(out.dir_names);
-    const auto dir_dup = std::ranges::unique(out.dir_names);
-    out.dir_names.erase(dir_dup.begin(), dir_dup.end());
+    out.uid_pairs.assign(uid_pairs.begin(), uid_pairs.end());
+    out.name_pairs.assign(name_pairs.begin(), name_pairs.end());
     return out;
 }
 

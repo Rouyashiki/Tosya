@@ -75,6 +75,10 @@ struct uid_pair64 { // 16 bytes; inline 64-bit mask when nmask_words == 1
 	u64 mask;
 };
 
+struct policy;
+int policy_prepare(const u32 *pairs, u32 npairs, struct policy **out);
+void policy_commit(struct policy *candidate);
+void policy_abort(struct policy *candidate);
 int policy_apply(const u32 *pairs, u32 npairs);
 
 /* Diagnostics jump label; patched to NOP when disabled. */
@@ -103,17 +107,26 @@ u32 policy_lookup_as(uid_t caller, uid_t target);
 #define TOSYA_APK_MAX 65536
 
 #define TOSYA_DIR_MAX 1024u
-#define TOSYA_HIDDEN_MAX 8192u
+#define TOSYA_DIR_REL_MAX 131072u
+#define TOSYA_DIR_NAME_MAX 65535u
+#define TOSYA_DIR_INDEX_BUDGET (64u * 1024u * 1024u)
 #define TOSYA_NAME_MAX 255u
 int tosya_dir_init(void);
 void tosya_dir_exit(void);
 void tosya_dir_refresh(void);
 void tosya_dir_names_reset(void);
 int tosya_dir_name_add(u32 caller, const u8 *name, u32 len);
-int tosya_dir_names_apply(void);
-int tosya_dir_names_reapply(void);
+struct dir_transaction;
+int tosya_dir_rules_prepare(const u32 *pairs, u32 npairs,
+			    struct dir_transaction **out);
+void tosya_dir_rules_commit(struct dir_transaction *tx);
+void tosya_dir_rules_abort(struct dir_transaction *tx);
+void tosya_dir_rules_counts(const struct dir_transaction *tx,
+			    u32 *package_names, u32 *package_pairs,
+			    u32 *uid_pairs, u32 *dir_pairs, u32 *index_bytes);
+u32 tosya_dir_staged_pairs(void);
+u32 tosya_dir_staged_names(void);
 struct qstr;
-void tosya_dir_uid_pairs(const u32 *pairs, u32 words);
 struct dir_guard;
 struct dentry;
 struct inode;
@@ -372,6 +385,10 @@ void tosya_status_set_hidden_failed(unsigned int failed);
 void tosya_status_inc_policy_updates(void);
 void tosya_status_inc_names_updates(void);
 void tosya_status_note(int error);
+void tosya_status_rules_begin(void);
+void tosya_status_rules_error(int error, u32 stage);
+void tosya_status_rules_commit(u32 names, u32 packages, u32 uids, u32 pairs,
+			       u32 bytes);
 
 int policy_init(void);
 void policy_free(void);

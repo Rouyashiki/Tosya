@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# The hot-install callback starts only userspace. Loading the module belongs to boot.
+# Start the sync daemon after loading Tosya or applying a userspace hot update.
 umask 022
 MODDIR=${0%/*}
 
@@ -12,7 +12,7 @@ read_sync_pid() {
 }
 
 defer_update() {
-  echo "[sync] $1 during hot update, reboot required" >> "$MODDIR/state/sync.log"
+  echo "[sync] $1 during hot update, full reboot required" >> "$MODDIR/state/sync.log"
 }
 
 retire_previous_sync() {
@@ -80,8 +80,7 @@ retire_previous_sync() {
 if [ -x "$MODDIR/bin/tosya-sync" ]; then
   (
     trap '' HUP
-    # No previous process survives a reboot. Let the daemon claim the lock
-    # and clear any leftover marker even if the shell has no flock utility.
+    # The boot stage has already discarded records from a different kernel.
     if [ "${1:-}" = --boot ]; then
       _mode=--boot
     else

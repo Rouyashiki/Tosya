@@ -208,61 +208,30 @@ static void sc_mkdir(const char *parent, const char *name)
 		printf("sc: mkdir %s: %s\n", p, strerror(errno));
 }
 
-/*
- * One names stream, however many records: BEGIN, as many BATCH messages as the 8 KiB blob needs,
- * END. END is what builds and publishes the set, so a phase's set is complete before it runs.
- */
+/* Publish through the shared v11 snapshot helper used by functional tests. */
 static int sc_publish(const struct sc_pub *pub, int n)
 {
-	char blob[8192];
-	char reply[256];
-	int at, start = 0, got;
+	const char **names;
+	unsigned int *callers;
+	int rc;
 
-	send_begin_cmd(KAUX_KIND_NAMES);
-	got = recv_into(reply, sizeof(reply));
-	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
-	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
-		printf("sc: names BEGIN refused\n");
-		return -1;
+	if (n < 0)
+		return -EINVAL;
+	names = calloc(n ? (unsigned int)n : 1u, sizeof(*names));
+	callers = calloc(n ? (unsigned int)n : 1u, sizeof(*callers));
+	if (!names || !callers) {
+		free(names);
+		free(callers);
+		return -ENOMEM;
 	}
-	while (start < n) {
-		unsigned int count = 0;
-
-		at = 0;
-		while (start < n) {
-			struct kaux_name_rec r;
-			const int len = (int)strlen(pub[start].name);
-			const int pad = (len + 3) & ~3;
-
-			if (at + (int)sizeof(r) + pad > 7900)
-				break;
-			r.caller = pub[start].caller;
-			r.name_len = (uint32_t)len;
-			memcpy(blob + at, &r, sizeof(r));
-			at += (int)sizeof(r);
-			memcpy(blob + at, pub[start].name, (size_t)len);
-			memset(blob + at + len, 0, (size_t)(pad - len));
-			at += pad;
-			count++;
-			start++;
-		}
-		send_batch_cmd(count, blob, at);
-		got = recv_into(reply, sizeof(reply));
-		if (got > 0 &&
-		    ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
-		    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
-			printf("sc: names BATCH refused\n");
-			return -1;
-		}
+	for (int i = 0; i < n; i++) {
+		names[i] = pub[i].name;
+		callers[i] = pub[i].caller;
 	}
-	send_end_cmd();
-	got = recv_into(reply, sizeof(reply));
-	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
-	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
-		printf("sc: names END refused\n");
-		return -1;
-	}
-	return 0;
+	rc = push_names(names, callers, n);
+	free(names);
+	free(callers);
+	return rc;
 }
 
 /* Fork a child in the next measurement's identity. The child's stdout is flushed from inside it. */

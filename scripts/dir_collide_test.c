@@ -37,7 +37,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 
 #define TOSYA_DIR_MAX 8u
-#define TOSYA_HIDDEN_MAX 8192u
+#define TOSYA_DIR_REL_MAX 131072u
+#define TOSYA_DIR_NAME_MAX 65535u
+#define TOSYA_DIR_INDEX_BUDGET (64u * 1024u * 1024u)
 #define TOSYA_NAME_MAX 255u
 #define TOSYA_APP_MIN 10000u
 #define TOSYA_APP_SPAN 10000u
@@ -1933,7 +1935,7 @@ static void scenario_flood(void)
 	 * A full set: 8192 names, one caller.  Every lookup still reads one
 	 * cacheline 3-way bucket; check that the set is laid out and every name hides.
 	 */
-	u32 i, n = TOSYA_HIDDEN_MAX, found = 0, missed = 0;
+	u32 i, n = 8192u, found = 0, missed = 0;
 	char name[32];
 	struct walkres w;
 
@@ -2038,7 +2040,7 @@ static void scenario_salt_per_parent(void)
 }
 
 /*
- * The uid names tosya_dir_names_apply() derives (dir_stage_uid_names(), which sits
+ * The uid names tosya_dir_rules_prepare() derives (the lifecycle wrapper, which sits
  * outside the extracted block): one "uid_<n>" record per (caller, uid) pair.
  */
 static void harness_stage_uid_names(const u32 *pairs, u32 words)
@@ -2426,11 +2428,15 @@ static void scenario_leak(void)
 	base = atomic_load(&g_alloc_live);
 	stage(123, "com.hidden.one");
 	CHECK(apply() == 0, "the first set applied");
+	CHECK(dir_name_count() == 1, "the first set contains one name");
 	after_first = atomic_load(&g_alloc_live);
 	for (i = 1; i < ROUNDS; i++) {
 		const long before = atomic_load(&g_alloc_live);
 
+		stage(123, "com.hidden.one");
 		CHECK(apply() == 0, "the set is applied again");
+		CHECK(dir_name_count() == 1,
+		      "each replacement still contains one name");
 		if (per_apply < 0)
 			per_apply = atomic_load(&g_alloc_live) - before;
 		else if (atomic_load(&g_alloc_live) - before != per_apply)

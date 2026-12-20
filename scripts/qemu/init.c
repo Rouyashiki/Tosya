@@ -93,6 +93,29 @@ static int send_batch_cmd(unsigned int count, const void *records, int len)
 			      len > 0 ? 2 : 1);
 }
 
+static int send_rules_begin(const struct kaux_rule_counts *counts)
+{
+	const unsigned int kind = KAUX_KIND_RULES;
+	const struct nl_attr_spec a[] = {
+		{ KAUX_ATTR_KIND, &kind, sizeof(kind) },
+		{ KAUX_ATTR_COUNTS, counts, sizeof(*counts) },
+	};
+
+	return send_cmd_attrs(KAUX_CMD_BEGIN, NLM_F_REQUEST | NLM_F_ACK, a, 2);
+}
+
+static int send_rules_batch(unsigned int section, unsigned int count,
+			    const void *records, int len)
+{
+	const struct nl_attr_spec a[] = {
+		{ KAUX_ATTR_SECTION, &section, sizeof(section) },
+		{ KAUX_ATTR_COUNT, &count, sizeof(count) },
+		{ KAUX_ATTR_RECORDS, records, len },
+	};
+
+	return send_cmd_attrs(KAUX_CMD_BATCH, NLM_F_REQUEST | NLM_F_ACK, a, 3);
+}
+
 static int send_end_cmd(void)
 {
 	return send_cmd_attrs(KAUX_CMD_END, NLM_F_REQUEST | NLM_F_ACK, NULL, 0);
@@ -159,25 +182,28 @@ static int check_batch_abort(int oversized)
 {
 	static const unsigned char large[KAUX_BATCH_BYTES + 1];
 	const struct kaux_policy_rec pair = { 10123u, 10124u };
-	const uint32_t count = 1;
+	const uint32_t count = 1, section = KAUX_SECTION_UIDS;
+	const struct kaux_rule_counts counts = { .uid_pairs = 2 };
 	const struct nl_attr_spec short_count[] = {
+		{ KAUX_ATTR_SECTION, &section, sizeof(section) },
 		{ KAUX_ATTR_COUNT, &count, sizeof(count) - 1 },
 		{ KAUX_ATTR_RECORDS, &pair, sizeof(pair) },
 	};
 	struct kaux_status before, after;
 	int batch_rc, end_rc;
 
-	if (status_read(&before) ||
-	    read_ack(send_begin_cmd(KAUX_KIND_POLICY)) ||
-	    read_ack(send_batch_cmd(1, &pair, sizeof(pair))))
+	if (status_read(&before) || read_ack(send_rules_begin(&counts)) ||
+	    read_ack(send_rules_batch(KAUX_SECTION_UIDS, 1, &pair,
+				      sizeof(pair))))
 		return -1;
 
 	if (oversized)
-		batch_rc = read_ack(send_batch_cmd(1, large, sizeof(large)));
+		batch_rc = read_ack(send_rules_batch(KAUX_SECTION_UIDS, 1,
+						     large, sizeof(large)));
 	else
 		batch_rc = read_ack(send_cmd_attrs(KAUX_CMD_BATCH,
 						   NLM_F_REQUEST | NLM_F_ACK,
-						   short_count, 2));
+						   short_count, 3));
 	end_rc = read_ack(send_end_cmd());
 	if (status_read(&after))
 		return -1;
@@ -188,82 +214,377 @@ static int check_batch_abort(int oversized)
 	       before.policy_updates != after.policy_updates;
 }
 
-/*
- * A names stream: 8-byte kaux_name_rec headers followed by 4-byte-padded bytes.
- */
-static int push_names(const char *const *names, const unsigned int *callers,
-		      int n)
+/* Test helpers retain both halves and send a complete v11 RULES snapshot. */
+static unsigned int *rule_uids;
+static unsigned int rule_uid_count;
+static char **rule_names;
+static unsigned int *rule_callers;
+static unsigned int rule_name_count;
+
+static int push_rule_snapshot(const unsigned int *uids, unsigned int nuids,
+			      const char *const *names,
+			      const unsigned int *callers, unsigned int n)
 {
-	char blob[8192];
-	char reply[256];
-	int at = 0;
-	int got;
+	const char **dict = calloc(n ? n : 1u, sizeof(*dict));
+	struct kaux_name_pair *relations =
+		calloc(n ? n : 1u, sizeof(*relations));
+	struct kaux_rule_counts counts = { .uid_pairs = nuids,
+					   .package_pairs = n };
+	unsigned int at, ndict = 0;
+	int rc = -ENOMEM;
 
-	for (int i = 0; i < n; i++) {
-		struct kaux_name_rec r;
-		unsigned int len = (unsigned int)strlen(names[i]);
-		unsigned int padded = (len + 3u) & ~3u;
+	if (!dict || !relations)
+		goto out;
+	for (unsigned int i = 0; i < n; i++) {
+		unsigned int j;
+		for (j = 0; j < ndict; j++)
+			if (strcmp(dict[j], names[i]) == 0)
+				break;
+		if (j == ndict)
+			dict[ndict++] = names[i];
+		relations[i].caller = callers[i];
+		relations[i].name_id = j + 1u;
+	}
+	counts.names = ndict;
+	rc = read_ack(send_rules_begin(&counts));
+	if (rc)
+		goto out;
+	for (at = 0; at < nuids;) {
+		const unsigned int chunk = nuids - at > 1000u ? 1000u :
+								nuids - at;
+		rc = read_ack(send_rules_batch(
+			KAUX_SECTION_UIDS, chunk, uids + 2u * at,
+			chunk * sizeof(struct kaux_policy_rec)));
+		if (rc)
+			goto out;
+		at += chunk;
+	}
+	for (at = 0; at < ndict;) {
+		char blob[8192];
+		unsigned int used = 0, count = 0;
+		while (at < ndict) {
+			const unsigned int len = (unsigned int)strlen(dict[at]);
+			const unsigned int padded = (len + 3u) & ~3u;
+			const struct kaux_name_rec rec = { at + 1u, len };
+			if (len == 0 || len > KAUX_MAX_NAME_LEN) {
+				rc = -EINVAL;
+				goto out;
+			}
+			if (used + sizeof(rec) + padded > sizeof(blob))
+				break;
+			memcpy(blob + used, &rec, sizeof(rec));
+			used += sizeof(rec);
+			memcpy(blob + used, dict[at], len);
+			memset(blob + used + len, 0, padded - len);
+			used += padded;
+			count++;
+			at++;
+		}
+		rc = read_ack(send_rules_batch(KAUX_SECTION_NAMES, count, blob,
+					       used));
+		if (rc)
+			goto out;
+	}
+	for (at = 0; at < n;) {
+		const unsigned int chunk = n - at > 1000u ? 1000u : n - at;
+		rc = read_ack(send_rules_batch(KAUX_SECTION_RELATIONS, chunk,
+					       relations + at,
+					       chunk * sizeof(*relations)));
+		if (rc)
+			goto out;
+		at += chunk;
+	}
+	rc = read_ack(send_end_cmd());
+out:
+	free(relations);
+	free(dict);
+	return rc;
+}
 
-		r.caller = callers[i];
-		r.name_len = len;
-		memcpy(blob + at, &r, sizeof(r));
-		at += (int)sizeof(r);
-		memcpy(blob + at, names[i], len);
-		memset(blob + at + len, 0, padded - len);
-		at += (int)padded;
-	}
+static int check_rules_roundtrip(void)
+{
+	const unsigned int uids[] = { 10123u, 10124u };
+	const unsigned int callers[] = { 10123u };
+	const char *names[] = { "com.tosya.test" };
+	const struct kaux_rule_counts incomplete = { 2u, 1u, 1u };
+	const unsigned int kind = KAUX_KIND_RULES;
+	const struct nl_attr_spec malformed[] = {
+		{ KAUX_ATTR_KIND, &kind, sizeof(kind) },
+		{ KAUX_ATTR_COUNTS, &incomplete, sizeof(incomplete) - 1 },
+	};
+	struct kaux_status before, active, after;
+	int rc;
 
-	send_begin_cmd(KAUX_KIND_NAMES);
-	got = recv_into(reply, sizeof(reply));
-	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
-	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
-		printf("init: names BEGIN refused: %d\n",
-		       ((struct nlmsgerr *)NLMSG_DATA(reply))->error);
+	if (status_read(&before) ||
+	    push_rule_snapshot(uids, 1u, names, callers, 1u) ||
+	    status_read(&active))
 		return -1;
-	}
-	send_batch_cmd((unsigned int)n, blob, at);
-	got = recv_into(reply, sizeof(reply));
-	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
-	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
-		printf("init: names BATCH refused: %d\n",
-		       ((struct nlmsgerr *)NLMSG_DATA(reply))->error);
+	if (active.rules_generation != before.rules_generation + 1u ||
+	    active.policy_updates != before.policy_updates + 1u ||
+	    active.names_updates != before.names_updates + 1u ||
+	    active.rules_errno || active.package_names != 1u ||
+	    active.package_pairs != 1u || active.uid_pairs != 1u ||
+	    active.dir_pairs != 2u)
 		return -1;
-	}
-	send_end_cmd();
-	got = recv_into(reply, sizeof(reply));
-	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
-	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0) {
-		printf("init: names END refused: %d\n",
-		       ((struct nlmsgerr *)NLMSG_DATA(reply))->error);
+	if (read_ack(send_rules_begin(&incomplete)) ||
+	    read_ack(send_rules_batch(KAUX_SECTION_UIDS, 1u, uids,
+				      sizeof(uids))))
 		return -1;
-	}
+	rc = read_ack(send_end_cmd());
+	if (rc != -EINVAL || status_read(&after) ||
+	    after.rules_generation != active.rules_generation ||
+	    after.policy_updates != active.policy_updates ||
+	    after.names_updates != active.names_updates ||
+	    after.hidden_names != active.hidden_names ||
+	    after.package_pairs != active.package_pairs ||
+	    after.uid_pairs != active.uid_pairs ||
+	    after.dir_pairs != active.dir_pairs ||
+	    after.rules_errno != -EINVAL ||
+	    after.rules_stage != KAUX_RULE_STAGE_VALIDATE)
+		return -1;
+	rc = read_ack(send_cmd_attrs(KAUX_CMD_BEGIN, NLM_F_REQUEST | NLM_F_ACK,
+				     malformed, 2));
+	if (rc != -EINVAL || status_read(&after) ||
+	    after.rules_generation != active.rules_generation ||
+	    after.policy_updates != active.policy_updates ||
+	    after.names_updates != active.names_updates ||
+	    after.rules_errno != -EINVAL)
+		return -1;
+	if (push_rule_snapshot(NULL, 0u, NULL, NULL, 0u) ||
+	    status_read(&after) || after.rules_errno ||
+	    after.rules_generation != active.rules_generation + 1u ||
+	    after.package_pairs || after.uid_pairs || after.dir_pairs)
+		return -1;
+	printf("init: v11 RULES roundtrip, incomplete replacement and malformed counts PASS\n");
 	return 0;
 }
 
-/*
- * A policy stream: the (caller, target uid) pairs, two words each.
- */
+static int check_rules_report_scale(void)
+{
+	const unsigned int users[] = { 0u, 10u, 999u };
+	const struct kaux_rule_counts incomplete = { 24786u, 85u, 8363u };
+	unsigned int *uids = calloc(24786u * 2u, sizeof(*uids));
+	unsigned int *callers = calloc(8363u, sizeof(*callers));
+	const char **names = calloc(8363u, sizeof(*names));
+	char dictionary[85][32];
+	struct kaux_status before, active, after;
+	unsigned int nuid = 0, npackages = 0;
+	int rc = -ENOMEM;
+
+	if (!uids || !callers || !names)
+		goto out;
+	/* Real parent inodes make the kernel build and retire every parent index. */
+	if ((mkdir("/data", 0755) && errno != EEXIST) ||
+	    (mkdir("/data/user", 0755) && errno != EEXIST) ||
+	    (mkdir("/data/user_de", 0755) && errno != EEXIST)) {
+		rc = -errno;
+		goto out;
+	}
+	for (unsigned int u = 0; u < 3u; u++) {
+		char path[64];
+		snprintf(path, sizeof(path), "/data/user/%u", users[u]);
+		if (mkdir(path, 0755) && errno != EEXIST) {
+			rc = -errno;
+			goto out;
+		}
+		snprintf(path, sizeof(path), "/data/user_de/%u", users[u]);
+		if (mkdir(path, 0755) && errno != EEXIST) {
+			rc = -errno;
+			goto out;
+		}
+	}
+	/* Create a numeric non-directory entry to confirm refresh and RULES skip it. */
+	{
+		int bad_fd = open("/data/user/9999", O_CREAT | O_WRONLY, 0644);
+		if (bad_fd < 0 && errno != EEXIST) {
+			rc = -errno;
+			goto out;
+		}
+		if (bad_fd >= 0)
+			close(bad_fd);
+	}
+	for (unsigned int j = 0; j < 84u; j++)
+		snprintf(dictionary[j], sizeof(dictionary[j]), "com.target.p%u",
+			 j);
+	snprintf(dictionary[84], sizeof(dictionary[84]), "com.target.system");
+	for (unsigned int i = 0; i < 102u; i++) {
+		/* Create a numeric non-directory entry to confirm refresh and RULES skip it. */
+		{
+			int bad_fd = open("/data/user/9999", O_CREAT | O_WRONLY,
+					  0644);
+			if (bad_fd < 0 && errno != EEXIST) {
+				rc = -errno;
+				goto out;
+			}
+			if (bad_fd >= 0)
+				close(bad_fd);
+		}
+		for (unsigned int j = 0; j < 84u; j++) {
+			if ((j + 84u - i % 24u) % 84u < 3u)
+				continue;
+			callers[npackages] = 10000u + i;
+			names[npackages++] = dictionary[j];
+			for (unsigned int u = 0; u < 3u; u++) {
+				uids[2u * nuid] = 10000u + i;
+				uids[2u * nuid + 1u] =
+					users[u] * 100000u + 11000u + j;
+				nuid++;
+			}
+		}
+		if (i < 101u) {
+			callers[npackages] = 10000u + i;
+			names[npackages++] = dictionary[84];
+		}
+	}
+	rc = -EINVAL;
+	if (nuid != 24786u || npackages != 8363u || status_read(&before))
+		goto out;
+	rc = push_rule_snapshot(uids, nuid, names, callers, npackages);
+	if (rc)
+		goto out;
+	if (status_read(&active)) {
+		rc = -EIO;
+		goto out;
+	}
+	rc = -EINVAL;
+	if (active.rules_generation != before.rules_generation + 1u ||
+	    active.policy_updates != before.policy_updates + 1u ||
+	    active.names_updates != before.names_updates + 1u ||
+	    active.rules_errno || active.hidden_failed ||
+	    active.package_names != 85u || active.hidden_names != 337u ||
+	    active.hidden_guards < 6u || active.index_bytes == 0u ||
+	    active.index_bytes >= 8u * 1024u * 1024u ||
+	    active.package_pairs != 8363u || active.uid_pairs != 24786u ||
+	    active.dir_pairs != 33149u)
+		goto out;
+	if (read_ack(send_rules_begin(&incomplete)) ||
+	    read_ack(send_rules_batch(KAUX_SECTION_UIDS, 1u, uids,
+				      sizeof(struct kaux_policy_rec))) ||
+	    read_ack(send_end_cmd()) != -EINVAL || status_read(&after))
+		goto out;
+	if (after.rules_generation != active.rules_generation ||
+	    after.policy_updates != active.policy_updates ||
+	    after.names_updates != active.names_updates ||
+	    after.package_names != 85u || after.hidden_names != 337u ||
+	    after.package_pairs != 8363u || after.uid_pairs != 24786u ||
+	    after.dir_pairs != 33149u || after.rules_errno != -EINVAL ||
+	    after.hidden_guards < 6u ||
+	    after.index_bytes != active.index_bytes ||
+	    after.rules_stage != KAUX_RULE_STAGE_VALIDATE)
+		goto out;
+	printf("init: v11 report scale package_names=85 names=337 packages=8363 uids=24786 pairs=33149 guards=%u index_bytes=%u rollback PASS\n",
+	       active.hidden_guards, active.index_bytes);
+	/* Fill the old generation's budget, then shrink while adding the refused parent. */
+	{
+		unsigned int guarded = active.hidden_guards;
+		unsigned int u;
+		const char *replacement[] = { "com.replacement" };
+		const unsigned int caller[] = { 10000u };
+		for (u = 2000u; u < 2300u; u++) {
+			char path[64];
+			snprintf(path, sizeof(path), "/data/user/%u", u);
+			if (mkdir(path, 0755) ||
+			    read_ack(send_cmd_attrs(KAUX_CMD_REFRESH,
+						    NLM_F_REQUEST | NLM_F_ACK,
+						    NULL, 0)) ||
+			    status_read(&after))
+				goto out;
+			if (after.hidden_guards == guarded)
+				break;
+			guarded = after.hidden_guards;
+		}
+		if (u == 2300u ||
+		    push_rule_snapshot(NULL, 0u, replacement, caller, 1u) ||
+		    status_read(&after) || after.rules_errno ||
+		    after.hidden_guards != guarded + 1u ||
+		    after.hidden_names != 1u ||
+		    after.index_bytes >= active.index_bytes)
+			goto out;
+		printf("init: v11 new parent after full old index budget guards=%u candidate_bytes=%u PASS\n",
+		       after.hidden_guards, after.index_bytes);
+		active = after;
+	}
+	(void)unlink("/data/user/9999");
+	rc = push_rule_snapshot(NULL, 0u, NULL, NULL, 0u);
+	if (rc)
+		goto out;
+	if (status_read(&after)) {
+		rc = -EIO;
+		goto out;
+	}
+	if (after.rules_errno || after.package_pairs || after.uid_pairs ||
+	    after.dir_pairs ||
+	    after.rules_generation != active.rules_generation + 1u)
+		rc = -EINVAL;
+out:
+	if (rc)
+		printf("init: v11 report scale failed (%d)\n", rc);
+	free(names);
+	free(callers);
+	free(uids);
+	return rc;
+}
+
+static int push_names(const char *const *names, const unsigned int *callers,
+		      int n)
+{
+	char **next_names;
+	unsigned int *next_callers;
+	int rc = -ENOMEM, i;
+
+	if (n < 0)
+		return -EINVAL;
+	next_names = calloc(n ? (unsigned int)n : 1u, sizeof(*next_names));
+	next_callers = calloc(n ? (unsigned int)n : 1u, sizeof(*next_callers));
+	if (!next_names || !next_callers)
+		goto out;
+	for (i = 0; i < n; i++) {
+		next_names[i] = strdup(names[i]);
+		if (!next_names[i])
+			goto out;
+		next_callers[i] = callers[i];
+	}
+	rc = push_rule_snapshot(rule_uids, rule_uid_count, names, callers, n);
+	if (rc)
+		goto out;
+	for (i = 0; i < (int)rule_name_count; i++)
+		free(rule_names[i]);
+	free(rule_names);
+	free(rule_callers);
+	rule_names = next_names;
+	rule_callers = next_callers;
+	rule_name_count = n;
+	return 0;
+out:
+	if (next_names)
+		for (i = 0; i < n; i++)
+			free(next_names[i]);
+	free(next_names);
+	free(next_callers);
+	return rc;
+}
+
 static int push_policy(const unsigned int *pairs, int npairs)
 {
-	char reply[256];
-	int got;
+	unsigned int *next;
+	int rc;
 
-	send_begin_cmd(KAUX_KIND_POLICY);
-	got = recv_into(reply, sizeof(reply));
-	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
-	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0)
-		return -1;
-	send_batch_cmd((unsigned int)npairs, pairs,
-		       npairs * (int)sizeof(struct kaux_policy_rec));
-	got = recv_into(reply, sizeof(reply));
-	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
-	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0)
-		return -1;
-	send_end_cmd();
-	got = recv_into(reply, sizeof(reply));
-	if (got > 0 && ((struct nlmsghdr *)reply)->nlmsg_type == NLMSG_ERROR &&
-	    ((struct nlmsgerr *)NLMSG_DATA(reply))->error != 0)
-		return -1;
+	if (npairs < 0)
+		return -EINVAL;
+	next = calloc(npairs ? (unsigned int)npairs * 2u : 1u, sizeof(*next));
+	if (!next)
+		return -ENOMEM;
+	if (npairs)
+		memcpy(next, pairs, (size_t)npairs * 2u * sizeof(*next));
+	rc = push_rule_snapshot(pairs, npairs, (const char *const *)rule_names,
+				rule_callers, rule_name_count);
+	if (rc) {
+		free(next);
+		return rc;
+	}
+	free(rule_uids);
+	rule_uids = next;
+	rule_uid_count = npairs;
 	return 0;
 }
 
@@ -814,6 +1135,10 @@ load_module:
 		goto out;
 	}
 	if (!sc_mode) {
+		if (check_rules_roundtrip())
+			atomic_fetch_add(&g_errors, 1);
+		if (check_rules_report_scale())
+			atomic_fetch_add(&g_errors, 1);
 		if (check_batch_abort(0))
 			atomic_fetch_add(&g_errors, 1);
 		if (check_batch_abort(1))

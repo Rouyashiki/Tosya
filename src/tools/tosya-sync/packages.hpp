@@ -28,6 +28,7 @@ struct PackageLoadResult {
     std::optional<std::map<std::string, PackageInfo, std::less<>>> packages;
     std::uint64_t digest = 0;
     std::string error;
+    int error_code = 0;
 };
 
 class PackageDb {

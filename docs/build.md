@@ -78,19 +78,21 @@ python3 scripts/pack-module.py \
 
 ## Loading
 
-Install the ZIP through KernelSU, APatch, or Magisk and reboot. `customize.sh` selects the
-matching KMI. `post-fs-data.sh` loads early with a 1-boot crash guard; `service.sh` retries if
-needed and starts the `tosya-sync` daemon. Logs are written to
+Install the ZIP through KernelSU, APatch, or Magisk and reboot if prompted. `customize.sh` selects the
+matching KMI. On a first hot install, KernelSU runs the guarded loader and starts `tosya-sync`
+as soon as it activates the module. Normal boot and late load use the same scripts.
+A soft reboot resumes from a confirmed daemon handoff. If loading or the handoff fails,
+perform a full device reboot. Logs are written to
 `/data/adb/modules/tosya/state/sync.log`.
 
-For manual loading from a root shell on a boot without the module active:
+For standalone testing on a fresh boot without an installed Tosya module, run this in a root shell.
 
 ```sh
 /data/adb/ksud insmod /data/local/tmp/tosya.ko
 ```
 
-Published callsite hooks pin the module until reboot, so updating `tosya.ko` requires a reboot to
-replace the active module in RAM.
+Replacing the running `tosya.ko` requires a full device reboot. KernelSU can activate a
+userspace-only update when the installed `.ko` is unchanged and the handoff succeeds.
 
 ## uidbench
 
@@ -100,3 +102,31 @@ hiding rules to compare hidden, absent, and unhooked lookup latency:
 ```sh
 uidbench --hidden 10400,10401 --absent 10500 --rounds 200000 --block 64 --pin 4
 ```
+
+## Host regression tests
+
+Run the kernel-source host tests on Linux with Clang, Python and the sanitizers.
+
+```sh
+bash scripts/run-hosttest.sh
+```
+
+The suite also checks repeated directory publication and the soft-reboot callback's
+process-identity checks. The latter can be run alone with `python3 scripts/test-soft-reboot.py`.
+
+Build the v11 serializer, rule expansion and synchronizer tests with the host compiler.
+The synchronizer test requires a fresh absolute temporary directory.
+
+```sh
+cmake -S src/tools -B build/tools-host -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/tools-host --target tosya-sync rules_test netlink_test syncer_test
+build/tools-host/rules_test
+build/tools-host/netlink_test
+test_dir=$(mktemp -d)
+build/tools-host/syncer_test "$test_dir"
+TOSYA_SYNC_BIN="$PWD/build/tools-host/tosya-sync" bash scripts/test-hot-update.sh
+```
+
+The directory transaction regression includes 33,149 combined relations and allocation
+failure rollback. The v11 Netlink QEMU mode also exercises this dataset with six
+protected parent directories and checks that an incomplete replacement retains it.

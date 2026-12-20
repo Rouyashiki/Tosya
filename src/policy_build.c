@@ -257,6 +257,7 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 	u8 *used;
 	u32 i, j, k, nlines, nt = 0, maxdist = 0, hsize = 0, npool = 1;
 	size_t last = 0;
+	int rc = -ENOMEM;
 
 	_Static_assert(POLICY_WAY <= 8, "one byte of slots per line");
 
@@ -279,7 +280,7 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 		g_used = kcalloc((size_t)POLICY_MAX_LINES * POLICY_WAY,
 				 sizeof(*g_used), GFP_KERNEL);
 	if (g_used == NULL)
-		return -1;
+		return -ENOMEM;
 	used = g_used;
 	for (;;) {
 		u32 dist = 0;
@@ -288,7 +289,7 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 			break;
 		if (nlines >= POLICY_MAX_LINES) {
 			pr_warn("tosya: policy fits no line layout\n");
-			return -1;
+			return -ENOSPC;
 		}
 		nlines <<= 1;
 	}
@@ -327,8 +328,10 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 						break;
 					}
 				}
-				if (!placed)
+				if (!placed) {
+					rc = -ENOSPC;
 					goto fail;
+				}
 			}
 			app = c % 100000u;
 			if (app == 0) {
@@ -384,6 +387,7 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 
 			if (id == 0xffffu) {
 				pr_warn("tosya: more than 65534 distinct caller masks; policy refused\n");
+				rc = -ENOSPC;
 				goto fail;
 			}
 			tgt[last].mask_id = id;
@@ -413,8 +417,10 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 					break;
 				}
 			}
-			if (!placed)
+			if (!placed) {
+				rc = -ENOSPC;
 				goto fail;
+			}
 		}
 
 		app = c % 100000u;
@@ -443,134 +449,113 @@ fail:
 	kfree(tgt64);
 	kfree(masks);
 	kfree(tgt);
-	return -1;
+	return rc;
 }
 
-int policy_apply(const u32 *pairs, u32 npairs)
+int policy_prepare(const u32 *pairs, u32 npairs, struct policy **out)
 {
-	struct policy *np;
+	struct policy *np = NULL;
 	struct layout l = {};
 	struct apply_pair *tmp = NULL;
 	u32 i, n = 0, wild = 0, ncallers = 0, ngroups = 0;
-	int ok = 0, rc = 0;
+	int rc = 0;
 
-	if (npairs > POLICY_MAX_PAIRS) {
-		pr_err("tosya: %u pair(s) exceeds cap %u; keeping previous policy\n",
-		       npairs, POLICY_MAX_PAIRS);
+	if (out == NULL)
+		return -EINVAL;
+	*out = NULL;
+	if (npairs > POLICY_MAX_PAIRS)
 		return -E2BIG;
-	}
-
 	if (npairs == 0) {
-		policy_publish(&g_policy_empty);
-		pr_info("tosya: cleared policy\n");
+		*out = &g_policy_empty;
 		return 0;
 	}
+	if (pairs == NULL)
+		return -EINVAL;
 
 	np = kzalloc(sizeof(*np), GFP_KERNEL);
 	if (!np)
 		return -ENOMEM;
-
 	tmp = kvcalloc(npairs, sizeof(*tmp), GFP_KERNEL);
 	if (!tmp) {
 		rc = -ENOMEM;
 		goto out;
 	}
-
 	for (i = 0; i < npairs; i++) {
-		u32 target = pairs[2 * i + 1];
+		const u32 caller = pairs[2 * i];
+		const u32 target = pairs[2 * i + 1];
+		const u32 app = caller % 100000u;
 
-		if (target < 10000)
+		if (caller != 0u &&
+		    (app < POLICY_APP_ID_MIN ||
+		     app >= POLICY_APP_ID_MIN + POLICY_APP_ID_SPAN)) {
+			rc = -EINVAL;
+			goto out;
+		}
+		/* System UIDs still produce directory names from the raw
+		 * transaction, but do not enter the UID lookup policy. */
+		if (target < POLICY_APP_ID_MIN)
 			continue;
-		if (pairs[2 * i] == 0)
-			wild = 1;
-		tmp[n].caller = pairs[2 * i];
+		wild |= caller == 0u;
+		tmp[n].caller = caller;
 		tmp[n].target = target;
 		n++;
 	}
-
-	if (!n) {
-		policy_publish(&g_policy_empty);
-		pr_info("tosya: cleared policy\n");
-		rc = 0;
+	if (n == 0u) {
+		*out = &g_policy_empty;
 		goto out;
 	}
-
 	sort(tmp, n, sizeof(*tmp), pair_compare, NULL);
-
 	rc = layout_caller_groups(&l, tmp, n, &ncallers, &ngroups);
-	if (rc == -ENOSPC) {
-		pr_err("tosya: more than %u distinct caller rule groups; keeping previous policy\n",
-		       POLICY_MAX_CALLERS);
-	} else if (rc != 0) {
-		pr_err("tosya: cannot lay out caller groups (%d); keeping previous policy\n",
-		       rc);
-	} else {
-		l.nmask_words = ngroups ? (ngroups + 63u) / 64u : 1u;
-		if (layout_targets(&l, tmp, n)) {
-			pr_err("tosya: cannot lay out %u pair(s); keeping previous policy\n",
-			       n);
-			rc = -ENOSPC;
-		} else {
-			ok = 1;
+	if (rc)
+		goto out;
+	l.nmask_words = ngroups ? (ngroups + 63u) / 64u : 1u;
+	rc = layout_targets(&l, tmp, n);
+	if (rc)
+		goto out;
+
+	np->tgt64 = l.tgt64;
+	np->tgt = l.tgt;
+	np->mask_pool = l.masks;
+	np->cid = l.cid;
+	np->nprobe = l.probe;
+	np->nlines = l.nlines;
+	np->nmask_words = l.nmask_words;
+	np->npairs = n;
+	np->ncallers = ncallers;
+	np->ngroups = ngroups;
+	np->wild = wild;
+	l.tgt64 = NULL;
+	l.tgt = NULL;
+	l.masks = NULL;
+	l.cid = NULL;
+
+	for (i = 0; i < n; i++) {
+		if (!policy_lookup_snapshot(np, tmp[i].caller, tmp[i].target)) {
+			pr_err("tosya: candidate policy self-check failed\n");
+			rc = -EIO;
+			goto out;
 		}
 	}
-
-	if (ok) {
-		np->tgt64 = l.tgt64;
-		np->tgt = l.tgt;
-		np->mask_pool = l.masks;
-		np->cid = l.cid;
-		np->nprobe = l.probe;
-		np->nlines = l.nlines;
-		np->nmask_words = l.nmask_words;
-		np->npairs = n;
-		np->ncallers = ncallers;
-		np->ngroups = ngroups;
-		np->wild = wild;
-		l.tgt64 = NULL;
-		l.tgt = NULL;
-		l.masks = NULL;
-		l.cid = NULL;
-		policy_publish(np);
-	}
-
-	if (ok) {
-		u32 checked = 0, hits = 0;
-
-		for (i = 0; i < n; i++) {
-			if (tmp[i].caller == 0)
-				continue;
-			if (tmp[i].caller % 100000u == tmp[i].target % 100000u)
-				continue;
-			checked++;
-			if (policy_lookup_as((uid_t)tmp[i].caller,
-					     (uid_t)tmp[i].target))
-				hits++;
-		}
-		if (hits != checked)
-			pr_err("tosya: self-check FAILED: %u/%u pairs match\n",
-			       hits, checked);
-		else
-			pr_info("tosya: self-check: %u/%u pairs match\n", hits,
-				checked);
-	}
-
+	*out = np;
+	np = NULL;
 out:
 	kfree(l.tgt64);
 	kfree(l.masks);
 	kfree(l.tgt);
 	kfree(l.cid);
 	kvfree(tmp);
+	policy_abort(np);
+	return rc;
+}
 
-	if (!ok) {
-		kfree(np);
-		return rc;
-	}
+int policy_apply(const u32 *pairs, u32 npairs)
+{
+	struct policy *candidate;
+	const int rc = policy_prepare(pairs, npairs, &candidate);
 
-	pr_info("tosya: injected %u pair(s), %u caller(s) in %u group(s), %u line(s), %u mask word(s) in %u mask(s), probe %u\n",
-		npairs, np->ncallers, ngroups, np->nlines, np->nmask_words,
-		l.nmasks, np->nprobe);
-	return 0;
+	if (rc == 0)
+		policy_commit(candidate);
+	return rc;
 }
 
 void policy_build_free(void)

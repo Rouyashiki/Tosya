@@ -87,3 +87,33 @@ void tosya_status_note(int error)
 {
 	g_status.last_error = error;
 }
+
+void tosya_status_rules_begin(void)
+{
+	g_status.rules_attempt++;
+}
+
+void tosya_status_rules_error(int error, u32 stage)
+{
+	g_status.rules_errno = error;
+	g_status.rules_stage = stage;
+	g_status.hidden_failed =
+		1; /* Whole candidate rejected. No partial publish. */
+}
+
+void tosya_status_rules_commit(u32 names, u32 packages, u32 uids, u32 pairs,
+			       u32 bytes)
+{
+	g_status.package_names = names;
+	g_status.package_pairs = packages;
+	g_status.uid_pairs = uids;
+	g_status.dir_pairs = pairs;
+	g_status.index_bytes = bytes;
+	if (++g_status.rules_generation == 0)
+		++g_status.rules_generation;
+	g_status.rules_errno = 0;
+	g_status.rules_stage = KAUX_RULE_STAGE_NONE;
+	g_status.hidden_failed = 0;
+	g_status.policy_updates++;
+	g_status.names_updates++;
+}

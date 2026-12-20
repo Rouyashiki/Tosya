@@ -1,11 +1,10 @@
 #!/system/bin/sh
-# Shared loader for post-fs-data.sh, service.sh, and action.sh.
+# Guarded kernel-module loader used by post-fs-data.sh.
 # Supports KernelSU (ksud insmod), APatch (apd insmod), and fallback insmod.
 # tosya.ko unlinks itself from /proc/modules after init, so active state is
-# probed via Generic Netlink v10 ('tosya-sync ping') rather than lsmod.
+# probed via Generic Netlink v11 ('tosya-sync ping') rather than lsmod.
 tosya_load() {
   _moddir="$1"
-  _mode="${2:-manual}"
   _ko="$_moddir/ko/tosya.ko"
   _ctl="$_moddir/bin/tosya-sync"
   _guard="$_moddir/state/booting"
@@ -13,36 +12,33 @@ tosya_load() {
   _ksud=""
   _loader=""
   _rc=1
-  _prc=1
-
-  mkdir -p "$_moddir/state"
-
-  if [ -x "$_ctl" ]; then
-    "$_ctl" ping >/dev/null 2>&1
-    _prc=$?
-    if [ "$_prc" -eq 0 ]; then
-      return 0
-    fi
-    if [ "$_prc" -eq 3 ]; then
-      echo "[load] active tosya.ko in RAM has mismatched netlink ABI; reboot required"
+  _prc=0
+  "$_ctl" ping >/dev/null 2>&1 || _prc=$?
+  case "$_prc" in
+    0) return 0 ;;
+    1) ;; # No compatible module responded.
+    3)
+      echo "[load] active tosya.ko in RAM has mismatched netlink ABI, full reboot required"
       rm -f "$_guard"
       return 1
-    fi
-  fi
-
-  if [ "$_mode" = "--boot-guard" ]; then
-    if [ -f "$_guard" ]; then
-      echo "[load] previous boot did not reach boot_completed; auto-disabling module"
-      rm -f "$_guard"
-      touch "$_moddir/disable"
+      ;;
+    *)
+      echo "[load] cannot run tosya-sync ping, full reboot required"
       return 1
-    fi
-    date '+%Y-%m-%d %H:%M:%S' > "$_guard"
-    sync
+      ;;
+  esac
+
+  if [ -f "$_guard" ]; then
+    echo "[load] previous boot did not reach boot_completed; auto-disabling module"
+    rm -f "$_guard"
+    touch "$_moddir/disable"
+    return 1
   fi
+  date '+%Y-%m-%d %H:%M:%S' > "$_guard" || return 1
+  sync
 
   if [ ! -f "$_ko" ]; then
-    echo "[load] missing $_ko (unsupported KMI on $(uname -r))"
+    echo "[load] missing $_ko (unsupported KMI on $(uname -r)), full reboot required"
     rm -f "$_guard"
     return 1
   fi
@@ -91,11 +87,11 @@ tosya_load() {
   fi
 
   echo "[load] $_loader exit=$_rc at $(date '+%m-%d %H:%M:%S')"
-  if [ -x "$_ctl" ] && "$_ctl" ping >/dev/null 2>&1; then
+  if "$_ctl" ping >/dev/null 2>&1; then
     return 0
   fi
 
-  echo "[load] tosya netlink v10 did not come up"
+  echo "[load] tosya netlink v11 did not come up, full reboot required"
   rm -f "$_guard"
   return 1
 }

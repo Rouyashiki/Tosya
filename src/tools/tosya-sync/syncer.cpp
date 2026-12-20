@@ -9,13 +9,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <span>
+#include <sstream>
 #include <utility>
 
 namespace tosya_sync {
@@ -56,6 +59,23 @@ constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uin
     if (st.flags & KAUX_F_DIR_COMPAT)
         result += " [directory compatibility]";
     return result;
+}
+
+[[nodiscard]] std::string rule_stage_name(std::uint32_t stage) {
+    switch (stage) {
+    case KAUX_RULE_STAGE_NONE:
+        return "none";
+    case KAUX_RULE_STAGE_RECEIVE:
+        return "receive";
+    case KAUX_RULE_STAGE_VALIDATE:
+        return "validate";
+    case KAUX_RULE_STAGE_POLICY:
+        return "policy";
+    case KAUX_RULE_STAGE_DIRECTORY:
+        return "directory";
+    default:
+        return "unknown(" + std::to_string(stage) + ")";
+    }
 }
 
 // Keep the shared inode. Publish the first byte last so readers cannot
@@ -108,6 +128,11 @@ constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uin
     return true;
 }
 
+[[nodiscard]] bool startup_pending(const std::filesystem::path& state_dir) {
+    std::error_code ec;
+    return std::filesystem::exists(state_dir / "previous-sync.pending", ec) || ec;
+}
+
 [[nodiscard]] std::uint64_t fnv1a_str(std::string_view s) {
     std::uint64_t h = 0xcbf29ce484222325ull;
     for (char c : s) {
@@ -153,13 +178,177 @@ constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uin
     return true;
 }
 
-[[nodiscard]] bool read_lock_state(int fd, pid_t& pid_out, std::uint64_t& seq_out) {
-    char buf[64] = {};
+[[nodiscard]] bool read_lock_state(int fd, pid_t& pid_out, std::uint64_t& seq_out,
+                                   std::string* request = nullptr,
+                                   std::optional<bool>* result = nullptr,
+                                   std::string* identity = nullptr) {
+    if (identity)
+        identity->clear();
+    if (request)
+        request->clear();
+    if (result)
+        result->reset();
+    char buf[192] = {};
     const ssize_t n = ::pread(fd, buf, sizeof(buf) - 1, 0);
     if (n <= 0)
         return false;
     buf[n] = '\0';
-    return parse_lock_state(buf, pid_out, seq_out);
+    if (!parse_lock_state(buf, pid_out, seq_out))
+        return false;
+    const char* line = std::strchr(buf, '\n');
+    if (line) {
+        const std::string_view tail(line + 1);
+        const auto newline = tail.find('\n');
+        if (identity && newline != std::string_view::npos)
+            *identity = tail.substr(newline + 1);
+        auto value = tail.substr(0, newline == std::string_view::npos ? newline : newline + 1);
+        constexpr std::string_view prefix = "result-v2 ";
+        if (value.starts_with(prefix)) {
+            value.remove_prefix(prefix.size());
+            const auto space = value.find(' ');
+            if (space != std::string_view::npos) {
+                if (request)
+                    *request = value.substr(0, space);
+                const auto word = value.substr(space + 1);
+                if (result && word == "ok\n")
+                    *result = true;
+                else if (result && word == "failed\n")
+                    *result = false;
+            }
+        }
+    }
+    return true;
+}
+
+class LocalFd {
+public:
+    explicit LocalFd(int fd) : fd_(fd) {}
+    ~LocalFd() {
+        if (fd_ >= 0)
+            ::close(fd_);
+    }
+    LocalFd(const LocalFd&) = delete;
+    LocalFd& operator=(const LocalFd&) = delete;
+    LocalFd(LocalFd&&) = delete;
+    LocalFd& operator=(LocalFd&&) = delete;
+    [[nodiscard]] int get() const { return fd_; }
+
+private:
+    int fd_;
+};
+
+[[nodiscard]] std::string request_id() {
+    const LocalFd fd(::open("/dev/urandom", O_RDONLY | O_CLOEXEC));
+    if (fd.get() < 0)
+        return {};
+    std::array<unsigned char, 16> bytes{};
+    std::size_t off = 0;
+    while (off < bytes.size()) {
+        const ssize_t n = ::read(fd.get(), bytes.data() + off, bytes.size() - off);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return {};
+        off += static_cast<std::size_t>(n);
+    }
+    constexpr char hex[] = "0123456789abcdef";
+    std::string id;
+    id.reserve(bytes.size() * 2u);
+    for (const auto byte : bytes) {
+        id.push_back(hex[byte >> 4u]);
+        id.push_back(hex[byte & 15u]);
+    }
+    return id;
+}
+
+[[nodiscard]] bool submit_request(const std::filesystem::path& state, pid_t pid,
+                                  const std::string& id) {
+    const auto path = state / "manual.request";
+    const std::string temporary = path.string() + "." + id;
+    const LocalFd fd(::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+    if (fd.get() < 0)
+        return false;
+    const std::string data = "request-v2 " + std::to_string(pid) + " " + id + "\n";
+    const bool ok = std::cmp_equal(::write(fd.get(), data.data(), data.size()), data.size()) &&
+                    ::rename(temporary.c_str(), path.c_str()) == 0;
+    if (!ok)
+        (void)::unlink(temporary.c_str());
+    return ok;
+}
+
+[[nodiscard]] std::string pending_request(const std::filesystem::path& state) {
+    std::string value;
+    if (!read_text_file(state / "manual.request", value))
+        return {};
+    const std::string prefix = "request-v2 " + std::to_string(::getpid()) + " ";
+    if (!value.starts_with(prefix) || value.size() != prefix.size() + 33u || value.back() != '\n')
+        return {};
+    const auto id = std::string_view(value).substr(prefix.size(), 32);
+    if (!std::ranges::all_of(
+            id, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
+        return {};
+    return std::string(id);
+}
+
+// Proc files report size zero. Bound their reads independently of config files.
+[[nodiscard]] std::string read_identity_file(const std::filesystem::path& path) {
+    const LocalFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (fd.get() < 0)
+        return {};
+    std::string result;
+    std::array<char, 256> buffer{};
+    while (result.size() < 4096) {
+        const ssize_t n = ::read(fd.get(), buffer.data(), buffer.size());
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return {};
+        if (n == 0)
+            return result;
+        result.append(buffer.data(), static_cast<std::size_t>(n));
+    }
+    return {};
+}
+
+[[nodiscard]] std::string daemon_identity(pid_t pid) {
+    auto boot_id = read_identity_file("/proc/sys/kernel/random/boot_id");
+    if (boot_id.size() != 37 || boot_id.back() != '\n')
+        return {};
+    boot_id.pop_back();
+    const auto stat =
+        read_identity_file(std::filesystem::path("/proc") / std::to_string(pid) / "stat");
+    const auto comm_end = stat.rfind(')');
+    if (comm_end == std::string::npos)
+        return {};
+    std::istringstream fields(stat.substr(comm_end + 1));
+    std::string starttime;
+    // comm may contain spaces or parentheses. Fields after its final ')' start at 3.
+    for (int field = 3; field <= 22; ++field) {
+        if (!(fields >> starttime))
+            return {};
+    }
+    if (starttime.empty() ||
+        !std::ranges::all_of(starttime, [](char c) { return c >= '0' && c <= '9'; }))
+        return {};
+    return "daemon-v1 " + boot_id + " " + starttime + "\n";
+}
+
+[[nodiscard]] bool live_daemon(const std::filesystem::path& lock, pid_t pid,
+                               std::string_view identity) {
+    // A PID and open inode can belong to --once after a reboot or PID reuse.
+    if (identity.empty() || identity != daemon_identity(pid) || ::kill(pid, 0) != 0)
+        return false;
+    std::error_code ec;
+    const auto proc = std::filesystem::path("/proc") / std::to_string(pid);
+    if (!std::filesystem::equivalent(proc / "exe", "/proc/self/exe", ec))
+        return false;
+    for (std::filesystem::directory_iterator it(proc / "fd", ec), end; !ec && it != end;
+         it.increment(ec)) {
+        std::error_code fd_error;
+        if (std::filesystem::equivalent(it->path(), lock, fd_error))
+            return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -181,10 +370,14 @@ void Syncer::release_instance_lock() {
 bool Syncer::write_lock_state() const {
     if (lock_fd_ < 0)
         return opts_.state_dir.empty();
-    char buf[64];
-    const int n =
-        std::snprintf(buf, sizeof(buf), "%lld %llu apks-v1\n", static_cast<long long>(::getpid()),
-                      static_cast<unsigned long long>(manual_seq_));
+    char buf[192];
+    const char* result = "pending";
+    if (manual_result_)
+        result = *manual_result_ ? "ok" : "failed";
+    const int n = std::snprintf(
+        buf, sizeof(buf), "%lld %llu apks-v1\nresult-v2 %s %s\n%s",
+        static_cast<long long>(::getpid()), static_cast<unsigned long long>(manual_seq_),
+        manual_request_.empty() ? "-" : manual_request_.c_str(), result, daemon_identity_.c_str());
     if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf) &&
         publish_lock_data(lock_fd_, std::span(buf).first(static_cast<std::size_t>(n))))
         return true;
@@ -192,11 +385,11 @@ bool Syncer::write_lock_state() const {
     return false;
 }
 
-// Both installations share the locked inode across the directory swap. Replace
-// the PID line only on a pending handoff, before releasing the exclusive lock.
+// Write the requested snapshot before releasing the exclusive lock.
 bool Syncer::save_apk_handoff(bool complete) const {
     std::error_code ec;
-    if (lock_fd_ < 0 || !std::filesystem::is_regular_file(opts_.state_dir / "previous-sync", ec))
+    if (lock_fd_ < 0 || (!std::filesystem::is_regular_file(opts_.state_dir / "previous-sync", ec) &&
+                         !startup_pending(opts_.state_dir)))
         return true;
 
     if (!complete) {
@@ -227,6 +420,9 @@ bool Syncer::save_apk_handoff(bool complete) const {
 }
 
 bool Syncer::restore_apk_handoff() {
+    std::string marker;
+    if (!read_text_file(opts_.state_dir / "previous-sync", marker) || marker == "unavailable\n")
+        return false;
     struct stat st{};
     if (::fstat(lock_fd_, &st) != 0 || st.st_size < 0 ||
         std::cmp_greater(st.st_size,
@@ -238,9 +434,7 @@ bool Syncer::restore_apk_handoff() {
     // A standalone --once can populate the kernel before a handoff is
     // requested and leave no snapshot. Check the table while holding the lock.
     if (data.empty()) {
-        std::string marker;
-        if (!read_text_file(opts_.state_dir / "previous-sync", marker) ||
-            !marker.ends_with(" idle\n"))
+        if (!marker.ends_with(" idle\n"))
             return false;
         return empty_apk_table(transport_.status());
     }
@@ -284,12 +478,22 @@ Syncer::LockResult Syncer::acquire_instance_lock(LockMode mode) {
         }
         if (mode == LockMode::Once)
             return LockResult::Duplicate;
-        // A standalone --once can win the race after start-sync.sh probes the lock.
-        // Only the designated launcher waits. Action can see a marker left until reboot.
-        if (opts_.start_mode != SyncOptions::StartMode::Normal &&
-            std::filesystem::is_regular_file(handoff_path, ec)) {
+        // A boot launcher must outlive a standalone Action which owns the lock.
+        // A published daemon PID is accepted only while that process has this inode open.
+        const bool handoff = opts_.start_mode != SyncOptions::StartMode::Normal &&
+                             std::filesystem::is_regular_file(handoff_path, ec);
+        bool boot_wait = opts_.start_mode == SyncOptions::StartMode::Boot;
+        if (boot_wait && !handoff) {
+            pid_t pid = 0;
+            std::uint64_t seq = 0;
+            std::string identity;
+            if (read_lock_state(lock_fd_, pid, seq, nullptr, nullptr, &identity) &&
+                live_daemon(lock_path, pid, identity))
+                boot_wait = false;
+        }
+        if (handoff || boot_wait) {
             if (std::chrono::steady_clock::now() >= deadline) {
-                log_.warn("timed out waiting for sync.lock during handoff, reboot required");
+                log_.warn("timed out waiting for sync.lock during startup, full reboot required");
                 return LockResult::Failed;
             }
             ::usleep(100000);
@@ -303,6 +507,13 @@ Syncer::LockResult Syncer::acquire_instance_lock(LockMode mode) {
             log_.warn(msg);
         return LockResult::Duplicate;
     }
+    // A service launcher can outlive the stage which spawned it. Do not let
+    // it consume the snapshot between soft-reboot preparation and post-fs-data.
+    if (startup_pending(opts_.state_dir)) {
+        log_.warn("startup or handoff unconfirmed, full reboot required if it persists");
+        return LockResult::Failed;
+    }
+    ec.clear();
     // Action may have opened the shared inode before the directory swap.
     // Decide whether to consume a snapshot only after acquiring the lock.
     if (!std::filesystem::is_regular_file(handoff_path, ec)) {
@@ -313,8 +524,6 @@ Syncer::LockResult Syncer::acquire_instance_lock(LockMode mode) {
         return LockResult::Ready;
     }
     if (mode == LockMode::Daemon) {
-        if (opts_.start_mode == SyncOptions::StartMode::Boot)
-            return LockResult::Handoff;
         // A delayed Action may still be executing the retired binary. Leave
         // both the marker and snapshot for the daemon installed by the swap.
         const auto installed = opts_.state_dir / "../bin/tosya-sync";
@@ -328,7 +537,7 @@ Syncer::LockResult Syncer::acquire_instance_lock(LockMode mode) {
         }
     }
     if (!restore_apk_handoff()) {
-        log_.warn("cannot read pending APK records, reboot required");
+        log_.warn("cannot read pending APK records, full reboot required");
         return LockResult::Failed;
     }
     return LockResult::Handoff;
@@ -338,7 +547,7 @@ bool Syncer::refresh_packages(bool& changed_out) {
     changed_out = false;
     const auto st = stat_stamp(opts_.packages_xml);
     if (!st) {
-        log_.warn("cannot stat " + opts_.packages_xml.string());
+        report_input_failure("packages", errno, "cannot stat " + opts_.packages_xml.string());
         return false;
     }
     if (!pkg_db_.empty() && pkg_stamp_.has_value() && *pkg_stamp_ == *st)
@@ -346,8 +555,8 @@ bool Syncer::refresh_packages(bool& changed_out) {
 
     auto loaded = PackageDb::load_file(opts_.packages_xml, xml_buf_);
     if (!loaded.packages) {
-        log_.warn(loaded.error);
-        return !pkg_db_.empty();
+        report_input_failure("packages", loaded.error_code, loaded.error);
+        return false;
     }
 
     pkg_stamp_ = *st;
@@ -367,32 +576,66 @@ bool Syncer::refresh_packages(bool& changed_out) {
 }
 
 std::optional<RuleSet> Syncer::load_rules_if_changed(const std::filesystem::path& cfg_path,
-                                                     Tool hint, bool& changed_out) {
+                                                     Tool hint, bool& changed_out,
+                                                     bool& failed_out) {
     changed_out = false;
+    failed_out = false;
     const auto c_stamp = stat_stamp(cfg_path);
-    if (!c_stamp)
+    if (!c_stamp) {
+        failed_out = true;
+        report_input_failure("config", errno, "cannot stat " + cfg_path.string());
         return std::nullopt;
+    }
 
-    const auto p_path = find_preset_cache_path(cfg_path);
-    const std::optional<FileStamp> p_stamp = p_path.empty() ? std::nullopt : stat_stamp(p_path);
-
-    if (cached_rules_.has_value() && cfg_path == last_cfg_path_ && cfg_stamp_ == c_stamp &&
-        cache_stamp_ == p_stamp) {
-        return std::nullopt;
+    // Avoid re-reading an unchanged config (and for HMA-OSS, unchanged preset cache).
+    if (cached_rules_.has_value() && cfg_path == last_cfg_path_ && cfg_stamp_ == c_stamp) {
+        if (cached_rules_->tool() == Tool::Hma)
+            return std::nullopt;
+        const auto p_path = find_preset_cache_path(cfg_path);
+        const std::optional<FileStamp> p_stamp = p_path.empty() ? std::nullopt : stat_stamp(p_path);
+        if (cache_stamp_ == p_stamp)
+            return std::nullopt;
     }
 
     std::string cfg_raw;
     if (!read_text_file(cfg_path, cfg_raw)) {
-        log_.warn("cannot read " + cfg_path.string());
+        failed_out = true;
+        report_input_failure("config", EIO, "cannot read " + cfg_path.string());
         return std::nullopt;
     }
-    const std::uint64_t new_cfg_hash = fnv1a_str(cfg_raw);
+    auto parsed = parse_json(cfg_raw);
+    if (!parsed.value || !parsed.value->is_object()) {
+        failed_out = true;
+        report_input_failure("config", EINVAL,
+                             "cannot parse " + cfg_path.string() + ": " + parsed.error);
+        return std::nullopt;
+    }
+    const Tool actual_tool =
+        opts_.config_override.empty() ? hint : detect_config_tool(*parsed.value, cfg_path);
+    const auto p_path =
+        actual_tool == Tool::HmaOss ? find_preset_cache_path(cfg_path) : std::filesystem::path{};
+    const std::optional<FileStamp> p_stamp = p_path.empty() ? std::nullopt : stat_stamp(p_path);
+    if (cached_rules_.has_value() && cfg_path == last_cfg_path_ && cfg_stamp_ == c_stamp &&
+        cache_stamp_ == p_stamp)
+        return std::nullopt;
 
+    const std::uint64_t new_cfg_hash = fnv1a_str(cfg_raw);
     std::uint64_t new_cache_hash = 0;
+    JsonParseResult cache_json;
     if (!p_path.empty()) {
         std::string cache_raw;
-        if (read_text_file(p_path, cache_raw))
-            new_cache_hash = fnv1a_str(cache_raw);
+        if (!read_text_file(p_path, cache_raw)) {
+            failed_out = true;
+            report_input_failure("preset cache", EIO, "cannot read " + p_path.string());
+            return std::nullopt;
+        }
+        cache_json = parse_json(cache_raw);
+        if (!cache_json.value || !cache_json.value->is_object()) {
+            failed_out = true;
+            report_input_failure("preset cache", EINVAL, "cannot parse " + p_path.string());
+            return std::nullopt;
+        }
+        new_cache_hash = fnv1a_str(cache_raw);
     }
 
     if (cached_rules_.has_value() && cfg_path == last_cfg_path_ && new_cfg_hash == cfg_hash_ &&
@@ -402,21 +645,9 @@ std::optional<RuleSet> Syncer::load_rules_if_changed(const std::filesystem::path
         return std::nullopt;
     }
 
-    auto parsed = parse_json(cfg_raw);
-    if (!parsed.value || !parsed.value->is_object()) {
-        log_.warn("cannot parse " + cfg_path.string() + ": " + parsed.error);
-        return std::nullopt;
-    }
-
-    const Tool actual_tool =
-        opts_.config_override.empty() ? hint : detect_config_tool(*parsed.value, cfg_path);
     PresetCache cache;
-    if (actual_tool == Tool::HmaOss) {
-        std::string warn;
-        cache = load_preset_cache(cfg_path, &warn);
-        if (!warn.empty())
-            log_.warn(warn);
-    }
+    if (actual_tool == Tool::HmaOss && cache_json.value)
+        cache = parse_preset_cache(*cache_json.value, p_path.string());
 
     last_cfg_path_ = cfg_path;
     cfg_stamp_ = c_stamp;
@@ -433,6 +664,7 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh) {
 
 void Syncer::report_status_failure() {
     const int error = transport_.last_errno();
+    retry_blocked_ = error == EPROTONOSUPPORT;
     const auto state = error == EPROTONOSUPPORT ? Connection::AbiMismatch : Connection::Unreachable;
     if (connection_ == state)
         return;
@@ -447,13 +679,61 @@ void Syncer::report_status_failure() {
     }
 }
 
+void Syncer::report_input_failure(std::string_view stage, int error, std::string_view detail) {
+    input_failed_ = true;
+    rules_pushed_ = false;
+    retry_blocked_ = error == EINVAL || error == E2BIG || error == EOVERFLOW;
+    const std::string message = "[sync failed] " + std::string(stage) +
+                                " errno=" + std::to_string(error) + "; " + std::string(detail);
+    if (input_failure_ != message)
+        log_.warn(message);
+    input_failure_ = message;
+    update_status_prop(message);
+}
+
+void Syncer::report_rules_failure(int error, const kaux_status& status, bool unconfirmed) {
+    rules_pushed_ = false;
+    retry_blocked_ = error == E2BIG || error == EINVAL || error == EOVERFLOW || error == ENOSPC ||
+                     error == EPROTONOSUPPORT;
+    const std::string result =
+        unconfirmed ? "[sync unconfirmed] commit not confirmed" : "[sync failed] rules rejected";
+    const std::string message =
+        result + "; errno=" + std::to_string(error) +
+        "; stage=" + rule_stage_name(status.rules_stage) +
+        (status.rules_generation
+             ? "; last observed generation " + std::to_string(status.rules_generation)
+             : "; no rules observed") +
+        (retry_blocked_ ? "; waiting for changed inputs or manual sync" : "; retry pending");
+    if (rules_error_ != error)
+        log_.warn(message);
+    rules_error_ = error;
+    update_status_prop(message);
+}
+
 bool Syncer::sync_now(std::string_view reason, bool force_refresh,
                       const std::optional<kaux_status>& st_before) {
+    const bool ok = sync_rules_and_apks(reason, force_refresh, st_before);
+    if (!ok && apk_retry_pending_ && (rules_error_ || input_failed_) &&
+        connection_ == Connection::Reachable && committed_generation_ != 0) {
+        // Retry only the ledger from the confirmed generation. Inputs for a
+        // rejected candidate must not change its APK reconciliation target.
+        const auto current = transport_.status();
+        if (current && current->rules_generation == committed_generation_)
+            apk_retry_pending_ = !sync_apks(true);
+    }
+    return ok;
+}
+
+bool Syncer::sync_rules_and_apks(std::string_view reason, bool force_refresh,
+                                 const std::optional<kaux_status>& st_before) {
     if (!st_before) {
         report_status_failure();
         return false;
     }
+    if (rules_pushed_ && committed_generation_ != st_before->rules_generation)
+        rules_pushed_ = false;
     if (connection_ != Connection::Reachable) {
+        retry_blocked_ = false;
         connection_ = Connection::Reachable;
         last_prop_desc_.clear();
         warned_no_config_ = false;
@@ -462,6 +742,7 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh,
 
     if (force_refresh) {
         if (!transport_.refresh()) {
+            retry_blocked_ = false;
             log_.warn("KAUX_CMD_REFRESH failed (errno=" + std::to_string(transport_.last_errno()) +
                       ")");
             return false;
@@ -470,6 +751,7 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh,
 
     const auto disc = discover_active_config(opts_.config_override);
     if (!disc) {
+        retry_blocked_ = false;
         if (!warned_no_config_) {
             warned_no_config_ = true;
             log_.warn("no readable HMA / HMA-OSS config found yet");
@@ -488,27 +770,33 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh,
 
     const auto users_opt = list_android_users(opts_.users_dir);
     if (!users_opt) {
-        if (!warned_no_users_) {
-            warned_no_users_ = true;
-            log_.warn("cannot read user list from " + opts_.users_dir.string());
-        }
+        report_input_failure("users", EIO,
+                             "cannot read user list from " + opts_.users_dir.string());
         return false;
-    }
-    if (warned_no_users_) {
-        warned_no_users_ = false;
-        log_.info("user list readable again");
     }
     const bool users_changed = (*users_opt != last_users_);
 
     bool rules_changed = false;
-    if (auto fresh = load_rules_if_changed(disc->config_path, disc->tool, rules_changed)) {
+    bool rules_failed = false;
+    if (auto fresh =
+            load_rules_if_changed(disc->config_path, disc->tool, rules_changed, rules_failed)) {
         cached_rules_.emplace(std::move(*fresh));
     }
-    if (!cached_rules_.has_value())
+    if (rules_failed || !cached_rules_.has_value())
         return false;
+    if (input_failed_) {
+        log_.info("rule inputs readable again");
+        input_failed_ = false;
+        input_failure_.clear();
+        retry_blocked_ = false;
+    }
 
-    const bool need_eval =
-        !policy_pushed_ || !names_pushed_ || pkg_changed || rules_changed || users_changed;
+    const bool changed = pkg_changed || rules_changed || users_changed;
+    const bool manual = reason == "manual" || reason == "once";
+    if (retry_blocked_ && !changed && !manual)
+        return false;
+    retry_blocked_ = false;
+    const bool need_eval = !rules_pushed_ || changed;
     if (need_eval) {
         ExpandedPolicy exp = cached_rules_->expand(pkg_db_, *users_opt);
         last_users_ = *users_opt;
@@ -520,56 +808,52 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh,
                           "HMA-OSS writes cache");
             }
         }
-
-        if (exp.uid_pairs.size() > NetlinkClient::kMaxPairs) {
-            log_.error("expanded policy has " + std::to_string(exp.uid_pairs.size()) +
-                       " pairs (limit " + std::to_string(NetlinkClient::kMaxPairs) +
-                       "); keeping previous policy");
+        if (exp.error) {
+            report_rules_failure(exp.error, *st_before);
             return false;
         }
-
-        const bool push_pol = !policy_pushed_ || exp.uid_pairs != pushed_pairs_;
-        const bool push_nms = !names_pushed_ || exp.dir_names != pushed_names_;
-
-        if (push_pol) {
-            if (!transport_.push_policy(exp.uid_pairs, push_nms)) {
-                log_.warn("push_policy failed (errno=" + std::to_string(transport_.last_errno()) +
-                          ")");
+        const bool push = !rules_pushed_ || exp.uid_pairs != pushed_rules_.uid_pairs ||
+                          exp.names != pushed_rules_.names ||
+                          exp.name_pairs != pushed_rules_.name_pairs;
+        if (push) {
+            if (!transport_.push_rules(exp)) {
+                const int error = transport_.last_errno();
+                const auto observed = transport_.status();
+                const bool rejected = observed &&
+                                      observed->rules_attempt != st_before->rules_attempt &&
+                                      observed->rules_errno != 0;
+                report_rules_failure(error, observed.value_or(*st_before), !rejected);
                 return false;
             }
-            pushed_pairs_ = std::move(exp.uid_pairs);
-            policy_pushed_ = true;
-        }
-
-        if (push_nms) {
-            if (!transport_.push_names(exp.dir_names)) {
-                log_.warn("push_names failed (errno=" + std::to_string(transport_.last_errno()) +
-                          ")");
-                return false;
-            }
-            pushed_names_ = std::move(exp.dir_names);
-            names_pushed_ = true;
-        }
-
-        active_callers_ = exp.active_callers;
-
-        if (push_pol || push_nms) {
+            pushed_rules_ = std::move(exp);
+            rules_pushed_ = true;
+            committed_generation_ = st_before->rules_generation + 1u;
+            if (committed_generation_ == 0u)
+                committed_generation_ = 1u;
+            if (rules_error_)
+                log_.info("rule synchronization recovered");
+            rules_error_ = 0;
             log_.info("synced " + std::string(tool_name(cached_rules_->tool())) + " (" +
-                      std::string(reason) + "): " + std::to_string(active_callers_) + " callers, " +
-                      std::to_string(pushed_pairs_.size()) + " uid pairs, " +
-                      std::to_string(pushed_names_.size()) + " dir names");
+                      std::string(reason) + "): " + std::to_string(pushed_rules_.active_callers) +
+                      " callers, " + std::to_string(pushed_rules_.uid_pairs.size()) +
+                      " uid pairs, " + std::to_string(pushed_rules_.names.size()) +
+                      " package names, " + std::to_string(pushed_rules_.name_pairs.size()) +
+                      " package pairs");
+        } else {
+            pushed_rules_.active_callers = exp.active_callers;
         }
+        active_callers_ = pushed_rules_.active_callers;
 
         // Refresh caller UID map for prioritized APK registration.
         std::set<std::uint32_t> active_apps;
         bool wild = false;
-        for (const auto& p : pushed_pairs_) {
+        for (const auto& p : pushed_rules_.uid_pairs) {
             if (p.caller == 0)
                 wild = true;
             else
                 active_apps.insert(p.caller % kUserUidSpan);
         }
-        for (const auto& n : pushed_names_) {
+        for (const auto& n : pushed_rules_.name_pairs) {
             if (n.caller == 0)
                 wild = true;
             else
@@ -595,6 +879,10 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh,
     // Guard state can change without a new policy. Reuse the initial read on idle passes.
     const auto current = (sync_files || force_refresh) ? transport_.status() : st_before;
     if (current) {
+        if (current->rules_generation != committed_generation_ || current->rules_errno != 0) {
+            report_rules_failure(current->rules_errno ? -current->rules_errno : EAGAIN, *current);
+            return false;
+        }
         std::string desc = format_status_summary(*current);
         if (!apk_ok)
             desc += " (apk retry pending)";
@@ -608,55 +896,61 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh,
     return apk_ok;
 }
 
-bool Syncer::sync_apks() {
-    std::vector<std::pair<std::string, std::uint32_t>> ordered;
-    ordered.reserve(pkg_db_.by_name().size());
-    for (const auto& [pkg, app] : caller_uids_)
-        ordered.emplace_back(pkg, app);
-    for (const auto& [pkg, info] : pkg_db_.by_name()) {
-        const std::uint32_t app = info.uid % kUserUidSpan;
-        if (app < kFirstAppUid || app >= kFirstAppUid + kAppUidSpan)
-            continue;
-        if (caller_uids_.contains(pkg))
-            continue;
-        ordered.emplace_back(pkg, app);
-    }
-
+bool Syncer::sync_apks(bool pending_only) {
     std::map<ApkId, ApkEntry> desired;
-    std::set<std::string, std::less<>> seen_paths;
-
-    for (const auto& [pkg, app_uid] : ordered) {
-        std::string dir;
-        if (const auto it = early_code_dirs_.find(pkg); it != early_code_dirs_.end()) {
-            dir = it->second;
-        } else if (const auto from_db = pkg_db_.code_dir_of(pkg)) {
-            dir = std::string(*from_db);
-        }
-        if (dir.empty())
-            continue;
-
-        struct stat dst = {};
-        std::string apk_path;
-        if (::stat(dir.c_str(), &dst) == 0 && S_ISREG(dst.st_mode)) {
-            apk_path = dir;
-        } else {
-            apk_path = dir + "/base.apk";
-            if (::stat(apk_path.c_str(), &dst) != 0 || !S_ISREG(dst.st_mode))
+    if (pending_only) {
+        desired = apk_target_;
+    } else {
+        std::vector<std::pair<std::string, std::uint32_t>> ordered;
+        ordered.reserve(pkg_db_.by_name().size());
+        for (const auto& [pkg, app] : caller_uids_)
+            ordered.emplace_back(pkg, app);
+        for (const auto& [pkg, info] : pkg_db_.by_name()) {
+            const std::uint32_t app = info.uid % kUserUidSpan;
+            if (app < kFirstAppUid || app >= kFirstAppUid + kAppUidSpan)
                 continue;
+            if (caller_uids_.contains(pkg))
+                continue;
+            ordered.emplace_back(pkg, app);
         }
-        if (!seen_paths.insert(apk_path).second)
-            continue;
 
-        const ApkId id{static_cast<std::uint32_t>(dst.st_dev),
-                       static_cast<std::uint64_t>(dst.st_ino)};
-        if (desired.size() >= NetlinkClient::kMaxApks)
-            break;
-        desired.try_emplace(id, ApkEntry{
-                                    .ino = id.second,
-                                    .op = KAUX_OP_ADD,
-                                    .uid = app_uid,
-                                    .dev = id.first,
-                                });
+        std::set<std::string, std::less<>> seen_paths;
+
+        for (const auto& [pkg, app_uid] : ordered) {
+            std::string dir;
+            if (const auto it = early_code_dirs_.find(pkg); it != early_code_dirs_.end()) {
+                dir = it->second;
+            } else if (const auto from_db = pkg_db_.code_dir_of(pkg)) {
+                dir = std::string(*from_db);
+            }
+            if (dir.empty())
+                continue;
+
+            struct stat dst = {};
+            std::string apk_path;
+            if (::stat(dir.c_str(), &dst) == 0 && S_ISREG(dst.st_mode)) {
+                apk_path = dir;
+            } else {
+                apk_path = dir + "/base.apk";
+                if (::stat(apk_path.c_str(), &dst) != 0 || !S_ISREG(dst.st_mode))
+                    continue;
+            }
+            if (!seen_paths.insert(apk_path).second)
+                continue;
+
+            const ApkId id{static_cast<std::uint32_t>(dst.st_dev),
+                           static_cast<std::uint64_t>(dst.st_ino)};
+            if (desired.size() >= NetlinkClient::kMaxApks)
+                break;
+            desired.try_emplace(id, ApkEntry{
+                                        .ino = id.second,
+                                        .op = KAUX_OP_ADD,
+                                        .uid = app_uid,
+                                        .dev = id.first,
+                                    });
+        }
+
+        apk_target_ = desired;
     }
 
     bool recovering = false;
@@ -785,7 +1079,7 @@ bool Syncer::handle_app_dirs(const std::vector<std::string>& dirs) {
         }
     }
 
-    if (hint_changed) {
+    if (hint_changed && rules_pushed_ && !rules_error_ && !input_failed_) {
         const bool apk_ok = sync_apks();
         apk_retry_pending_ = !apk_ok;
         if (!apk_ok)
@@ -799,9 +1093,12 @@ std::string Syncer::format_status_summary(const kaux_status& st) const {
     (void)std::snprintf(buf, sizeof(buf),
                         "%zu callers, %zu uid / %u dir rules, %u apks, %u guards, "
                         "flags=0x%02x",
-                        active_callers_, pushed_pairs_.size(), st.hidden_names, st.apk_inodes,
-                        st.hidden_guards, st.flags);
-    return health_summary(st) + " " + buf;
+                        active_callers_, pushed_rules_.uid_pairs.size(), st.hidden_names,
+                        st.apk_inodes, st.hidden_guards, st.flags);
+    std::string sync = st.rules_generation != 0 ? "[synced] " : "[waiting] ";
+    if (st.rules_errno != 0)
+        sync = "[sync failed] ";
+    return health_summary(st) + " " + sync + buf;
 }
 
 void Syncer::update_status_prop(const std::string& desc) {
@@ -861,28 +1158,67 @@ int Syncer::run_once() {
     if (lock == LockResult::Duplicate) {
         // The owner may clear previous-sync while publishing its PID. Only
         // the lock, never the absence of the marker, permits a direct sync.
+        if (startup_pending(opts_.state_dir)) {
+            log_.warn("startup or handoff unconfirmed, full reboot required if it persists");
+            return 1;
+        }
+        const LocalFd serial(
+            ::open((opts_.state_dir / "manual.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+        if (serial.get() < 0)
+            return 1;
+        const auto lock_deadline = std::chrono::steady_clock::now() + opts_.manual_timeout;
+        while (::flock(serial.get(), LOCK_EX | LOCK_NB) != 0) {
+            if (errno != EWOULDBLOCK && errno != EINTR)
+                return 1;
+            if (std::chrono::steady_clock::now() >= lock_deadline) {
+                log_.warn("another manual sync is still pending");
+                return 1;
+            }
+            ::usleep(50000);
+        }
         pid_t pid = 0;
         std::uint64_t before_seq = 0;
-        if (!read_lock_state(lock_fd_, pid, before_seq) || pid == ::getpid() ||
-            ::kill(pid, SIGUSR1) != 0) {
-            log_.warn("sync.lock is busy and cannot forward the sync request");
+        std::string protocol;
+        std::string identity;
+        if (!read_lock_state(lock_fd_, pid, before_seq, &protocol, nullptr, &identity) ||
+            protocol.empty() || pid == ::getpid()) {
+            log_.warn("sync.lock has no compatible manual request protocol");
+            return 1;
+        }
+        if (!live_daemon(opts_.state_dir / "sync.lock", pid, identity)) {
+            log_.warn("sync.lock daemon identity is stale or unconfirmed");
+            return 1;
+        }
+        const std::string id = request_id();
+        if (id.empty() || !submit_request(opts_.state_dir, pid, id) || ::kill(pid, SIGUSR1) != 0) {
+            log_.warn("cannot forward the manual sync request");
             return 1;
         }
         bool done = false;
-        for (int i = 0; i < 100; ++i) {
+        std::optional<bool> result;
+        const auto reply_deadline = std::chrono::steady_clock::now() + opts_.manual_timeout;
+        while (std::chrono::steady_clock::now() < reply_deadline) {
             ::usleep(50000);
             pid_t cur_pid = 0;
             std::uint64_t cur_seq = before_seq;
-            if (read_lock_state(lock_fd_, cur_pid, cur_seq) && cur_seq != before_seq) {
-                done = true;
-                break;
+            std::string completed;
+            if (read_lock_state(lock_fd_, cur_pid, cur_seq, &completed, &result)) {
+                if (cur_pid != pid)
+                    break;
+                if (completed == id && result.has_value()) {
+                    done = true;
+                    break;
+                }
             }
             if (::kill(pid, 0) != 0)
                 break;
         }
+        const char* message = " -- sync not confirmed";
+        if (done)
+            message = result.value_or(false) ? " -- sync completed" : " -- sync failed";
         std::printf("tosya-sync: signaled running daemon (pid=%lld)%s\n",
-                    static_cast<long long>(pid), done ? " -- sync completed" : "");
-        return 0;
+                    static_cast<long long>(pid), message);
+        return done && result.value_or(false) ? 0 : 1;
     }
     if (lock == LockResult::Handoff) {
         // Invalidate before the first kernel change. An empty lock could be
@@ -914,6 +1250,13 @@ int Syncer::run_daemon() {
         return 1;
     }
 
+    // Publish boot and process identity with the PID, never for standalone --once.
+    daemon_identity_ = daemon_identity(::getpid());
+    if (daemon_identity_.empty()) {
+        log_.warn("cannot establish sync daemon identity");
+        release_instance_lock();
+        return 1;
+    }
     // Only a daemon with a published PID can accept forwarded syncs or retire.
     if (!write_lock_state()) {
         release_instance_lock();
@@ -926,7 +1269,7 @@ int Syncer::run_daemon() {
                       std::strerror(errno));
     }
 
-    if (sync_now("startup", false))
+    if (sync_now("startup", false) || (retry_blocked_ && !apk_retry_pending_))
         watcher.clear_retry();
     else
         watcher.arm_retry();
@@ -963,17 +1306,23 @@ int Syncer::run_daemon() {
         case WatchEvent::Kind::Retry:
             ok = sync_now("retry", false);
             break;
-        case WatchEvent::Kind::ManualSync:
+        case WatchEvent::Kind::ManualSync: {
+            const auto request = pending_request(opts_.state_dir);
+            if (request.empty() || request == manual_request_)
+                continue;
+            manual_request_ = request;
             ok = sync_now("manual", true);
+            manual_result_ = ok;
             ++manual_seq_;
             if (!write_lock_state())
                 return 1;
             break;
+        }
         case WatchEvent::Kind::Shutdown:
             return 0;
         }
 
-        if (ok)
+        if (ok || (retry_blocked_ && !apk_retry_pending_))
             watcher.clear_retry();
         else
             watcher.arm_retry();
@@ -1007,9 +1356,17 @@ int Syncer::cmd_status() {
                 (st->flags & KAUX_F_APKS_PENDING) ? "APKS_PENDING " : "",
                 (st->flags & KAUX_F_HIDDEN) ? "HIDDEN " : "",
                 (st->flags & KAUX_F_DIR_COMPAT) ? "DIR_COMPAT" : "");
-    std::printf("  dir hiding:  guards=%u names=%u failed=%u updates=%u\n", st->hidden_guards,
-                st->hidden_names, st->hidden_failed, st->names_updates);
-    std::printf("  uid policy:  updates=%u\n", st->policy_updates);
+    std::printf("  directory:   guards=%u names=%u package_names=%u package_pairs=%u "
+                "uid_pairs=%u dir_pairs=%u index_bytes=%u\n",
+                st->hidden_guards, st->hidden_names, st->package_names, st->package_pairs,
+                st->uid_pairs, st->dir_pairs, st->index_bytes);
+    const char* result = st->rules_generation ? "[synced]" : "[waiting]";
+    if (st->rules_errno)
+        result = st->rules_generation ? "[failed; previous rules remain]"
+                                      : "[failed; no rules committed]";
+    std::printf("  rules:       generation=%u attempt=%u errno=%d stage=%s %s\n",
+                st->rules_generation, st->rules_attempt, st->rules_errno,
+                rule_stage_name(st->rules_stage).c_str(), result);
     std::printf("  apk shadows: inodes=%u offered=%u failed=%u total_failed=%u "
                 "updates=%u\n",
                 st->apk_inodes, st->apk_offered, st->apk_failed, st->apk_failed_total,
@@ -1029,7 +1386,8 @@ int Syncer::cmd_explain(std::string_view caller, std::string_view target) {
     if (!refresh_packages(pkg_changed))
         return 1;
     bool rules_changed = false;
-    auto rs = load_rules_if_changed(disc->config_path, disc->tool, rules_changed);
+    bool rules_failed = false;
+    auto rs = load_rules_if_changed(disc->config_path, disc->tool, rules_changed, rules_failed);
     if (!rs)
         return 1;
 
@@ -1057,7 +1415,8 @@ int Syncer::cmd_list(std::string_view caller) {
     if (!refresh_packages(pkg_changed))
         return 1;
     bool rules_changed = false;
-    auto rs = load_rules_if_changed(disc->config_path, disc->tool, rules_changed);
+    bool rules_failed = false;
+    auto rs = load_rules_if_changed(disc->config_path, disc->tool, rules_changed, rules_failed);
     if (!rs)
         return 1;
 
@@ -1082,15 +1441,6 @@ int Syncer::cmd_list(std::string_view caller) {
         std::printf("  %s (uid=%u)\n", p.c_str(), u);
     }
     return 0;
-}
-
-[[nodiscard]] bool read_lock_state(int fd, pid_t& pid_out, std::uint64_t& seq_out) {
-    char buf[64] = {};
-    const ssize_t n = ::pread(fd, buf, sizeof(buf) - 1, 0);
-    if (n <= 0)
-        return false;
-    buf[n] = '\0';
-    return parse_lock_state(buf, pid_out, seq_out);
 }
 
 }  // namespace tosya_sync

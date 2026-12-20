@@ -23,7 +23,7 @@ dir_compat.c      VFS comparison/reclaim callbacks and permission-reader synchro
 policy.c          hot-path UID hiding query and RCU snapshot lifecycle
 policy_build.c    caller rule-group folding and target-line layout builder
 tag.c status.c    per-task birth identity tags and module status reporting
-netlink.c         privileged Generic Netlink v10 BEGIN/BATCH/END control plane
+netlink.c         privileged Generic Netlink v11 BEGIN/BATCH/END control plane
 ```
 
 ## Unified callsite BL hook
@@ -130,8 +130,12 @@ most 64 distinct rule groups exist, each target slot uses `struct uid_pair64` wi
 A hidden package's name is a directory under `/data/user/<u>/<pkg>`, `/data/data/<pkg>` (sharing
 an inode with `/data/user/0/<pkg>`), `/data/user_de/<u>/<pkg>`, and cgroup UID directories under
 `/sys/fs/cgroup/apps/uid_<n>` and `/sys/fs/cgroup/system/uid_<n>` (derived automatically from the
-active UID policy pairs). Protected parent inodes are resolved at load, on `KAUX_CMD_REFRESH`, and
-at the end of every names stream. Each protected parent receives an embedded per-parent copy of
+active UID policy pairs). Protected parent inodes are resolved at load, on `KAUX_CMD_REFRESH`, and during preparation of each
+`RULES` transaction. Data directories (`/data/user/*` and `/data/user_de/*`) are indexed with
+`DIR_SCOPE_PACKAGE` (package relations only, excluding derived `uid_<n>` entries), while cgroup
+parents (`/sys/fs/cgroup/apps` and `/sys/fs/cgroup/system`) use `DIR_SCOPE_ALL` to cover both.
+Unprotectable or non-directory paths encountered during discovery are skipped and logged rather
+than rejecting the entire transaction. Each protected parent receives an embedded per-parent copy of
 `inode_operations` inside `g_dir_pool` (offset 0) so hot-path checks identify protected parents
 with a single address-range test, with no long-term `igrab()`/`dget()` pin and automatic
 dormant/rebind handling across `evict` and `unlock_new_inode`.
@@ -166,12 +170,14 @@ An isolated process gets its uid at birth and nothing else says which app it cam
 `tosya-sync` (built under `src/tools/tosya-sync/`) watches HMA and HMA-OSS configuration files,
 preset caches, `/data/system/packages.xml` (ABX binary and text XML), `/data/system/users`, and
 `/data/app`, then pushes the resolved UID pairs, hidden package names, and tracked APK `(dev, ino)`
-records to `tosya.ko` over Generic Netlink v10.
+records to `tosya.ko` over Generic Netlink v11.
 
-A readable, empty policy clears the active policy. If the kernel rejects a `POLICY` or `NAMES`
-stream before publication, the previous snapshot stays active. An error from `END` can also
-occur after publication. A directory index rebuild can fail after the new policy takes effect,
-and a `NAMES` stream can publish the accepted names and return `-EIO` for rejected records.
+A readable, empty ruleset clears the active rules. UID policy, the package-name dictionary,
+and package relations are submitted together in one `RULES` transaction. The kernel validates
+all records and prepares both the policy and directory indexes before publication. A rejected
+transaction leaves the complete previous ruleset and its update counters unchanged. Publication
+has no failing operations; a lost `END` acknowledgement leaves the sender uncertain whether
+the transaction committed and requires confirmation or a complete retry.
 
 APK messages are incremental `ADD`/`DEL` deltas reconciled by `(dev, ino)` with
 per-batch status confirmation and single-record retry on partial failure.
@@ -180,7 +186,11 @@ same inode is added again, the kernel recovers its original operations from that
 so that opening the file cannot call the wrapper recursively.
 
 During a KernelSU userspace update, both installations share the same `state/sync.lock` inode.
-The daemon advertises `apks-v1` after its PID and manual sync sequence. With a pending
+The daemon advertises `apks-v1` after its PID and manual sync sequence. Its live identity also
+records the kernel boot ID and process start time. A boot launcher waits for a temporary
+Action lock holder; it accepts a published daemon only when that identity still matches,
+so stale lock contents cannot authenticate a reused PID. Action verifies the same identity
+before forwarding a signal. With a pending
 `previous-sync` marker, the retiring daemon replaces that line under the exclusive lock with
 an `apks-v1` line, a 32-bit record count and the corresponding `kaux_apk_rec` entries.
 
@@ -206,8 +216,17 @@ If the marker appears during `--once`, that process can transfer its records onl
 the initial kernel status confirmed an empty table with no pending updates. A later
 count cannot tell it which records existed before the sync.
 
-Boot discards the previous kernel's records. If the old daemon lacks transfer support, its
-identity cannot be verified or the lock stays busy for 30 probes, activation requires a reboot.
+The boot callbacks record the kernel boot ID in `state/boot-id` before insertion. Only a new
+kernel boot discards an old handoff. On a soft reboot, `emulated-soft-reboot.sh` creates
+`previous-sync.pending`, verifies the daemon's executable and lock file, and sends it one TERM.
+The daemon saves its records under the lock. The callback waits up to two seconds for the lock,
+then writes its confirmation to `previous-sync` only if the boot stage has not already recorded
+a decision. On the same boot ID, the boot stage consumes the confirmation by renaming the
+pending restore request over it. The replacement validates the snapshot before using it.
+An unconfirmed handoff requires a full device reboot.
+
+During a hot update, if the old daemon lacks transfer support, its identity cannot be verified,
+or the lock stays busy for 30 probes, activation requires a full device reboot.
 If a standalone sync takes the lock after the shell probe, the replacement daemon waits up to
 30 seconds. A timeout or watcher startup failure leaves the handoff available for retry.
 Once its watcher opens, the daemon writes the PID and sequence number, sets the file
@@ -248,37 +267,80 @@ counts, update counters, and `last_error`.
 
 ## Protocol
 
-Little-endian Generic Netlink v10, defined once in `src/include/kaux.h` and shared by `tosya.ko`
-and `tosya-sync`. Family name is `tosya`, family version is `10` (mismatched versions receive
-`-EPROTONOSUPPORT`), and `struct kaux_status` carries `magic`, `size` (60 bytes), and `version`.
+Little-endian Generic Netlink v11 is defined in `src/include/kaux.h`. Family name
+is `tosya`. Both sides reject mismatched versions with `-EPROTONOSUPPORT`.
+A changed kernel module requires a full device reboot. There is no v10 fallback.
 
-```
-KAUX_CMD_PING     (1)  no attributes -> ACK
-KAUX_CMD_BEGIN    (2)  KAUX_ATTR_KIND (u32: POLICY=0, APKS=1, NAMES=2)
-KAUX_CMD_BATCH    (3)  KAUX_ATTR_COUNT (u32) + KAUX_ATTR_RECORDS (binary, <= 32 KiB)
-KAUX_CMD_END      (4)  optional KAUX_ATTR_FLAGS (u32: KAUX_END_F_DEFER_DIR=0x1)
-KAUX_CMD_STATUS   (5)  reply: KAUX_ATTR_STATUS = struct kaux_status (60 bytes)
-KAUX_CMD_REFRESH  (6)  no attributes: re-scan protected parent directories
-```
+A RULES transaction replaces the UID policy and all package and derived UID
+directory relations. BEGIN carries `kaux_rule_counts`, declaring UID relations,
+dictionary entries and package relations. BATCH carries SECTION, COUNT and RECORDS.
+Sections arrive in order, UIDs, names, then package relations. Names have sequential
+one-based IDs and their padded bytes. Package relations reference dictionary IDs.
+END requires every declared record before preparing both kernel snapshots.
+Preparation pins the currently discovered parent paths and includes new parents
+in the candidate index budget, skipping individual unprotectable or non-directory
+paths so one bad entry cannot block the whole ruleset. Their guards are installed
+only during publication, where `dir_compat` readers drain once per transaction
+before clearing `IOP_FASTPERM` on newly guarded directories. An allocation or
+index-budget error discards the candidate without publishing a partial directory
+set.
 
-Record layouts inside `KAUX_ATTR_RECORDS`:
+All validation and allocation complete before publication. A rejected, incomplete
+or expired transaction frees its candidate and retains the active rules and their
+generation. The final publication stage cannot fail. UID and directory pointers
+are published in sequence, so this guarantee concerns failed updates and does
+not promise simultaneous observations across separate concurrent lookups.
+Five seconds of inactivity expires an owned stream. Other senders cannot modify
+or abort it.
 
-- `KAUX_KIND_POLICY (0)`: `count` x `struct kaux_policy_rec` (8 bytes: `caller, target`).
-- `KAUX_KIND_APKS (1)`: `count` x `struct kaux_apk_rec` (24 bytes, 8-byte aligned: `ino, op, uid, dev, pad`).
-- `KAUX_KIND_NAMES (2)`: `count` x (`struct kaux_name_rec` (8 bytes: `caller, name_len`) + `name_len` bytes zero-padded to 4 bytes).
+APKS remains an incremental add/drop ledger with 24-byte records. The kernel sets
+`KAUX_F_APKS_PENDING` before changing it, and END recounts the table and clears the
+pending bit. APK retry does not resend an already confirmed RULES transaction.
 
-`POLICY` and `NAMES` streams are staged and atomically swapped at `END` (`KAUX_END_F_DEFER_DIR`
-lets a `POLICY` stream skip an intermediate directory index rebuild when a `NAMES` stream
-immediately follows). `APKS` records apply incrementally per batch and rebuild the cuckoo index
-at `END`. The kernel sets `KAUX_F_APKS_PENDING` before applying the first record of a batch.
-After an abort or timeout, the reported APK count can be stale. Only an APK `END` that
-recounts the table clears this flag.
+`kaux_status` is 96 bytes and includes active package-name, package-relation,
+UID-relation and total directory-relation counts, index bytes, rules generation,
+attempt count, failure stage and signed errno. Successful RULES publication clears
+its previous failure. `last_error` remains the independent kernel capability
+diagnostic. The status display reports capabilities separately from synchronization.
 
-| limit | value |
+| Resource | Limit |
 | --- | --- |
-| `(caller, target)` pairs (`POLICY_MAX_PAIRS`) | 65536 |
-| caller rule groups (`POLICY_MAX_CALLERS`) | 4096 |
-| apk/lib records (`TOSYA_APK_MAX`) | 65536 |
-| protected parent dirs (`TOSYA_DIR_MAX`) | 1024 |
-| hidden names per set (`TOSYA_HIDDEN_MAX`) | 8192 |
-| netlink batch payload (`KAUX_BATCH_BYTES`) | 32 KiB |
+| UID relations | 65,536 |
+| Package relations | 65,536 |
+| Derived UID directory relations | 65,536 |
+| Combined directory relations | 131,072 |
+| Unique names | 65,535 |
+| Grouped directory relations | 131,072 |
+| Parent directory indexes per generation | 64 MiB |
+| Caller rule groups in UID policy | 4,096 |
+| APK/library records | 65,536 |
+| Protected parent directories | 1,024 |
+| Netlink batch payload | 32 KiB |
+
+Names are interned before relationship capacity is checked. A reused package name
+occupies one dictionary entry, and identical caller/name relations are deduplicated.
+The name index remains 16-bit with zero reserved. Allocation follows actual input
+sizes and is bounded separately from the record count.
+
+The synchronizer commits its cached snapshot only after confirmed publication.
+Capacity and input errors wait for changed inputs or a manual request. Failed HMA
+configuration and package-database reads preserve the active rules and report failure
+instead of treating a cached input as a successful refresh. Temporary
+errors retain the 2, 4, 8, 10 second retry sequence. Repeated identical failures are
+logged once until recovery. APK errors retain their independent retry state.
+While new rules are rejected, the retry timer continues toward the complete APK
+target saved for the last confirmed generation before the first DEL. This retains
+ADDs that have not yet been sent when a DEL fails. It does not rebuild that target
+from rejected inputs. Soft-reboot callbacks verify the recorded boot ID and process start time
+before sending TERM to the daemon.
+
+The running `sync.lock` first line remains `pid sequence apks-v1`. Manual requests
+are serialized through `manual.lock` and atomically written to `manual.request`
+with the target daemon PID and a fresh 128-bit request ID. Before reading inputs,
+the daemon captures the request ID; the second lock-file line reports
+`result-v2 ID ok|failed` for that request. Action accepts only its own successful
+result, so a completion arriving after a timeout cannot acknowledge a later request.
+Failure, timeout and an old daemon without a matching result remain unsuccessful.
+A third line, `daemon-v1 BOOT_ID START_TICKS`, binds the live daemon identity to the
+current kernel boot and process lifetime. APK handoff snapshots retain their existing
+format and replace the live-daemon lines when the daemon retires.

@@ -109,6 +109,7 @@ std::optional<std::uint32_t> parse_user_id(std::string_view text) {
 
 PackageLoadResult PackageDb::parse_bytes(std::span<const std::uint8_t> bytes) {
     PackageLoadResult res;
+    res.error_code = EINVAL;
     if (bytes.empty()) {
         res.error = "empty packages.xml";
         return res;
@@ -250,6 +251,7 @@ PackageLoadResult PackageDb::parse_bytes(std::span<const std::uint8_t> bytes) {
 
     res.digest = compute_digest(pkgs);
     res.packages = std::move(pkgs);
+    res.error_code = 0;
     return res;
 }
 
@@ -258,17 +260,22 @@ PackageLoadResult PackageDb::load_file(const std::filesystem::path& path,
     PackageLoadResult res;
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
+        res.error_code = errno;
         res.error = std::string("open ") + path.string() + ": " + std::strerror(errno);
         return res;
     }
 
     struct stat st = {};
-    if (::fstat(fd, &st) != 0 || st.st_size <= 0 ||
-        std::cmp_greater(st.st_size, kMaxPackagesXmlBytes)) {
-        const int err = errno;
+    if (::fstat(fd, &st) != 0) {
+        res.error_code = errno;
         ::close(fd);
-        res.error = std::string("stat/size invalid for ") + path.string() +
-                    (err ? (std::string(": ") + std::strerror(err)) : "");
+        res.error = "cannot stat " + path.string();
+        return res;
+    }
+    if (st.st_size <= 0 || std::cmp_greater(st.st_size, kMaxPackagesXmlBytes)) {
+        res.error_code = st.st_size <= 0 ? EINVAL : E2BIG;
+        ::close(fd);
+        res.error = "invalid size for " + path.string();
         return res;
     }
 
@@ -281,6 +288,7 @@ PackageLoadResult PackageDb::load_file(const std::filesystem::path& path,
             if (errno == EINTR)
                 continue;
             const int err = errno;
+            res.error_code = err;
             ::close(fd);
             res.error = std::string("read ") + path.string() + ": " + std::strerror(err);
             return res;
@@ -290,6 +298,11 @@ PackageLoadResult PackageDb::load_file(const std::filesystem::path& path,
         off += static_cast<std::size_t>(n);
     }
     ::close(fd);
+    if (off != size) {
+        res.error_code = EIO;
+        res.error = "short read from " + path.string();
+        return res;
+    }
     scratch_buf.resize(off);
     return parse_bytes(scratch_buf);
 }

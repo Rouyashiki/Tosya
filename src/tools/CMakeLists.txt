@@ -41,6 +41,14 @@ target_compile_options(tosya-sync PRIVATE
 tosya_enable_clang_tidy(tosya-sync CXX)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(netlink_test EXCLUDE_FROM_ALL tests/netlink_test.cpp)
+  target_link_libraries(netlink_test PRIVATE tosya_sync_core)
+  target_link_options(netlink_test PRIVATE
+    "LINKER:--wrap=socket,--wrap=bind,--wrap=setsockopt,--wrap=send,--wrap=recv")
+  target_compile_options(netlink_test PRIVATE -Wall -Wextra -UNDEBUG -fno-exceptions -fno-rtti)
+  add_executable(rules_test EXCLUDE_FROM_ALL tests/rules_test.cpp)
+  target_link_libraries(rules_test PRIVATE tosya_sync_core)
+  target_compile_options(rules_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
   add_executable(syncer_test EXCLUDE_FROM_ALL tests/syncer_test.cpp)
   target_link_libraries(syncer_test PRIVATE tosya_sync_core)
   target_link_options(syncer_test PRIVATE

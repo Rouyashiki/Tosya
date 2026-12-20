@@ -48,17 +48,18 @@ DEFINE_MUTEX(g_dir_lock);
 DECLARE_RWSEM(g_dir_sem);
 static u64 g_mask_next_gen = 2ull;
 
-u32 *g_uid_pairs;
-u32 g_uid_pairs_n;
-
 struct dir_stage *g_dir_stage;
 u32 g_dir_stage_n, g_dir_stage_cap;
 u8 *g_dir_stage_names;
 u32 g_dir_stage_names_n, g_dir_stage_names_cap;
 
-u32 g_dir_stage_stream_n;
-u32 g_dir_stage_stream_names_n;
-bool g_dir_stage_published;
+u32 g_dir_stage_unique;
+static u32 g_dir_stage_pkg_n;
+static u32 *g_stage_names_index, *g_stage_pairs_index;
+static u32 g_stage_slots;
+static struct dir_stage_name *g_stage_meta;
+static u32 g_stage_meta_cap;
+static int g_dir_build_error;
 
 #ifdef __KERNEL__
 struct dir_mask_retire_batch {
@@ -118,16 +119,17 @@ static inline void dir_schedule_rebuild(struct dir_guard *g,
 	}
 }
 
-static const struct dir_ent *dir_names_find_pair(const struct dir_names *set,
-						 u32 app, u64 hash,
-						 const u8 *name, u32 len)
+static const struct dir_ent *
+dir_names_find_in_table(const struct dir_names *set, const u32 *pair_tab,
+			u32 pair_bits, u32 app, u64 hash, const u8 *name,
+			u32 len)
 {
-	const u32 mask = (1u << set->pair_bits) - 1u;
+	const u32 mask = (1u << pair_bits) - 1u;
 	u32 pos = dir_pair_hash(app, hash, len) & mask;
 	u32 probe;
 
 	for (probe = 0u; probe <= mask; probe++) {
-		const u32 slot = set->pair[pos];
+		const u32 slot = pair_tab[pos];
 		const struct dir_ent *e;
 
 		if (slot == 0u)
@@ -148,6 +150,16 @@ static const struct dir_ent *dir_names_find_pair(const struct dir_names *set,
 	return NULL;
 }
 
+#ifndef __KERNEL__
+static const struct dir_ent *dir_names_find_pair(const struct dir_names *set,
+						 u32 app, u64 hash,
+						 const u8 *name, u32 len)
+{
+	return dir_names_find_in_table(set, set->pair, set->pair_bits, app,
+				       hash, name, len);
+}
+#endif
+
 /*
  * Exact fallback when @g has no per-parent index yet (fresh dormant rebind) or
  * when its dentry salt has drifted after dentry reclaim/remount.
@@ -159,6 +171,8 @@ static noinline bool dir_walk_fallback(struct dir_guard *g,
 {
 	const struct dir_names *set = rcu_dereference(g_dir_names);
 	const struct dir_ent *e = NULL;
+	const u32 *pair_tab;
+	u32 pair_bits;
 	u64 h;
 
 	if (set == NULL || parent == NULL || last == NULL || last->len == 0u ||
@@ -169,12 +183,22 @@ static noinline bool dir_walk_fallback(struct dir_guard *g,
 	if (set->nent == 0u)
 		return false;
 
+	if (READ_ONCE(g->scope) == DIR_SCOPE_PACKAGE && set->has_derived) {
+		pair_tab = set->pkg_pair;
+		pair_bits = set->pkg_pair_bits;
+	} else {
+		pair_tab = set->pair;
+		pair_bits = set->pair_bits;
+	}
+
 	h = dir_hash(last->name, last->len);
 	if (app < TOSYA_APP_SPAN)
-		e = dir_names_find_pair(set, app, h, last->name, last->len);
+		e = dir_names_find_in_table(set, pair_tab, pair_bits, app, h,
+					    last->name, last->len);
 	if (e == NULL)
-		e = dir_names_find_pair(set, TOSYA_APP_SPAN, h, last->name,
-					last->len);
+		e = dir_names_find_in_table(set, pair_tab, pair_bits,
+					    TOSYA_APP_SPAN, h, last->name,
+					    last->len);
 	if (e == NULL || e->mask_ptr == NULL)
 		return false;
 
@@ -1145,7 +1169,7 @@ void dir_rebuild_pending(void)
 		if (target_salt == 0ul)
 			continue;
 		new_ix = dir_index_build(cur,
-					 (const struct dentry *)target_salt);
+					 (const struct dentry *)target_salt, g);
 		if (new_ix == NULL) {
 			spin_lock(&g_dir_pool_lock);
 			if (g->state == DIR_GUARD_LIVE &&
@@ -1214,7 +1238,8 @@ static void dir_mask_reap_workfn(struct work_struct *work)
  * Register a protected parent inode without long-term igrab/dget pins.
  * Caller holds g_dir_sem (write) and g_dir_lock.
  */
-int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
+int dir_guard_add_inode_scoped(struct inode *inode, struct dentry *dentry,
+			       u32 scope)
 {
 	const struct inode_operations *orig;
 	struct dir_names *cur;
@@ -1223,6 +1248,7 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	dev_t dev;
 	u64 ino;
 	u32 i, hwm;
+	u32 use_scope = scope;
 	int slot = -1;
 	int live_slot = -1;
 	bool already_live = false;
@@ -1252,9 +1278,15 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 		    g_dir_pool[i].inode == inode) {
 			already_live = true;
 			live_slot = (int)i;
+			use_scope = (scope == DIR_SCOPE_ALL ||
+				     g_dir_pool[i].scope == DIR_SCOPE_ALL) ?
+					    DIR_SCOPE_ALL :
+					    DIR_SCOPE_PACKAGE;
 			need_idx = rcu_dereference_protected(g_dir_pool[i].idx,
 							     1) == NULL ||
-				   g_dir_pool[i].salt != (unsigned long)dentry;
+				   g_dir_pool[i].salt !=
+					   (unsigned long)dentry ||
+				   g_dir_pool[i].scope != use_scope;
 			break;
 		}
 		if (g_dir_pool[i].state == DIR_GUARD_FREE ||
@@ -1285,7 +1317,9 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 			cur = rcu_dereference_protected(
 				g_dir_names, lockdep_is_held(&g_dir_lock));
 			if (cur != NULL)
-				ix = dir_index_build(cur, dentry);
+				ix = dir_index_build_for(
+					cur, dentry, use_scope,
+					&g_dir_pool[live_slot]);
 			if (ix != NULL) {
 				struct dir_index *old_ix = NULL;
 
@@ -1297,6 +1331,7 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 						g->idx, 1);
 					rcu_assign_pointer(g->idx, ix);
 					g->salt = (unsigned long)dentry;
+					WRITE_ONCE(g->scope, use_scope);
 					if (READ_ONCE(g->pending_salt) ==
 					    (unsigned long)dentry)
 						WRITE_ONCE(g->pending_salt,
@@ -1316,6 +1351,13 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 				    READ_ONCE(g->pending_salt) ==
 					    (unsigned long)dentry)
 					WRITE_ONCE(g->pending_salt, 0ul);
+				spin_unlock(&g_dir_pool_lock);
+			} else {
+				spin_lock(&g_dir_pool_lock);
+				g = &g_dir_pool[live_slot];
+				if (g->state == DIR_GUARD_LIVE &&
+				    g->inode == inode)
+					WRITE_ONCE(g->scope, use_scope);
 				spin_unlock(&g_dir_pool_lock);
 			}
 		}
@@ -1341,7 +1383,7 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	cur = rcu_dereference_protected(g_dir_names,
 					lockdep_is_held(&g_dir_lock));
 	if (cur != NULL) {
-		ix = dir_index_build(cur, dentry);
+		ix = dir_index_build_for(cur, dentry, scope, NULL);
 		if (ix == NULL) {
 			pr_warn_once(
 				"tosya: inode %llu has no name index; not registered\n",
@@ -1374,12 +1416,18 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 			struct dir_index *old_ix = NULL;
 
 			g = &g_dir_pool[i];
-			if (ix != NULL &&
+			use_scope = (scope == DIR_SCOPE_ALL ||
+				     g->scope == DIR_SCOPE_ALL) ?
+					    DIR_SCOPE_ALL :
+					    DIR_SCOPE_PACKAGE;
+			if (ix != NULL && use_scope == scope &&
 			    (rcu_dereference_protected(g->idx, 1) == NULL ||
-			     g->salt != (unsigned long)dentry)) {
+			     g->salt != (unsigned long)dentry ||
+			     g->scope != use_scope)) {
 				old_ix = rcu_dereference_protected(g->idx, 1);
 				rcu_assign_pointer(g->idx, ix);
 				g->salt = (unsigned long)dentry;
+				WRITE_ONCE(g->scope, use_scope);
 				if (READ_ONCE(g->pending_salt) ==
 				    (unsigned long)dentry)
 					WRITE_ONCE(g->pending_salt, 0ul);
@@ -1433,6 +1481,7 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	g->dev = dev;
 	g->ino = ino;
 	g->salt = (unsigned long)dentry;
+	WRITE_ONCE(g->scope, scope);
 	WRITE_ONCE(g->pending_salt, 0ul);
 	g->state = DIR_GUARD_LIVE;
 	rcu_assign_pointer(g->idx, ix);
@@ -1455,11 +1504,17 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 	return 0;
 }
 
-// One allocation, one grace period: the arrays are laid out behind the header.
-static struct dir_names *dir_names_alloc(u32 pair_bits)
+int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 {
-	const u32 n = g_dir_stage_n;
-	const u32 ent_n = n + 1u; // entry 0 is readable even when n == 0
+	return dir_guard_add_inode_scoped(inode, dentry, DIR_SCOPE_ALL);
+}
+
+// One allocation, one grace period: the arrays are laid out behind the header.
+static struct dir_names *dir_names_alloc(u32 pair_bits, u32 pkg_pair_bits,
+					 bool has_derived)
+{
+	const u32 ent_n =
+		g_dir_stage_unique + 1u; // entry 0 is readable even when n == 0
 	struct dir_names *s;
 	size_t total;
 	u8 *p;
@@ -1469,6 +1524,10 @@ static struct dir_names *dir_names_alloc(u32 pair_bits)
 	total += (size_t)ent_n * sizeof(struct dir_ent) + 8u;
 	total += (size_t)(1u << pair_bits) * sizeof(u32) + 8u;
 	total += DIR_GROUPS_BYTES + 8u;
+	if (has_derived) {
+		total += (size_t)(1u << pkg_pair_bits) * sizeof(u32) + 8u;
+		total += DIR_GROUPS_BYTES + 8u;
+	}
 	total += (size_t)g_dir_stage_names_n + TOSYA_NAME_MAX + 8u;
 	s = kvzalloc(total, GFP_KERNEL);
 	if (s == NULL)
@@ -1480,30 +1539,55 @@ static struct dir_names *dir_names_alloc(u32 pair_bits)
 	p = DIR_ALIGN(p + (size_t)(1u << pair_bits) * sizeof(u32));
 	s->group_map = (u16 *)p;
 	p = DIR_ALIGN(p + DIR_GROUPS_BYTES);
+	if (has_derived) {
+		s->pkg_pair = (u32 *)p;
+		p = DIR_ALIGN(p + (size_t)(1u << pkg_pair_bits) * sizeof(u32));
+		s->pkg.group_map = (u16 *)p;
+		p = DIR_ALIGN(p + DIR_GROUPS_BYTES);
+	}
 	s->arena = p;
 	s->pair_bits = pair_bits;
+	s->pkg_pair_bits = pkg_pair_bits;
+	s->has_derived = has_derived;
 	s->arena_bytes = g_dir_stage_names_n;
 	if (g_dir_stage_names_n != 0)
 		memcpy(s->arena, g_dir_stage_names, g_dir_stage_names_n);
 	return s;
 }
 
-/* Deduplicate staged names, allocate masks in the pool, and fill pair table. */
-static bool dir_names_fill(struct dir_names *s, u64 gen)
+static int dir_pair_insert(u32 *pair_tab, u32 pair_mask, u32 app, u64 hash,
+			   u32 len, u32 ent_id)
+{
+	const u32 pair = DIR_PAIR_MAKE(app, ent_id);
+	u32 pos = dir_pair_hash(app, hash, len) & pair_mask;
+	u32 probe;
+
+	for (probe = 0; probe <= pair_mask; probe++) {
+		const u32 cur = pair_tab[pos];
+
+		if (cur == 0) {
+			pair_tab[pos] = pair;
+			return 0;
+		}
+		if (cur == pair)
+			return 0;
+		pos = (pos + 1u) & pair_mask;
+	}
+	return -ENOMEM;
+}
+
+/* Reuse stage-assigned unique name IDs, populate masks, and fill pair table(s). */
+static int dir_names_fill(struct dir_names *s, u64 gen)
 {
 	const u32 n = g_dir_stage_n;
+	const u32 unique = g_dir_stage_unique;
 	const u32 pair_mask = (1u << s->pair_bits) - 1u;
+	const u32 pkg_mask = s->has_derived ? (1u << s->pkg_pair_bits) - 1u :
+					      0u;
 	const u32 names_bytes = g_dir_stage_names_n;
-	u32 bits = 4;
-	u32 *seen;
-	u32 i, nent = 0;
+	u32 i;
 	u32 key[4];
 
-	while ((1u << bits) < (n != 0 ? n * 2u : 1u) && bits < 20)
-		bits++;
-	seen = kvzalloc((size_t)(1u << bits) * sizeof(u32), GFP_KERNEL);
-	if (seen == NULL)
-		return false;
 	tosya_dir_key_get(key);
 	s->key_words[0] = key[0];
 	s->key_words[1] = key[1];
@@ -1512,94 +1596,63 @@ static bool dir_names_fill(struct dir_names *s, u64 gen)
 	s->key0 = ((u64)key[0] << 32) | key[1];
 	s->key1 = ((u64)key[2] << 32) | key[3];
 
-	for (i = 0; i < n; i++) {
-		const struct dir_stage *st = &g_dir_stage[i];
-		const u8 *name = g_dir_stage_names + st->off;
-		const u32 name_mask = (1u << bits) - 1u;
-		u32 pos = (u32)(st->hash ^
-				((u64)st->len * 0x9e3779b97f4a7c15ull)) &
-			  name_mask;
-		u32 e = 0;
-		u32 probe;
+	for (i = 0; i < unique; i++) {
+		const struct dir_stage_name *st = &g_stage_meta[i];
+		struct dir_ent *ent = &s->ent[i];
+		const u8 *mask;
 
-		for (probe = 0; probe <= name_mask; probe++) {
-			const u32 cur = seen[pos];
-
-			if (cur == 0)
-				break;
-			{
-				const struct dir_ent *de = &s->ent[cur - 1];
-
-				if (de->hash == st->hash &&
-				    de->len == st->len &&
-				    memcmp(s->arena + de->name_off, name,
-					   st->len) == 0) {
-					e = cur;
-					break;
-				}
-			}
-			pos = (pos + 1u) & name_mask;
-		}
-		if (e == 0) {
-			struct dir_ent *ent;
-			const u8 *mask;
-
-			e = ++nent;
-			ent = &s->ent[e - 1];
-			ent->hash = st->hash;
-			ent->len = st->len;
-			ent->name_off = st->off;
-			if (dir_mask_pool_get(s, st->hash, name, st->len, gen,
-					      &mask) != 0) {
-				kvfree(seen);
-				return false;
-			}
-			ent->mask_ptr = mask;
-			seen[pos] = e;
-		}
-		pos = dir_pair_hash(st->app, st->hash, st->len) & pair_mask;
-		for (probe = 0; probe <= pair_mask; probe++) {
-			const u32 cur = s->pair[pos];
-			const u32 pair = DIR_PAIR_MAKE(st->app, e);
-
-			if (cur == 0) {
-				s->pair[pos] = pair;
-				break;
-			}
-			if (cur == pair)
-				break;
-			pos = (pos + 1u) & pair_mask;
-		}
-		if (probe > pair_mask) {
-			kvfree(seen);
-			return false;
-		}
+		ent->hash = st->hash;
+		ent->len = st->len;
+		ent->name_off = st->off;
+		if (dir_mask_pool_get(s, st->hash, g_dir_stage_names + st->off,
+				      st->len, gen, &mask) != 0)
+			return -ENOMEM;
+		ent->mask_ptr = mask;
 	}
-	kvfree(seen);
-	s->nent = nent;
+	s->nent = unique;
 	s->arena_bytes = names_bytes;
+
+	for (i = 0; i < n; i++) {
+		const struct dir_stage *relation = &g_dir_stage[i];
+		const struct dir_stage_name *st =
+			&g_stage_meta[relation->name_id];
+		const u32 e = relation->name_id + 1u;
+
+		if (dir_pair_insert(s->pair, pair_mask, relation->app, st->hash,
+				    st->len, e) != 0)
+			return -ENOMEM;
+		if (s->has_derived && relation->is_pkg &&
+		    dir_pair_insert(s->pkg_pair, pkg_mask, relation->app,
+				    st->hash, st->len, e) != 0)
+			return -ENOMEM;
+	}
 	return dir_names_group_build(s);
 }
 
 static struct dir_names *dir_names_build(u64 gen)
 {
+	const bool has_derived = (g_dir_stage_n > g_dir_stage_pkg_n);
 	u32 pair_bits = 4;
+	u32 pkg_pair_bits = 4;
+	struct dir_names *s;
 
-	while ((1u << pair_bits) <
-		       (g_dir_stage_n != 0 ? g_dir_stage_n * 2u : 1u) &&
-	       pair_bits < 20)
+	while ((1u << pair_bits) < (g_dir_stage_n ? g_dir_stage_n * 2u : 1u))
 		pair_bits++;
-	while (pair_bits <= 20) {
-		struct dir_names *s = dir_names_alloc(pair_bits);
-
-		if (s == NULL)
-			return NULL;
-		if (dir_names_fill(s, gen))
-			return s;
-		kvfree(s->gpairs);
-		kvfree(s);
-		pair_bits++;
+	if (has_derived) {
+		while ((1u << pkg_pair_bits) <
+		       (g_dir_stage_pkg_n ? g_dir_stage_pkg_n * 2u : 1u))
+			pkg_pair_bits++;
 	}
+	s = dir_names_alloc(pair_bits, pkg_pair_bits, has_derived);
+	g_dir_build_error = -ENOMEM;
+	if (s == NULL)
+		return NULL;
+	g_dir_build_error = dir_names_fill(s, gen);
+	if (g_dir_build_error == 0)
+		return s;
+	kvfree(s->pkg.gpairs);
+	kvfree(s->gpairs);
+	kvfree(s);
 	return NULL;
 }
 
@@ -1607,70 +1660,197 @@ void dir_stage_reset(void)
 {
 	kvfree(g_dir_stage);
 	kvfree(g_dir_stage_names);
+	kvfree(g_stage_names_index);
+	kvfree(g_stage_pairs_index);
+	kvfree(g_stage_meta);
+	g_stage_meta = NULL;
+	g_stage_meta_cap = 0;
 	g_dir_stage = NULL;
 	g_dir_stage_n = 0;
+	g_dir_stage_pkg_n = 0;
 	g_dir_stage_cap = 0;
 	g_dir_stage_names = NULL;
 	g_dir_stage_names_n = 0;
 	g_dir_stage_names_cap = 0;
-	g_dir_stage_stream_n = 0;
-	g_dir_stage_stream_names_n = 0;
-	g_dir_stage_published = false;
+	g_dir_stage_unique = 0;
+	g_stage_names_index = NULL;
+	g_stage_pairs_index = NULL;
+	g_stage_slots = 0;
 }
 
-// app is an app id, or TOSYA_APP_SPAN for every caller.
-int dir_stage_add(u32 app, const u8 *name, u32 len)
+static u32 dir_stage_name_slot(u64 hash, u32 len, u32 slots)
 {
-	if (app > TOSYA_APP_SPAN || len == 0 || len > TOSYA_NAME_MAX)
-		return -EINVAL;
-	if (g_dir_stage_n >= TOSYA_HIDDEN_MAX)
-		return -ENOSPC;
-	if (g_dir_stage_n == g_dir_stage_cap) {
-		const u32 cap = g_dir_stage_cap != 0 ? g_dir_stage_cap * 2u :
-						       64u;
-		struct dir_stage *grown;
+	return (u32)(hash ^ ((u64)len * 0x9e3779b97f4a7c15ull)) & (slots - 1u);
+}
 
-		grown = kvzalloc((size_t)cap * sizeof(*grown), GFP_KERNEL);
-		if (grown == NULL)
+static int dir_stage_rehash(u32 slots)
+{
+	u32 *names = kvzalloc((size_t)slots * sizeof(u32), GFP_KERNEL);
+	u32 *pairs = kvzalloc((size_t)slots * sizeof(u32), GFP_KERNEL);
+	u32 i;
+	if (names == NULL || pairs == NULL) {
+		kvfree(names);
+		kvfree(pairs);
+		return -ENOMEM;
+	}
+	for (i = 0; i < g_dir_stage_unique; i++) {
+		const struct dir_stage_name *st = &g_stage_meta[i];
+		u32 n = dir_stage_name_slot(st->hash, st->len, slots);
+		while (names[n])
+			n = (n + 1u) & (slots - 1u);
+		names[n] = i + 1u;
+	}
+	for (i = 0; i < g_dir_stage_n; i++) {
+		const struct dir_stage *r = &g_dir_stage[i];
+		const struct dir_stage_name *st = &g_stage_meta[r->name_id];
+		u32 q = dir_pair_hash(r->app, st->hash, st->len) & (slots - 1u);
+		while (pairs[q])
+			q = (q + 1u) & (slots - 1u);
+		pairs[q] = i + 1u;
+	}
+	kvfree(g_stage_names_index);
+	kvfree(g_stage_pairs_index);
+	g_stage_names_index = names;
+	g_stage_pairs_index = pairs;
+	g_stage_slots = slots;
+	return 0;
+}
+
+// Store each name once and reject duplicate relations before consuming capacity.
+int dir_stage_add_kind(u32 app, const u8 *name, u32 len, bool is_pkg)
+{
+	u64 hash;
+	u32 ns, ps, id = 0;
+	bool known = false;
+	int rc;
+	if (app > TOSYA_APP_SPAN || name == NULL || len == 0 ||
+	    len > TOSYA_NAME_MAX)
+		return -EINVAL;
+	hash = dir_hash(name, len);
+	if (g_stage_slots == 0) {
+		rc = dir_stage_rehash(128u);
+		if (rc)
+			return rc;
+	}
+	ns = dir_stage_name_slot(hash, len, g_stage_slots);
+	while (g_stage_names_index[ns]) {
+		const u32 candidate = g_stage_names_index[ns] - 1u;
+		const struct dir_stage_name *st = &g_stage_meta[candidate];
+		if (st->hash == hash && st->len == len &&
+		    memcmp(g_dir_stage_names + st->off, name, len) == 0) {
+			id = candidate;
+			known = true;
+			break;
+		}
+		ns = (ns + 1u) & (g_stage_slots - 1u);
+	}
+	ps = dir_pair_hash(app, hash, len) & (g_stage_slots - 1u);
+	while (g_stage_pairs_index[ps]) {
+		struct dir_stage *st =
+			&g_dir_stage[g_stage_pairs_index[ps] - 1u];
+		if (known && st->app == app && st->name_id == id) {
+			if (is_pkg && !st->is_pkg) {
+				st->is_pkg = 1u;
+				g_dir_stage_pkg_n++;
+			}
+			return 0;
+		}
+		ps = (ps + 1u) & (g_stage_slots - 1u);
+	}
+	if (g_dir_stage_n >= TOSYA_DIR_REL_MAX ||
+	    (!known && g_dir_stage_unique >= TOSYA_DIR_NAME_MAX))
+		return -E2BIG;
+	if ((g_dir_stage_n + 1u) * 2u > g_stage_slots) {
+		rc = dir_stage_rehash(g_stage_slots * 2u);
+		if (rc)
+			return rc;
+		ns = dir_stage_name_slot(hash, len, g_stage_slots);
+		while (g_stage_names_index[ns])
+			ns = (ns + 1u) & (g_stage_slots - 1u);
+		ps = dir_pair_hash(app, hash, len) & (g_stage_slots - 1u);
+		while (g_stage_pairs_index[ps])
+			ps = (ps + 1u) & (g_stage_slots - 1u);
+	}
+	if (g_dir_stage_n == g_dir_stage_cap) {
+		u32 cap = g_dir_stage_cap ? g_dir_stage_cap * 2u : 64u;
+		struct dir_stage *grown =
+			kvzalloc((size_t)cap * sizeof(*grown), GFP_KERNEL);
+		if (!grown)
 			return -ENOMEM;
-		if (g_dir_stage_n != 0)
+		if (g_dir_stage_n)
 			memcpy(grown, g_dir_stage,
 			       (size_t)g_dir_stage_n * sizeof(*grown));
 		kvfree(g_dir_stage);
 		g_dir_stage = grown;
 		g_dir_stage_cap = cap;
 	}
-	if (g_dir_stage_names_n + len > g_dir_stage_names_cap) {
-		u32 cap = g_dir_stage_names_cap != 0 ?
-				  g_dir_stage_names_cap * 2u :
-				  4096u;
-		u8 *grown;
-
-		while (cap < g_dir_stage_names_n + len)
-			cap *= 2u;
-		grown = kvzalloc(cap, GFP_KERNEL);
-		if (grown == NULL)
-			return -ENOMEM;
-		if (g_dir_stage_names_n != 0)
-			memcpy(grown, g_dir_stage_names, g_dir_stage_names_n);
-		kvfree(g_dir_stage_names);
-		g_dir_stage_names = grown;
-		g_dir_stage_names_cap = cap;
+	if (!known) {
+		const u32 need = g_dir_stage_names_n + len;
+		if (g_dir_stage_unique == g_stage_meta_cap) {
+			u32 cap = g_stage_meta_cap ? g_stage_meta_cap * 2u :
+						     64u;
+			struct dir_stage_name *grown;
+			if (cap > TOSYA_DIR_NAME_MAX)
+				cap = TOSYA_DIR_NAME_MAX;
+			grown = kvzalloc((size_t)cap * sizeof(*grown),
+					 GFP_KERNEL);
+			if (!grown)
+				return -ENOMEM;
+			if (g_dir_stage_unique)
+				memcpy(grown, g_stage_meta,
+				       (size_t)g_dir_stage_unique *
+					       sizeof(*grown));
+			kvfree(g_stage_meta);
+			g_stage_meta = grown;
+			g_stage_meta_cap = cap;
+		}
+		if (need > g_dir_stage_names_cap) {
+			u32 cap = g_dir_stage_names_cap ?
+					  g_dir_stage_names_cap :
+					  4096u;
+			u8 *grown;
+			while (cap < need)
+				cap *= 2u;
+			grown = kvzalloc(cap, GFP_KERNEL);
+			if (!grown)
+				return -ENOMEM;
+			if (g_dir_stage_names_n)
+				memcpy(grown, g_dir_stage_names,
+				       g_dir_stage_names_n);
+			kvfree(g_dir_stage_names);
+			g_dir_stage_names = grown;
+			g_dir_stage_names_cap = cap;
+		}
+		id = g_dir_stage_unique++;
+		g_stage_meta[id].hash = hash;
+		g_stage_meta[id].len = len;
+		g_stage_meta[id].off = g_dir_stage_names_n;
+		memcpy(g_dir_stage_names + g_dir_stage_names_n, name, len);
+		g_dir_stage_names_n = need;
+		g_stage_names_index[ns] = id + 1u;
 	}
 	g_dir_stage[g_dir_stage_n].app = app;
-	g_dir_stage[g_dir_stage_n].len = len;
-	g_dir_stage[g_dir_stage_n].hash = dir_hash(name, len);
-	g_dir_stage[g_dir_stage_n].off = g_dir_stage_names_n;
-	memcpy(g_dir_stage_names + g_dir_stage_names_n, name, len);
-	g_dir_stage_names_n += len;
-	g_dir_stage_n++;
+	g_dir_stage[g_dir_stage_n].name_id = id;
+	g_dir_stage[g_dir_stage_n].is_pkg = is_pkg ? 1u : 0u;
+	if (is_pkg)
+		g_dir_stage_pkg_n++;
+	g_stage_pairs_index[ps] = ++g_dir_stage_n;
 	return 0;
+}
+
+int dir_stage_add(u32 app, const u8 *name, u32 len)
+{
+	return dir_stage_add_kind(app, name, len, true);
 }
 
 struct dir_apply_plan {
 	unsigned long salt;
 	struct dir_index *ix;
 	struct dir_index *old;
+	struct inode *inode;
+	struct inode *observed_inode;
+	const struct inode_operations *orig;
+	u32 scope;
 };
 
 #ifdef __KERNEL__
@@ -1728,56 +1908,327 @@ static void __nocfi dir_drop_partial_dentries(const struct dir_names *s)
 }
 #endif /* __KERNEL__ */
 
-int dir_names_apply(void)
+struct dir_transaction {
+	struct dir_names *set;
+	struct dir_apply_plan *plan;
+	struct dir_mask_blob *old_masks;
+	u32 old_mask_slots, old_mask_n, old_mask_bytes;
+	u32 hwm, index_bytes;
+	u32 plan_capacity;
+	struct dir_parent *parents;
+	u32 nparents;
+	bool pin_acquired;
+	u32 package_names, package_pairs, uid_pairs, dir_pairs;
+	u64 next_gen;
+	u8 **retired;
+	u32 nret;
+#ifdef __KERNEL__
+	struct dir_mask_retire_batch *retire_batch;
+#endif
+};
+
+static void dir_parents_free(struct dir_parent *parents, u32 nparents)
 {
-	struct dir_names *s, *old;
-	struct dir_apply_plan *plan = NULL;
-	static u64 next_bm[(TOSYA_APP_SPAN + 63u) / 64u];
-	u8 **retired = NULL;
-	u32 nret = 0u, hwm;
-	const u64 next_gen = g_mask_next_gen++;
-	u32 i, slots;
-	bool need_rebuild = false;
+#ifdef __KERNEL__
+	u32 i;
+	for (i = 0; i < nparents; i++)
+		path_put(&parents[i].path);
+#else
+	(void)nparents;
+#endif
+	kvfree(parents);
+}
 
-	down_write(&g_dir_sem);
-	mutex_lock(&g_dir_lock);
+static int dir_plan_parent(struct dir_transaction *tx,
+			   const struct dir_parent *parent)
+{
+	struct inode *inode = parent->inode;
+	const struct inode_operations *orig;
+	u32 i, use_scope = parent->scope;
+	int slot = -1;
+	bool live = false, need_rcu = false;
+	if (!inode || !parent->dentry || !inode->i_sb) {
+#ifdef __KERNEL__
+		pr_info_ratelimited(
+			"tosya: skipping invalid parent candidate\n");
+#endif
+		return 0;
+	}
+	orig = READ_ONCE(inode->i_op);
+	if (!orig || !orig->lookup) {
+#ifdef __KERNEL__
+		pr_info_ratelimited(
+			"tosya: skipping parent inode %lu without lookup\n",
+			(unsigned long)inode->i_ino);
+#endif
+		return 0;
+	}
+	spin_lock(&g_dir_pool_lock);
+	for (i = 0; i < tx->hwm; i++) {
+		struct dir_guard *g = &g_dir_pool[i];
+		if (tx->plan[i].inode == inode ||
+		    (g->state == DIR_GUARD_LIVE && g->inode == inode)) {
+			slot = (int)i;
+			live = true;
+			break;
+		}
+		if (tx->plan[i].inode)
+			continue;
+		if (g->state == DIR_GUARD_DORMANT &&
+		    g->dev == inode->i_sb->s_dev && g->ino == inode->i_ino) {
+			slot = (int)i;
+			if (g->scope == DIR_SCOPE_ALL)
+				use_scope = DIR_SCOPE_ALL;
+			break;
+		}
+		if (slot < 0 && (g->state == DIR_GUARD_FREE ||
+				 g->state == DIR_GUARD_RETIRING))
+			slot = (int)i;
+	}
+	if (slot >= 0) {
+		const struct dir_guard *g = &g_dir_pool[slot];
 
-	s = dir_names_build(next_gen);
-	if (s == NULL) {
-		mutex_unlock(&g_dir_lock);
-		up_write(&g_dir_sem);
+		need_rcu = g->state == DIR_GUARD_RETIRING ||
+			   (g->state == DIR_GUARD_DORMANT && g->orig != orig);
+	}
+	spin_unlock(&g_dir_pool_lock);
+	if (slot < 0 && tx->hwm >= tx->plan_capacity)
+		return -ENOSPC;
+#ifdef __KERNEL__
+	{
+		int rc = live ? 0 : tosya_dir_compat_prepare_reclaim(inode);
+		if (!rc)
+			rc = tosya_dir_compat_attach_dentry(parent->dentry);
+		if (rc) {
+			if (rc == -ENOMEM || rc == -ENODEV)
+				return rc;
+			pr_info_ratelimited(
+				"tosya: skipping parent inode %lu: %d\n",
+				(unsigned long)inode->i_ino, rc);
+			return 0;
+		}
+	}
+#endif
+	if (need_rcu)
+		synchronize_rcu();
+	if (!live) {
+		if (!g_dir_pinned && !tx->pin_acquired) {
+			if (!try_module_get(THIS_MODULE))
+				return -ENODEV;
+			tx->pin_acquired = true;
+		}
+	}
+	if (slot < 0)
+		slot = (int)tx->hwm++;
+	if (!live) {
+		tx->plan[slot].inode = inode;
+		tx->plan[slot].orig = orig;
+		tx->plan[slot].scope = use_scope;
+	} else if (use_scope == DIR_SCOPE_ALL) {
+		tx->plan[slot].scope = DIR_SCOPE_ALL;
+	}
+	tx->plan[slot].salt = (unsigned long)parent->dentry;
+	tx->plan[slot].observed_inode = inode;
+	return 0;
+}
+
+void tosya_dir_rules_abort(struct dir_transaction *tx)
+{
+	u32 i;
+	if (tx == NULL)
+		return;
+	for (i = 0; i < tx->hwm; i++)
+		kvfree(tx->plan[i].ix);
+	kvfree(tx->plan);
+	kvfree(tx->retired);
+#ifdef __KERNEL__
+	kvfree(tx->retire_batch);
+#endif
+	if (tx->set) {
+		kvfree(tx->set->pkg.gpairs);
+		kvfree(tx->set->gpairs);
+		kvfree(tx->set);
+	}
+	for (i = 0; i < g_mask_tab_slots; i++)
+		if (g_mask_tab[i].live &&
+		    g_mask_tab[i].created_gen == tx->next_gen)
+			kvfree(g_mask_tab[i].bytes);
+	kvfree(g_mask_tab);
+	g_mask_tab = tx->old_masks;
+	g_mask_tab_slots = tx->old_mask_slots;
+	g_mask_tab_n = tx->old_mask_n;
+	g_mask_bytes = tx->old_mask_bytes;
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+	dir_parents_free(tx->parents, tx->nparents);
+#ifdef __KERNEL__
+	if (tx->pin_acquired)
+		module_put(THIS_MODULE);
+#endif
+	kvfree(tx);
+	dir_stage_reset();
+}
+
+int dir_names_prepare(struct dir_transaction **out)
+{
+	return dir_names_prepare_parents(out, NULL, 0);
+}
+
+/* Takes ownership of parents on both success and failure. */
+int dir_names_prepare_parents(struct dir_transaction **out,
+			      struct dir_parent *parents, u32 nparents)
+{
+	struct dir_transaction *tx;
+	struct dir_mask_blob *copy = NULL;
+	u32 i;
+	int rc = -ENOMEM;
+	*out = NULL;
+	if (nparents > TOSYA_DIR_MAX) {
+		dir_parents_free(parents, nparents);
+		return -E2BIG;
+	}
+	tx = kvzalloc(sizeof(*tx), GFP_KERNEL);
+	if (!tx) {
+		dir_parents_free(parents, nparents);
 		return -ENOMEM;
 	}
-
-	hwm = READ_ONCE(g_dir_pool_hwm);
-	if (hwm > 0u) {
-		plan = kvzalloc((size_t)hwm * sizeof(*plan), GFP_KERNEL);
-		if (plan == NULL)
-			goto err_build;
-
+	tx->parents = parents;
+	tx->nparents = nparents;
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	if (g_mask_tab_slots) {
+		copy = kvzalloc((size_t)g_mask_tab_slots * sizeof(*copy),
+				GFP_KERNEL);
+		if (!copy) {
+			mutex_unlock(&g_dir_lock);
+			up_write(&g_dir_sem);
+			dir_parents_free(parents, nparents);
+			kvfree(tx);
+			return -ENOMEM;
+		}
+		memcpy(copy, g_mask_tab,
+		       (size_t)g_mask_tab_slots * sizeof(*copy));
+	}
+	tx->old_masks = g_mask_tab;
+	tx->old_mask_slots = g_mask_tab_slots;
+	tx->old_mask_n = g_mask_tab_n;
+	tx->old_mask_bytes = g_mask_bytes;
+	tx->next_gen = g_mask_next_gen++;
+	g_mask_tab = copy;
+	tx->dir_pairs = g_dir_stage_n;
+	/* Staging hash tables are no longer needed once deduplication finishes. */
+	kvfree(g_stage_names_index);
+	kvfree(g_stage_pairs_index);
+	g_stage_names_index = NULL;
+	g_stage_pairs_index = NULL;
+	g_stage_slots = 0;
+	tx->set = dir_names_build(tx->next_gen);
+	if (!tx->set) {
+		rc = g_dir_build_error;
+		goto fail;
+	}
+	/* Release staging buffers before allocating per-parent indexes. */
+	dir_stage_reset();
+	tx->hwm = READ_ONCE(g_dir_pool_hwm);
+	tx->plan_capacity = tx->hwm + nparents;
+	if (tx->plan_capacity > TOSYA_DIR_MAX)
+		tx->plan_capacity = TOSYA_DIR_MAX;
+	if (tx->plan_capacity) {
+		tx->plan =
+			kvzalloc((size_t)tx->plan_capacity * sizeof(*tx->plan),
+				 GFP_KERNEL);
+		if (!tx->plan) {
+			tx->hwm = 0;
+			goto fail;
+		}
 		spin_lock(&g_dir_pool_lock);
-		hwm = g_dir_pool_hwm;
-		for (i = 0u; i < hwm; i++) {
+		for (i = 0; i < tx->hwm; i++) {
 			struct dir_guard *g = &g_dir_pool[i];
 			unsigned long ps;
-
 			if (g->state != DIR_GUARD_LIVE)
 				continue;
 			ps = READ_ONCE(g->pending_salt);
-			plan[i].salt = ps != 0ul ? ps : g->salt;
+			tx->plan[i].salt = ps ? ps : g->salt;
+			tx->plan[i].scope = g->scope;
 		}
 		spin_unlock(&g_dir_pool_lock);
-
-		for (i = 0u; i < hwm; i++) {
-			if (plan[i].salt == 0ul)
+		for (i = 0; i < nparents; i++) {
+			rc = dir_plan_parent(tx, &parents[i]);
+			if (rc)
+				goto fail;
+		}
+		for (i = 0; i < tx->hwm; i++) {
+			if (!tx->plan[i].salt)
 				continue;
-			plan[i].ix = dir_index_build(
-				s, (const struct dentry *)plan[i].salt);
-			if (plan[i].ix == NULL)
-				goto err_plan;
+			tx->plan[i].ix = dir_index_build_scoped(
+				tx->set,
+				(const struct dentry *)tx->plan[i].salt,
+				tx->plan[i].scope,
+				TOSYA_DIR_INDEX_BUDGET - tx->index_bytes, &rc);
+			if (!tx->plan[i].ix)
+				goto fail;
+			tx->index_bytes += tx->plan[i].ix->bytes;
 		}
 	}
+	{
+		u32 expected_retire = 0;
+		for (i = 0; i < g_mask_tab_slots; i++)
+			if (g_mask_tab[i].live &&
+			    g_mask_tab[i].last_gen < tx->next_gen)
+				expected_retire++;
+		if (expected_retire) {
+#ifdef __KERNEL__
+			tx->retire_batch =
+				kmalloc(sizeof(*tx->retire_batch), GFP_KERNEL);
+			if (!tx->retire_batch) {
+				rc = -ENOMEM;
+				goto fail;
+			}
+#endif
+			dir_mask_pool_retire_old(tx->next_gen, &tx->retired,
+						 &tx->nret);
+			if (tx->nret != expected_retire) {
+				rc = -ENOMEM;
+				goto fail;
+			}
+		}
+	}
+	*out = tx;
+	return 0;
+fail:
+	tosya_dir_rules_abort(tx);
+	return rc;
+}
 
+void tosya_dir_rules_counts(const struct dir_transaction *tx,
+			    u32 *package_names, u32 *package_pairs,
+			    u32 *uid_pairs, u32 *dir_pairs, u32 *index_bytes)
+{
+	*package_names = tx->package_names;
+	*package_pairs = tx->package_pairs;
+	*uid_pairs = tx->uid_pairs;
+	*dir_pairs = tx->dir_pairs;
+	*index_bytes = tx->index_bytes;
+}
+
+void dir_rules_set_source_counts(struct dir_transaction *tx, u32 names,
+				 u32 packages, u32 uids)
+{
+	tx->package_names = names;
+	tx->package_pairs = packages;
+	tx->uid_pairs = uids;
+}
+
+void tosya_dir_rules_commit(struct dir_transaction *tx)
+{
+	struct dir_names *s = tx->set, *old;
+	struct dir_apply_plan *plan = tx->plan;
+	static u64 next_bm[(TOSYA_APP_SPAN + 63u) / 64u];
+	u8 **retired = tx->retired;
+	u32 nret = tx->nret, hwm = tx->hwm;
+	const u64 next_gen = tx->next_gen;
+	u32 i, slots;
+	bool need_rebuild = false;
 	memset(next_bm, 0, sizeof(next_bm));
 	slots = 1u << s->pair_bits;
 	for (i = 0; i < slots; i++) {
@@ -1808,6 +2259,48 @@ int dir_names_apply(void)
 
 	if (hwm > 0u) {
 		spin_lock(&g_dir_pool_lock);
+		if (tx->pin_acquired)
+			g_dir_pinned = true;
+		for (i = 0; i < hwm; i++) {
+			struct dir_guard *g = &g_dir_pool[i];
+			struct inode *inode = plan[i].inode;
+			bool was_dormant;
+
+			if (!inode)
+				continue;
+			if (g->state == DIR_GUARD_LIVE) {
+				/* Concurrent rebind already activated @g. */
+				plan[i].inode = NULL;
+				continue;
+			}
+			was_dormant = (g->state == DIR_GUARD_DORMANT);
+			if (was_dormant && g_dir_dormant_n > 0u)
+				WRITE_ONCE(g_dir_dormant_n,
+					   g_dir_dormant_n - 1u);
+			if (!was_dormant || g->orig != plan[i].orig) {
+				g->orig = plan[i].orig;
+				dir_guard_init_iop(g, g->orig);
+			}
+			g->inode = inode;
+			g->sb = inode->i_sb;
+			g->dev = inode->i_sb->s_dev;
+			g->ino = inode->i_ino;
+			g->salt = plan[i].salt;
+			WRITE_ONCE(g->scope, plan[i].scope);
+			WRITE_ONCE(g->pending_salt, 0ul);
+			rcu_assign_pointer(g->idx, NULL);
+			g->state = DIR_GUARD_LIVE;
+			WRITE_ONCE(g_dir_live_count, g_dir_live_count + 1u);
+		}
+		g_dir_pool_hwm = hwm;
+		smp_store_release(&g_dir_pool_bytes,
+				  (unsigned long)hwm *
+					  sizeof(struct dir_guard));
+#ifdef __KERNEL__
+		smp_store_release(&tosya_fast.dir_pool_bytes,
+				  (unsigned long)hwm *
+					  sizeof(struct dir_guard));
+#endif
 		for (i = 0u; i < hwm; i++) {
 			struct dir_guard *g = &g_dir_pool[i];
 			unsigned long ps, cur_salt;
@@ -1816,13 +2309,20 @@ int dir_names_apply(void)
 				continue;
 			ps = READ_ONCE(g->pending_salt);
 			cur_salt = ps != 0ul ? ps : g->salt;
-			if (plan[i].ix != NULL && cur_salt == plan[i].salt) {
+			if (plan[i].ix != NULL &&
+			    (cur_salt == plan[i].salt ||
+			     plan[i].observed_inode == g->inode)) {
 				plan[i].old =
 					rcu_dereference_protected(g->idx, 1);
 				rcu_assign_pointer(g->idx, plan[i].ix);
 				g->salt = plan[i].salt;
+				if (plan[i].scope == DIR_SCOPE_ALL ||
+				    plan[i].inode != NULL)
+					WRITE_ONCE(g->scope, plan[i].scope);
 				if (ps == plan[i].salt)
 					WRITE_ONCE(g->pending_salt, 0ul);
+				else if (ps != 0ul)
+					need_rebuild = true;
 				plan[i].ix = NULL;
 			} else {
 				/* Detach any stale idx referencing @old before RCU free. */
@@ -1831,13 +2331,41 @@ int dir_names_apply(void)
 				if (plan[i].old != NULL)
 					rcu_assign_pointer(g->idx, NULL);
 				g->salt = 0ul;
+				if (plan[i].scope == DIR_SCOPE_ALL ||
+				    plan[i].inode != NULL)
+					WRITE_ONCE(g->scope, plan[i].scope);
 				if (cur_salt != 0ul) {
 					WRITE_ONCE(g->pending_salt, cur_salt);
 					need_rebuild = true;
 				}
 			}
 		}
+		smp_wmb();
+		for (i = 0; i < hwm; i++)
+			if (plan[i].inode)
+				WRITE_ONCE(plan[i].inode->i_op,
+					   &g_dir_pool[i].iop);
 		spin_unlock(&g_dir_pool_lock);
+#ifdef __KERNEL__
+		{
+			bool need_drain = false;
+
+			for (i = 0; i < hwm; i++) {
+				if (plan[i].inode &&
+				    plan[i].orig->permission == NULL) {
+					need_drain = true;
+					break;
+				}
+			}
+			if (need_drain)
+				tosya_dir_compat_drain_readers();
+			for (i = 0; i < hwm; i++) {
+				if (plan[i].inode)
+					tosya_dir_compat_publish_inode(
+						plan[i].inode, false);
+			}
+		}
+#endif
 	}
 
 	for (i = 0; i < (TOSYA_APP_SPAN + 63u) / 64u; i++)
@@ -1852,17 +2380,17 @@ int dir_names_apply(void)
 	kvfree(plan);
 
 	if (old != NULL) {
+		kvfree(old->pkg.gpairs);
+		old->pkg.gpairs = NULL;
 		kvfree(old->gpairs);
 		old->gpairs = NULL;
 		kvfree_rcu(old, rcu);
 	}
 
 	g_mask_gen = next_gen;
-	dir_mask_pool_retire_old(next_gen, &retired, &nret);
 	if (nret > 0u) {
 #ifdef __KERNEL__
-		struct dir_mask_retire_batch *batch =
-			kmalloc(sizeof(*batch), GFP_KERNEL);
+		struct dir_mask_retire_batch *batch = tx->retire_batch;
 
 		if (batch != NULL && !READ_ONCE(g_dir_exiting)) {
 			batch->ptrs = retired;
@@ -1895,20 +2423,22 @@ int dir_names_apply(void)
 	(void)need_rebuild;
 #endif
 
+	kvfree(tx->old_masks);
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
-	return 0;
+	dir_parents_free(tx->parents, tx->nparents);
+	kvfree(tx);
+	dir_stage_reset();
+}
 
-err_plan:
-	for (i = 0u; i < hwm; i++)
-		kvfree(plan[i].ix);
-	kvfree(plan);
-err_build:
-	kvfree(s->gpairs);
-	kvfree(s);
-	mutex_unlock(&g_dir_lock);
-	up_write(&g_dir_sem);
-	return -ENOMEM;
+/* Direct helper for production-source host tests. */
+int dir_names_apply(void)
+{
+	struct dir_transaction *tx;
+	int rc = dir_names_prepare(&tx);
+	if (rc == 0)
+		tosya_dir_rules_commit(tx);
+	return rc;
 }
 
 void dir_guard_remove_all(void)
@@ -1946,6 +2476,8 @@ void dir_guard_remove_all(void)
 					lockdep_is_held(&g_dir_lock));
 	rcu_assign_pointer(g_dir_names, NULL);
 	if (old != NULL) {
+		kvfree(old->pkg.gpairs);
+		old->pkg.gpairs = NULL;
 		kvfree(old->gpairs);
 		old->gpairs = NULL;
 		kvfree_rcu(old, rcu);
@@ -2004,9 +2536,6 @@ void dir_guard_remove_all(void)
 	spin_unlock(&g_dir_pool_lock);
 
 	dir_stage_reset();
-	kvfree(g_uid_pairs);
-	g_uid_pairs = NULL;
-	g_uid_pairs_n = 0;
 #ifdef __KERNEL__
 	for (i = 0u; i < g_mask_tab_slots; i++)
 		if (g_mask_tab[i].live != 0u)

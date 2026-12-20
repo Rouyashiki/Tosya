@@ -29,7 +29,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 
 #define TOSYA_DIR_MAX 8u
-#define TOSYA_HIDDEN_MAX 8192u
+#define TOSYA_DIR_REL_MAX 131072u
+#define TOSYA_DIR_NAME_MAX 65535u
+#define TOSYA_DIR_INDEX_BUDGET (64u * 1024u * 1024u)
 #define TOSYA_NAME_MAX 255u
 #define TOSYA_APP_MIN 10000u
 #define TOSYA_APP_SPAN 10000u

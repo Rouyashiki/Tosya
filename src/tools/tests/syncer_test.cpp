@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "syncer.hpp"
 
+#include <fcntl.h>
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -70,11 +71,35 @@ struct Transport final : TosyaTransport {
     bool exit_after_push = false;
     bool lose_first_confirmation = false;
     std::size_t deletes = 0;
+    std::size_t rule_calls = 0;
+    int rule_fail_errno = 0;
+    int apk_fail_errno = 0;
+    unsigned apk_failures_left = 0;
+    std::filesystem::path reject_config_on_apk_failure;
+    int operation_errno = 0;
+    bool commit_on_error = false;
+    int manual_ready_fd = -1;
+    int manual_release_fd = -1;
+    bool pause_manual = false;
+    bool after_refresh = false;
+    bool delay_repeat_refresh = false;
 
     bool ping() override { return !error; }
-    bool refresh() override { return !error; }
-    int last_errno() const override { return error; }
+    bool refresh() override {
+        if (delay_repeat_refresh && after_refresh)
+            ::usleep(200000);
+        after_refresh = true;
+        return !error;
+    }
+    int last_errno() const override { return error ? error : operation_errno; }
     std::optional<kaux_status> status() override {
+        if (pause_manual && after_refresh) {
+            pause_manual = false;
+            char token = 'r';
+            if (::write(manual_ready_fd, &token, 1) != 1 ||
+                ::read(manual_release_fd, &token, 1) != 1)
+                ::_exit(90);
+        }
         if (!marker_on_status.empty()) {
             std::ofstream(marker_on_status) << "1:1\n";
             marker_on_status.clear();
@@ -87,9 +112,38 @@ struct Transport final : TosyaTransport {
             return std::nullopt;
         return st;
     }
-    bool push_policy(std::span<const PolicyPair>, bool) override { return true; }
-    bool push_names(std::span<const HiddenName>) override { return true; }
+    bool push_rules(const ExpandedPolicy& rules) override {
+        ++rule_calls;
+        ++st.rules_attempt;
+        operation_errno = rule_fail_errno;
+        if (rule_fail_errno && !commit_on_error) {
+            st.rules_errno = -rule_fail_errno;
+            return false;
+        }
+        st.rules_errno = 0;
+        ++st.rules_generation;
+        st.package_names = rules.names.size();
+        st.package_pairs = rules.name_pairs.size();
+        st.uid_pairs = rules.uid_pairs.size();
+        st.dir_pairs = st.package_pairs + st.uid_pairs;
+        return !rule_fail_errno;
+    }
     bool push_apks(std::span<const ApkEntry> entries) override {
+        if (apk_failures_left) {
+            --apk_failures_left;
+            operation_errno = EAGAIN;
+            if (!reject_config_on_apk_failure.empty()) {
+                std::ofstream(reject_config_on_apk_failure)
+                    << R"({"scope":{"test.caller":{"extraAppList":["test.target"]}}})";
+                reject_config_on_apk_failure.clear();
+                rule_fail_errno = ENOSPC;
+            }
+            return false;
+        }
+        if (apk_fail_errno) {
+            operation_errno = apk_fail_errno;
+            return false;
+        }
         for (const auto& e : entries) {
             const auto id = std::pair{e.dev, e.ino};
             if (e.op == KAUX_OP_DEL) {
@@ -191,6 +245,586 @@ bool check_watcher_failure(const SyncOptions& opts, Transport& transport, Logger
            read_file(opts.log_path).find("watcher fd init failed") != std::string::npos &&
            read_file(opts.state_dir / "sync.lock") == snapshot &&
            read_file(opts.state_dir / "previous-sync") == marker;
+}
+
+bool check_rules_retry(SyncOptions opts, Logger& log) {
+    opts.state_dir.clear();
+    const auto first = opts.app_root / "retry-first.apk";
+    std::ofstream(first) << "apk";
+    std::ofstream(opts.packages_xml)
+        << "<packages><package name=\"test.caller\" userId=\"10100\"/>"
+        << "<package name=\"test.first\" userId=\"10200\" codePath=\"" << first.string()
+        << "\"/><package name=\"test.second\" userId=\"10201\"/></packages>";
+    const auto config_mtime = std::filesystem::last_write_time(opts.config_override);
+    const auto configure = [&](std::string_view name, unsigned padding) {
+        std::ofstream(opts.config_override)
+            << "{\"scope\":{\"test.caller\":{\"extraAppList\":[\"" << name << "\"]}},\"unused\":\""
+            << std::string(padding * 16u, 'x') << "\"}";
+        // Exercise filesystems where rapid writes have the same timestamp.
+        std::filesystem::last_write_time(opts.config_override, config_mtime);
+    };
+    configure("test.first", 0);
+    Transport transport;
+    Syncer daemon(opts, transport, log);
+    transport.rule_fail_errno = ENOMEM;
+    if (daemon.sync_now("startup") || transport.rule_calls != 1 || transport.st.apk_updates)
+        return false;
+    transport.rule_fail_errno = 0;
+    if (!daemon.sync_now("retry") || transport.rule_calls != 2 || transport.st.apk_updates != 1)
+        return false;
+    const auto first_generation = transport.st.rules_generation;
+    configure("test.second", 1);
+    transport.rule_fail_errno = ENOMEM;
+    if (daemon.sync_now("config/packages changed") ||
+        transport.st.rules_generation != first_generation)
+        return false;
+    transport.rule_fail_errno = 0;
+    if (!daemon.sync_now("retry") || transport.rule_calls != 4)
+        return false;
+    configure("test.first", 2);
+    transport.rule_fail_errno = ENOSPC;
+    if (daemon.sync_now("config/packages changed") || transport.rule_calls != 5)
+        return false;
+    const auto log_before = read_file(opts.log_path);
+    if (daemon.sync_now("retry") || transport.rule_calls != 5 ||
+        read_file(opts.log_path) != log_before)
+        return false;
+    if (daemon.sync_now("manual", true) || transport.rule_calls != 6)
+        return false;
+    configure("test.second", 3);
+    transport.rule_fail_errno = 0;
+    if (!daemon.sync_now("config/packages changed") || transport.rule_calls != 7)
+        return false;
+    configure("test.first", 4);
+    transport.commit_on_error = true;
+    transport.rule_fail_errno = ETIMEDOUT;
+    if (daemon.sync_now("config/packages changed") || transport.rule_calls != 8 ||
+        read_file(opts.status_prop_path).find("commit not confirmed") == std::string::npos)
+        return false;
+    transport.rule_fail_errno = 0;
+    if (!daemon.sync_now("retry") || transport.rule_calls != 9)
+        return false;
+    const auto committed = transport.rule_calls;
+    transport.error = ENOENT;
+    if (daemon.sync_now("test"))
+        return false;
+    transport.error = 0;
+    if (!daemon.sync_now("retry") || transport.rule_calls != committed)
+        return false;
+    std::ofstream(opts.config_override) << "{}";
+    return true;
+}
+
+bool check_apk_retry_with_rejected_rules(SyncOptions opts, Logger& log, bool dropping) {
+    opts.state_dir.clear();
+    const auto apk = opts.app_root / "independent-retry.apk";
+    std::ofstream(apk) << "apk";
+    const auto packages = [&](bool with_path) {
+        std::ofstream file(opts.packages_xml);
+        file << "<packages><package name=\"test.caller\" userId=\"10100\"/>"
+             << "<package name=\"test.first\" userId=\"10200\"";
+        if (with_path)
+            file << " codePath=\"" << apk.string() << "\"";
+        file << "/><package name=\"test.second\" userId=\"10201\"/></packages>";
+    };
+    packages(true);
+    std::ofstream(opts.config_override)
+        << R"({"scope":{"test.caller":{"extraAppList":["test.first"]}}})";
+    Transport transport;
+    Syncer daemon(opts, transport, log);
+    if (dropping) {
+        if (!daemon.sync_now("startup") || transport.apks.size() != 1)
+            return false;
+        packages(false);
+    }
+    transport.apk_fail_errno = EAGAIN;
+    if (daemon.sync_now("packages changed"))
+        return false;
+    std::ofstream(opts.config_override)
+        << R"({"scope":{"test.caller":{"extraAppList":["test.second"]}}})";
+    transport.rule_fail_errno = ENOSPC;
+    if (daemon.sync_now("config changed"))
+        return false;
+    const auto rules = transport.rule_calls;
+    transport.apk_fail_errno = 0;
+    if (daemon.sync_now("retry") || transport.rule_calls != rules ||
+        transport.apks.size() != (dropping ? 0u : 1u))
+        return false;
+    return read_file(opts.status_prop_path).find("sync failed") != std::string::npos;
+}
+
+bool check_apk_replacement_retry(SyncOptions opts, Logger& log, bool change_uid) {
+    opts.state_dir.clear();
+    const auto first = opts.app_root / "replacement-a.apk";
+    const auto second = opts.app_root / "replacement-b.apk";
+    std::ofstream(first) << "apk-a";
+    std::ofstream(second) << "apk-b";
+    const auto packages = [&](const std::filesystem::path& path, unsigned uid) {
+        std::ofstream(opts.packages_xml)
+            << "<packages><package name=\"test.caller\" userId=\"10100\"/>"
+            << "<package name=\"test.target\" userId=\"" << uid << "\" codePath=\"" << path.string()
+            << "\"/></packages>";
+    };
+    packages(first, 10200);
+    std::ofstream(opts.config_override) << "{}";
+    Transport transport;
+    Syncer daemon(opts, transport, log);
+    if (!daemon.sync_now("startup") || transport.apks.size() != 1)
+        return false;
+    const auto old_id = transport.apks.begin()->first;
+    // Ensure the package stamp changes even on coarse-timestamp filesystems.
+    packages(change_uid ? first : second, change_uid ? 10203 : 10200);
+    {
+        std::ofstream file(opts.packages_xml, std::ios::app);
+        file << "\n ";
+    }
+    transport.apk_fail_errno = EAGAIN;
+    if (daemon.sync_now("packages changed"))
+        return false;
+    std::ofstream(opts.config_override)
+        << R"({"scope":{"test.caller":{"extraAppList":["test.target"]}}})";
+    transport.rule_fail_errno = ENOSPC;
+    if (daemon.sync_now("config changed"))
+        return false;
+    const auto rules = transport.rule_calls;
+    transport.apk_fail_errno = 0;
+    if (daemon.sync_now("retry") || transport.rule_calls != rules || transport.apks.size() != 1)
+        return false;
+    const auto& [id, uid] = *transport.apks.begin();
+    return change_uid ? id == old_id && uid == 10203 : id != old_id && uid == 10200;
+}
+
+bool check_apk_retry_timer(SyncOptions opts, Logger& log) {
+    opts.state_dir /= "independent-apk-timer";
+    const auto apk = opts.app_root / "timer.apk";
+    std::ofstream(apk) << "apk";
+    std::ofstream(opts.packages_xml)
+        << "<packages><package name=\"test.caller\" userId=\"10100\" codePath=\"" << apk.string()
+        << "\"/><package name=\"test.target\" userId=\"10200\"/></packages>";
+    std::ofstream(opts.config_override) << "{}";
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::alarm(8);
+        Transport transport;
+        transport.apk_failures_left = 2;
+        transport.reject_config_on_apk_failure = opts.config_override;
+        transport.stop_after_push = true;
+        Syncer daemon(opts, transport, log);
+        const int rc = daemon.run_daemon();
+        ::_exit(rc == 0 && transport.rule_calls == 2 && transport.apks.size() == 1 ? 0 : 1);
+    }
+    int status = 0;
+    return child > 0 && ::waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 0;
+}
+
+bool check_users_retry_recovery(SyncOptions opts, Logger& log) {
+    opts.state_dir.clear();
+    std::ofstream(opts.packages_xml)
+        << R"(<packages><package name="test.caller" userId="10100"/><package name="test.target" userId="10200"/></packages>)";
+    std::ofstream(opts.config_override)
+        << R"({"scope":{"test.caller":{"extraAppList":["test.target"]}}})";
+    Transport transport;
+    transport.rule_fail_errno = ENOSPC;
+    Syncer daemon(opts, transport, log);
+    if (daemon.sync_now("startup") || transport.rule_calls != 1)
+        return false;
+    std::ofstream(opts.packages_xml)
+        << R"(<packages><package name="test.caller" userId="10100"/></packages>)";
+    const auto saved_users = opts.users_dir.string() + ".saved";
+    std::filesystem::rename(opts.users_dir, saved_users);
+    const bool failed = !daemon.sync_now("config/packages changed");
+    std::filesystem::rename(saved_users, opts.users_dir);
+    transport.rule_fail_errno = 0;
+    const bool recovered = daemon.sync_now("retry");
+    std::ofstream(opts.config_override) << "{}";
+    return failed && recovered && transport.rule_calls == 2 && transport.st.package_pairs == 0;
+}
+
+bool check_shared_uid_statistics(SyncOptions opts, Logger& log) {
+    opts.state_dir.clear();
+    std::ofstream(opts.packages_xml)
+        << R"(<packages><package name="test.first" userId="10100"/><package name="test.second" userId="10100"/><package name="test.target" userId="10200"/></packages>)";
+    std::ofstream(opts.config_override)
+        << R"({"scope":{"test.first":{"extraAppList":["test.target"]}}})";
+    Transport transport;
+    Syncer daemon(opts, transport, log);
+    if (!daemon.sync_now("startup") || transport.rule_calls != 1)
+        return false;
+    std::ofstream(opts.config_override)
+        << R"({"scope":{"test.first":{"extraAppList":["test.target"]},"test.second":{"extraAppList":["test.target"]}}})";
+    const bool synced = daemon.sync_now("config/packages changed");
+    const auto description = read_file(opts.status_prop_path);
+    std::ofstream(opts.config_override) << "{}";
+    return synced && transport.rule_calls == 1 &&
+           description.find("2 callers") != std::string::npos;
+}
+
+bool check_input_failure(SyncOptions opts, Logger& log) {
+    opts.state_dir.clear();
+    const std::string initial =
+        R"(<packages><package name="test.input" userId="10101"/></packages>)";
+    const std::string packages =
+        R"(<packages><package name="test.input" userId="10101"/><package name="test.next" userId="10201"/></packages>)";
+    const std::string config = R"({"scope":{"test.input":{"extraAppList":["test.next"]}}})";
+    std::ofstream(opts.packages_xml) << initial;
+    std::ofstream(opts.config_override) << config;
+    Transport transport;
+    Syncer daemon(opts, transport, log);
+    if (!daemon.sync_now("startup") || transport.st.package_pairs != 0)
+        return false;
+    auto generation = transport.st.rules_generation;
+    // The package stamp is consumed before the config error is discovered.
+    std::ofstream(opts.packages_xml) << packages;
+    std::ofstream(opts.config_override) << "{";
+    if (daemon.sync_now("manual") || transport.st.rules_generation != generation ||
+        read_file(opts.status_prop_path).find("[sync failed] config") == std::string::npos)
+        return false;
+    const auto log_before = read_file(opts.log_path);
+    if (daemon.sync_now("retry") || read_file(opts.log_path) != log_before)
+        return false;
+    std::ofstream(opts.config_override) << config;
+    if (!daemon.sync_now("config/packages changed") ||
+        transport.st.rules_generation != generation + 1 || transport.st.package_pairs != 1)
+        return false;
+    generation = transport.st.rules_generation;
+    std::ofstream(opts.packages_xml) << "not xml";
+    if (daemon.sync_now("manual") || transport.st.rules_generation != generation ||
+        read_file(opts.status_prop_path).find("[sync failed] packages") == std::string::npos)
+        return false;
+    std::ofstream(opts.packages_xml) << packages;
+    if (!daemon.sync_now("config/packages changed"))
+        return false;
+    generation = transport.st.rules_generation;
+    const auto alternate = opts.packages_xml.string() + ".saved";
+    std::filesystem::rename(opts.packages_xml, alternate);
+    if (daemon.sync_now("manual") || transport.st.rules_generation != generation)
+        return false;
+    std::filesystem::rename(alternate, opts.packages_xml);
+    const bool recovered =
+        daemon.sync_now("retry") && transport.st.rules_generation == generation + 1;
+    std::ofstream(opts.config_override) << "{}";
+    return recovered;
+}
+
+bool check_manual_result(SyncOptions opts, Logger& log, bool success, bool legacy) {
+    const char* name = success ? "manual-ok" : "manual-failed";
+    if (legacy)
+        name = "manual-legacy";
+    opts.state_dir = opts.state_dir.parent_path() / name;
+    std::filesystem::create_directories(opts.state_dir);
+    const auto lock = opts.state_dir / "sync.lock";
+    std::filesystem::remove(lock);
+    std::ofstream(opts.config_override) << "{}";
+    const pid_t child = ::fork();
+    if (child == 0) {
+        if (legacy) {
+            sigset_t set;
+            sigemptyset(&set);
+            sigaddset(&set, SIGUSR1);
+            sigprocmask(SIG_BLOCK, &set, nullptr);
+            const int fd = ::open(lock.c_str(), O_RDWR | O_CREAT, 0600);
+            if (fd < 0 || ::flock(fd, LOCK_EX) != 0)
+                ::_exit(2);
+            std::ofstream(lock) << ::getpid() << " 0 apks-v1\n";
+            int signal = 0;
+            sigwait(&set, &signal);
+            std::ofstream(lock) << ::getpid() << " 1 apks-v1\n";
+            ::sleep(2);
+            ::_exit(0);
+        }
+        Transport transport;
+        if (!success)
+            transport.error = ENOENT;
+        Syncer daemon(opts, transport, log);
+        ::_exit(daemon.run_daemon());
+    }
+    if (child < 0)
+        return false;
+    const auto prefix = std::to_string(child) + " 0 apks-v1\n";
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (read_file(lock).starts_with(prefix)) {
+            ready = true;
+            break;
+        }
+        ::usleep(20000);
+    }
+    int rc = -1;
+    if (ready) {
+        Transport unused;
+        Syncer once(opts, unused, log);
+        rc = once.run_once();
+    }
+    const auto contents = read_file(lock);
+    ::kill(child, legacy ? SIGKILL : SIGTERM);
+    int status = 0;
+    ::waitpid(child, &status, 0);
+    return ready && rc == (success && !legacy ? 0 : 1) &&
+           (legacy || (contents.find("result-v2 ") != std::string::npos &&
+                       contents.find(success ? " ok\n" : " failed\n") != std::string::npos));
+}
+
+bool check_classic_cache(SyncOptions opts, Logger& log) {
+    opts.state_dir.clear();
+    const auto cache = opts.config_override.parent_path() / "preset_cache_v2.json";
+    std::ofstream(opts.config_override) << "{}";
+    std::ofstream(opts.packages_xml)
+        << R"(<packages><package name="test.caller" userId="10001"/></packages>)";
+    std::ofstream(cache) << "{broken";
+    Transport transport;
+    Syncer daemon(opts, transport, log);
+    const bool classic = daemon.sync_now("startup");
+    std::ofstream(opts.config_override) << R"({"scope":{"test.caller":{"applyPresets":["test"]}}})";
+    const bool oss_rejected = !daemon.sync_now("manual");
+    std::ofstream(cache) << "{}";
+    const bool recovered = daemon.sync_now("manual");
+    std::filesystem::remove(cache);
+    std::ofstream(opts.config_override) << "{}";
+    return classic && oss_rejected && recovered;
+}
+
+bool check_hma_oss_cache_fast_path(SyncOptions opts, Logger& log) {
+    opts.state_dir.clear();
+    const auto cache_v2 = opts.config_override.parent_path() / "preset_cache_v2.json";
+    const auto cache_v1 = opts.config_override.parent_path() / "preset_cache.json";
+    const std::string oss_cfg = R"({"scope":{"test.caller":{"applyPresets":["demo"]}}})";
+    std::ofstream(opts.config_override) << oss_cfg;
+    std::ofstream(cache_v2) << R"({"cache":{"demo":["test.target"]}})";
+    std::ofstream(cache_v1) << R"({"cache":{"demo":["test.legacy"]}})";
+    std::ofstream(opts.packages_xml)
+        << R"(<packages><package name="test.caller" userId="10100"/>)"
+        << R"(<package name="test.target" userId="10200"/>)"
+        << R"(<package name="test.legacy" userId="10201"/></packages>)";
+    Transport transport;
+    Syncer daemon(opts, transport, log);
+    if (!daemon.sync_now("startup") || transport.st.package_pairs != 1 || transport.rule_calls != 1)
+        return false;
+
+    // Overwrite config with invalid JSON of identical size and timestamp.
+    // An unchanged HMA-OSS config + preset cache must short-circuit without reading config.
+    const auto saved_mtime = std::filesystem::last_write_time(opts.config_override);
+    std::ofstream(opts.config_override) << "{" << std::string(oss_cfg.size() - 1u, ' ');
+    std::filesystem::last_write_time(opts.config_override, saved_mtime);
+    std::ofstream(opts.packages_xml) << R"(<packages><package name="test.caller" userId="10100"/>)"
+                                     << R"(<package name="test.target" userId="10200"/>)"
+                                     << R"(<package name="test.legacy" userId="10201"/>)"
+                                     << R"(<package name="test.extra" userId="10202"/></packages>)";
+    const bool short_circuited =
+        daemon.sync_now("config/packages changed") && transport.rule_calls == 1;
+
+    // Restore valid config and corrupt preset_cache_v2.json while preset_cache.json stays valid.
+    // Sync must fail strictly instead of silently falling back to preset_cache.json.
+    std::ofstream(opts.config_override) << oss_cfg;
+    std::ofstream(cache_v2) << "{broken";
+    const bool no_fallback =
+        !daemon.sync_now("manual") &&
+        read_file(opts.status_prop_path).find("preset cache") != std::string::npos;
+
+    // Repair preset_cache_v2.json with a new payload and confirm single-pass parsing picks it up.
+    std::ofstream(cache_v2) << R"({"cache":{"demo":["test.target","test.extra"]}})";
+    const bool updated = daemon.sync_now("manual") && transport.st.package_pairs == 2;
+    std::filesystem::remove(cache_v2);
+    std::filesystem::remove(cache_v1);
+    std::ofstream(opts.config_override) << "{}";
+    return short_circuited && no_fallback && updated;
+}
+
+bool check_boot_temporary_owner(SyncOptions opts, Logger& log, int stale_pid = 0) {
+    opts.state_dir = opts.state_dir.parent_path() / ("boot-temporary-" + std::to_string(stale_pid));
+    opts.start_mode = SyncOptions::StartMode::Boot;
+    opts.quiet = true;
+    opts.handoff_timeout = std::chrono::seconds{2};
+    std::filesystem::create_directories(opts.state_dir);
+    const auto lock = opts.state_dir / "sync.lock";
+    const int owner = ::open(lock.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (owner < 0 || ::flock(owner, LOCK_EX) != 0)
+        return false;
+    const auto apk = opts.app_root / "boot.apk";
+    std::ofstream(apk) << "apk";
+    std::ofstream(opts.packages_xml)
+        << "<packages><package name=\"test.boot\" userId=\"10100\" codePath=\"" << apk.string()
+        << "\"/></packages>";
+    std::ofstream(opts.config_override) << "{}";
+    const pid_t child = ::fork();
+    if (child == 0) {
+        if (stale_pid) {
+            const pid_t old_pid = stale_pid == 1 ? ::getppid() : ::getpid();
+            std::ofstream(lock) << old_pid << " 42 apks-v1\nresult-v2 - pending\n"
+                                << "daemon-v1 00000000-0000-0000-0000-000000000000 1\n";
+        }
+        ::close(owner);
+        Transport transport;
+        transport.stop_after_push = true;
+        Syncer daemon(opts, transport, log);
+        ::_exit(daemon.run_daemon());
+    }
+    ::usleep(150000);
+    int status = 0;
+    const bool waiting = child > 0 && ::waitpid(child, &status, WNOHANG) == 0;
+    ::close(owner);
+    if (waiting)
+        ::waitpid(child, &status, 0);
+    return waiting && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+           read_file(lock).starts_with(std::to_string(child) + " 0 apks-v1\n");
+}
+
+bool check_boot_existing_daemon(SyncOptions opts, Logger& log) {
+    opts.state_dir = opts.state_dir.parent_path() / "boot-existing";
+    opts.quiet = true;
+    opts.handoff_timeout = std::chrono::milliseconds{300};
+    std::filesystem::create_directories(opts.state_dir);
+    std::ofstream(opts.config_override) << "{}";
+    const auto lock = opts.state_dir / "sync.lock";
+    const pid_t server = ::fork();
+    if (server == 0) {
+        Transport transport;
+        Syncer daemon(opts, transport, log);
+        ::_exit(daemon.run_daemon());
+    }
+    if (server < 0)
+        return false;
+    bool published = false;
+    for (int i = 0; i < 100; ++i) {
+        const auto contents = read_file(lock);
+        published = contents.starts_with(std::to_string(server) + " ") &&
+                    contents.find("\ndaemon-v1 ") != std::string::npos;
+        if (published)
+            break;
+        ::usleep(20000);
+    }
+    opts.start_mode = SyncOptions::StartMode::Boot;
+    Transport transport;
+    Syncer duplicate(opts, transport, log);
+    const int result = duplicate.run_daemon();
+    ::kill(server, SIGTERM);
+    int status = 0;
+    ::waitpid(server, &status, 0);
+    return published && result == 0 && transport.rule_calls == 0 && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 0;
+}
+
+bool check_manual_stale_identity(SyncOptions opts, Logger& log) {
+    opts.state_dir = opts.state_dir.parent_path() / "manual-stale-identity";
+    std::filesystem::create_directories(opts.state_dir);
+    const auto lock = opts.state_dir / "sync.lock";
+    int ready[2];
+    if (::pipe(ready))
+        return false;
+    const pid_t owner = ::fork();
+    if (owner == 0) {
+        ::close(ready[0]);
+        sigset_t signals;
+        ::sigemptyset(&signals);
+        ::sigaddset(&signals, SIGUSR1);
+        ::sigprocmask(SIG_BLOCK, &signals, nullptr);
+        const int fd = ::open(lock.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+        if (fd < 0 || ::flock(fd, LOCK_EX) != 0)
+            ::_exit(90);
+        std::ofstream(lock) << ::getpid() << " 9 apks-v1\nresult-v2 - pending\n"
+                            << "daemon-v1 00000000-0000-0000-0000-000000000000 1\n";
+        const char token = 'r';
+        if (::write(ready[1], &token, 1) != 1)
+            ::_exit(91);
+        int signal = 0;
+        ::sigwait(&signals, &signal);
+        ::_exit(signal == SIGUSR1 ? 42 : 92);
+    }
+    ::close(ready[1]);
+    char token = 0;
+    const bool published = owner > 0 && ::read(ready[0], &token, 1) == 1;
+    ::close(ready[0]);
+    Transport transport;
+    Syncer once(opts, transport, log);
+    const int result = published ? once.run_once() : 0;
+    int status = 0;
+    const bool alive = owner > 0 && ::waitpid(owner, &status, WNOHANG) == 0;
+    if (alive) {
+        ::kill(owner, SIGTERM);
+        ::waitpid(owner, &status, 0);
+    }
+    return published && result == 1 && alive && transport.rule_calls == 0;
+}
+
+bool check_manual_overlap(SyncOptions opts, Logger& log, bool timeout_first) {
+    opts.state_dir = opts.state_dir.parent_path() /
+                     (timeout_first ? "manual-timeout-overlap" : "manual-overlap");
+    std::filesystem::create_directories(opts.state_dir);
+    const auto lock = opts.state_dir / "sync.lock";
+    std::ofstream(opts.config_override) << "{}";
+    std::ofstream(opts.packages_xml)
+        << R"(<packages><package name="test.caller" userId="10001"/></packages>)";
+    int ready[2], release[2];
+    if (::pipe(ready) || ::pipe(release))
+        return false;
+    const pid_t server = ::fork();
+    if (server == 0) {
+        ::close(ready[0]);
+        ::close(release[1]);
+        Transport transport;
+        transport.pause_manual = true;
+        transport.delay_repeat_refresh = true;
+        transport.manual_ready_fd = ready[1];
+        transport.manual_release_fd = release[0];
+        Syncer daemon(opts, transport, log);
+        ::_exit(daemon.run_daemon());
+    }
+    ::close(ready[1]);
+    ::close(release[0]);
+    if (server < 0)
+        return false;
+    for (int i = 0; i < 100 && !read_file(lock).starts_with(std::to_string(server) + " "); ++i)
+        ::usleep(20000);
+    const auto request = [&](std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
+        const pid_t child = ::fork();
+        if (child == 0) {
+            ::close(ready[0]);
+            ::close(release[1]);
+            SyncOptions once_opts = opts;
+            if (timeout)
+                once_opts.manual_timeout = *timeout;
+            Transport transport;
+            Syncer once(once_opts, transport, log);
+            ::_exit(once.run_once());
+        }
+        return child;
+    };
+    const pid_t first =
+        request(timeout_first ? std::optional{std::chrono::milliseconds{200}} : std::nullopt);
+    char token = 0;
+    const bool blocked = ::read(ready[0], &token, 1) == 1;
+    const auto first_request = read_file(opts.state_dir / "manual.request");
+    int first_status = 0, second_status = 0, server_status = 0;
+    if (timeout_first)
+        ::waitpid(first, &first_status, 0);
+    // First request already read valid config. Only the second must reject this.
+    std::ofstream(opts.config_override) << "{broken";
+    const pid_t second = request();
+    ::usleep(150000);
+    // Multiple wakeups are allowed to coalesce while the first request runs.
+    ::kill(server, SIGUSR1);
+    ::kill(server, SIGUSR1);
+    token = 'g';
+    const bool released = ::write(release[1], &token, 1) == 1;
+    if (!timeout_first)
+        ::waitpid(first, &first_status, 0);
+    ::waitpid(second, &second_status, 0);
+    const auto second_request = read_file(opts.state_dir / "manual.request");
+    const auto completed = read_file(lock);
+    const auto id_start = second_request.rfind(' ');
+    const bool matching_result =
+        id_start != std::string::npos &&
+        completed.find("result-v2 " + second_request.substr(id_start + 1, 32) + " failed\n") !=
+            std::string::npos;
+    ::kill(server, SIGTERM);
+    ::waitpid(server, &server_status, 0);
+    ::close(ready[0]);
+    ::close(release[1]);
+    std::ofstream(opts.config_override) << "{}";
+    return blocked && released && first_request != second_request && matching_result &&
+           completed.starts_with(std::to_string(server) + " 2 apks-v1\n") &&
+           WIFEXITED(first_status) && WEXITSTATUS(first_status) == (timeout_first ? 1 : 0) &&
+           WIFEXITED(second_status) && WEXITSTATUS(second_status) == 1;
 }
 
 enum class Handoff { Direct, Interleaved, LateMarker };
@@ -483,7 +1117,7 @@ bool check_unconfirmed_add(SyncOptions opts, Logger& log) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2)
+    if (argc != 2 || argv[1][0] == '\0' || !std::filesystem::path(argv[1]).is_absolute())
         return 2;
     const std::filesystem::path root(argv[1]);
     SyncOptions opts;
@@ -509,8 +1143,46 @@ int main(int argc, char** argv) {
         std::printf("%s %s\n", ok ? "PASS" : "FAIL", message);
         passed = passed && ok;
     };
+    report(check_classic_cache(opts, log), "classic HMA ignores unrelated malformed preset cache");
+    report(check_hma_oss_cache_fast_path(opts, log),
+           "HMA-OSS short-circuits unchanged config/cache and rejects corrupt v2 cache strictly");
+    report(check_boot_temporary_owner(opts, log),
+           "boot daemon waits for an unmarked temporary lock owner");
+    report(check_boot_temporary_owner(opts, log, 1),
+           "boot rejects a stale PID reused by the temporary lock owner");
+    report(check_boot_temporary_owner(opts, log, 2),
+           "boot rejects a stale PID reused by its own launcher");
+    report(check_boot_existing_daemon(opts, log),
+           "boot recognizes a daemon with current kernel and process identity");
+    report(check_users_retry_recovery(opts, log),
+           "user input recovery re-evaluates changed packages after capacity rejection");
+    report(check_apk_retry_with_rejected_rules(opts, log, false),
+           "pending APK ADD retries while rejected rules remain paused");
+    report(check_apk_retry_with_rejected_rules(opts, log, true),
+           "pending APK DEL retries while rejected rules remain paused");
+    report(check_apk_retry_timer(opts, log),
+           "daemon timer completes pending APK work while rule retries are paused");
+    report(check_apk_replacement_retry(opts, log, false),
+           "APK replacement retains its ADD after DEL fails and new rules are rejected");
+    report(check_apk_replacement_retry(opts, log, true),
+           "APK UID replacement retains its ADD after DEL fails and new rules are rejected");
+    report(check_shared_uid_statistics(opts, log),
+           "shared UID caller statistics refresh without a redundant rules upload");
+    report(check_manual_stale_identity(opts, log),
+           "manual forwarding does not signal a process with stale daemon identity");
+    report(check_manual_overlap(opts, log, false),
+           "overlapping manual requests cannot share an earlier success");
+    report(check_manual_overlap(opts, log, true),
+           "timed-out manual completion cannot satisfy the next request");
     report(check_status(opts, log),
            "status tracks connection errors and suppresses duplicate warnings");
+    report(check_rules_retry(opts, log),
+           "rules retry after changes, pause on capacity, recover and reconcile lost ACK");
+    report(check_input_failure(opts, log),
+           "malformed or missing inputs cannot report cached success");
+    report(check_manual_result(opts, log, true, false), "manual result confirms actual success");
+    report(check_manual_result(opts, log, false, false), "manual result propagates daemon failure");
+    report(check_manual_result(opts, log, true, true), "legacy sequence alone is unconfirmed");
     report(check_handoff(opts, log, Handoff::Direct),
            "daemon handoff reconciles removed APKs and changed UIDs");
     report(check_handoff(opts, log, Handoff::Interleaved),

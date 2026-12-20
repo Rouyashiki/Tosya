@@ -23,6 +23,7 @@ struct policy {
 extern struct policy g_policy_empty;
 
 void policy_publish(struct policy *np);
+u32 policy_lookup_snapshot(const struct policy *p, uid_t caller, uid_t target);
 void policy_build_free(void);
 
 /*

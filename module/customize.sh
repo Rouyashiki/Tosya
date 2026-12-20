@@ -154,7 +154,6 @@ fi
 # KernelSU can still fall back to a reboot after customize.sh returns. Keep
 # the live daemon running and preserve its flock across the directory swap.
 prepare_sync_update() {
-  _live=/data/adb/modules/tosya
   _lock="$_live/state/sync.lock"
   [ "${KSU_HAS_HOT_INSTALL:-}" = true ] || return 1
   # Test the callback's exact flock operation on an uncontended staged file.
@@ -188,32 +187,27 @@ if [ -x "$MODPATH/bin/tosya-sync" ]; then
   "$MODPATH/bin/tosya-sync" ping >/dev/null 2>&1 || _ping_rc=$?
 fi
 
-# After an interrupted swap the live executable may differ from the lock
-# holder. Preserve the original handoff even if the new ping failed.
-if [ "$_mgr" = "KernelSU" ] && [ -e /data/adb/modules/tosya/state/previous-sync ]; then
-  ui_print "! Previous sync update is still pending. Please REBOOT to apply this update."
-elif [ "$_ping_rc" -eq 0 ]; then
-  if [ "$_mgr" = "KernelSU" ] && [ -f "$MODPATH/ko/tosya.ko" ] && \
-     [ -f "/data/adb/modules/tosya/ko/tosya.ko" ] && \
-     cmp -s "$MODPATH/ko/tosya.ko" "/data/adb/modules/tosya/ko/tosya.ko"; then
-    if prepare_sync_update; then
-      MODULE_HOT_INSTALL_REQUEST=true
-      MODULE_HOT_RUN_SCRIPT=start-sync.sh
-      ui_print "- Kernel tosya.ko unchanged; requesting a hot update of the sync daemon."
-    else
-      ui_print "! Hot update unavailable. Please REBOOT to use the new sync daemon."
-    fi
-  else
-    ui_print "! Existing tosya kernel module is active in RAM."
-    ui_print "! Please REBOOT once so the newly flashed tosya.ko replaces it."
+_live=/data/adb/modules/tosya
+if [ -f "$_live/ko/tosya.ko" ] || [ "$_ping_rc" -eq 0 ] || [ "$_ping_rc" -eq 3 ]; then
+  # The manager can activate a staged directory without restarting the kernel.
+  if ! cat /proc/sys/kernel/random/boot_id > "$MODPATH/state/boot-id" || [ ! -s "$MODPATH/state/boot-id" ]; then
+    abort "! Cannot record kernel boot ID"
   fi
-elif [ "$_ping_rc" -eq 3 ]; then
-  ui_print "! Older tosya kernel module is active in RAM (ABI mismatch)."
-  ui_print "! Please REBOOT once so the newly flashed tosya.ko replaces it."
-elif [ "$_mgr" = "KernelSU" ]; then
+  if [ "$_mgr" = KernelSU ] && [ "$_ping_rc" -eq 0 ] &&
+     [ ! -e "$_live/state/previous-sync" ] && [ ! -e "$_live/state/previous-sync.pending" ] &&
+     cmp -s "$MODPATH/ko/tosya.ko" "$_live/ko/tosya.ko" && prepare_sync_update; then
+    MODULE_HOT_INSTALL_REQUEST=true
+    MODULE_HOT_RUN_SCRIPT=start-sync.sh
+    ui_print "- Kernel tosya.ko unchanged; requesting a hot update of the sync daemon."
+  else
+    MODULE_HOT_INSTALL_REQUEST=false
+    echo unavailable > "$MODPATH/state/previous-sync.pending" || abort "! Cannot defer update"
+    ui_print "! Kernel module changed or sync handoff unavailable. A full reboot is required."
+  fi
+elif [ "$_mgr" = KernelSU ] && [ "${KSU_HAS_HOT_INSTALL:-}" = true ]; then
   MODULE_HOT_INSTALL_REQUEST=true
-  ui_print "- Reboot to auto-load at post-fs-data (protected by 1-boot crash guard),"
-  ui_print "  or tap [Action] to load and sync immediately."
+  MODULE_HOT_RUN_SCRIPT=first-install.sh
+  ui_print "- Requesting a first hot install to load Tosya and start sync immediately."
 else
-  ui_print "- Reboot to auto-load via $_loader_name at post-fs-data (protected by 1-boot crash guard)."
+  ui_print "- Reboot to load Tosya and start sync."
 fi

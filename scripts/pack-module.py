@@ -178,8 +178,11 @@ def main() -> None:
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     scripts = [
         "customize.sh",
+        "first-install.sh",
         "load.sh",
         "post-fs-data.sh",
+        "late-load.sh",
+        "emulated-soft-reboot.sh",
         "boot-completed.sh",
         "service.sh",
         "start-sync.sh",

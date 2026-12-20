@@ -37,7 +37,7 @@
 #include "dir_internal.h"
 
 #define DIR_PATH_MAX 160
-#define DIR_SCAN_MAX 64
+#define DIR_SCAN_MAX 300
 
 static DEFINE_MUTEX(g_dir_refresh_lock);
 /* Per-boot 128-bit random seed for directory masks and bucket fingerprints. */
@@ -48,7 +48,7 @@ void tosya_dir_key_get(u32 out[4])
 	memcpy(out, g_dir_key, sizeof(g_dir_key));
 }
 
-static int dir_register_path(const char *path)
+static int dir_register_path(const char *path, u32 scope)
 {
 	struct inode *inode;
 	struct path p;
@@ -64,7 +64,7 @@ static int dir_register_path(const char *path)
 	}
 	down_write(&g_dir_sem);
 	mutex_lock(&g_dir_lock);
-	rc = dir_guard_add_inode(inode, p.dentry);
+	rc = dir_guard_add_inode_scoped(inode, p.dentry, scope);
 	if (rc != 0)
 		pr_info("tosya: parent %s not protected: %d\n", path, rc);
 	mutex_unlock(&g_dir_lock);
@@ -77,6 +77,7 @@ struct dir_scan {
 	struct dir_context ctx;
 	char name[DIR_SCAN_MAX][12];
 	u32 n;
+	int error;
 };
 
 /*
@@ -101,11 +102,15 @@ static dir_scan_ret dir_scan_actor(struct dir_context *ctx, const char *name,
 	(void)pos;
 	(void)ino;
 	(void)type;
-	if (len <= 0 || len > 8 || s->n >= DIR_SCAN_MAX)
+	if (len <= 0 || len > 8)
 		return DIR_SCAN_MORE;
 	for (i = 0; i < len; i++)
 		if (name[i] < '0' || name[i] > '9')
 			return DIR_SCAN_MORE;
+	if (s->n >= DIR_SCAN_MAX) {
+		s->error = -E2BIG;
+		return DIR_SCAN_MORE;
+	}
 	memcpy(s->name[s->n], name, len);
 	s->name[s->n][len] = '\0';
 	s->n++;
@@ -116,25 +121,124 @@ static dir_scan_ret dir_scan_actor(struct dir_context *ctx, const char *name,
  * Every numeric entry under root is a user id, and the directory named after it is
  * what gets registered.
  */
-static void dir_scan_users(const char *root)
+static int dir_collect_path(const char *name, struct dir_parent *parents,
+			    u32 *n, u32 cap, u32 scope)
 {
-	struct dir_scan s;
+	struct path path;
+	struct inode *inode;
+	u32 i;
+	int rc = kern_path(name, LOOKUP_FOLLOW, &path);
+	if (rc) {
+		if (rc == -ENOMEM)
+			return rc;
+		if (rc != -ENOENT)
+			pr_info_ratelimited("tosya: skipping %s: %d\n", name,
+					    rc);
+		return 0;
+	}
+	inode = d_backing_inode(path.dentry);
+	if (!inode || !S_ISDIR(inode->i_mode)) {
+		path_put(&path);
+		pr_info_ratelimited("tosya: skipping non-directory %s\n", name);
+		return 0;
+	}
+	for (i = 0; i < *n; i++)
+		if (parents[i].inode == inode) {
+			path_put(&path);
+			if (scope == DIR_SCOPE_ALL)
+				parents[i].scope = DIR_SCOPE_ALL;
+			return 0;
+		}
+	if (*n >= cap) {
+		path_put(&path);
+		pr_warn_once("tosya: parent list full; skipping extra paths\n");
+		return 0;
+	}
+	parents[*n].path = path;
+	parents[*n].inode = inode;
+	parents[*n].dentry = path.dentry;
+	parents[*n].scope = scope;
+	(*n)++;
+	return 0;
+}
+
+static int dir_scan_users(const char *root, struct dir_parent *parents, u32 *n,
+			  u32 cap, u32 scope)
+{
+	struct dir_scan *s;
 	struct file *f;
 	char path[DIR_PATH_MAX];
 	u32 i;
+	int rc;
 
-	memset(&s, 0, sizeof(s));
-	s.ctx.actor = dir_scan_actor;
 	f = filp_open(root, O_RDONLY | O_DIRECTORY, 0);
 	if (IS_ERR(f))
-		return;
-	iterate_dir(f, &s.ctx);
-	filp_close(f, NULL);
-
-	for (i = 0; i < s.n; i++) {
-		snprintf(path, sizeof(path), "%s/%s", root, s.name[i]);
-		dir_register_path(path);
+		return PTR_ERR(f) == -ENOMEM ? -ENOMEM : 0;
+	s = kvzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s) {
+		filp_close(f, NULL);
+		return -ENOMEM;
 	}
+	s->ctx.actor = dir_scan_actor;
+	rc = iterate_dir(f, &s->ctx);
+	filp_close(f, NULL);
+	if (rc) {
+		kvfree(s);
+		return rc == -ENOMEM ? -ENOMEM : 0;
+	}
+	if (s->error == -E2BIG)
+		pr_warn_once(
+			"tosya: %s has more than %u numeric user directories; extra entries skipped\n",
+			root, DIR_SCAN_MAX);
+
+	for (i = 0; i < s->n; i++) {
+		snprintf(path, sizeof(path), "%s/%s", root, s->name[i]);
+		if (parents) {
+			rc = dir_collect_path(path, parents, n, cap, scope);
+			if (rc == -ENOMEM) {
+				kvfree(s);
+				return rc;
+			}
+		} else {
+			(void)dir_register_path(path, scope);
+		}
+	}
+	kvfree(s);
+	return 0;
+}
+
+int tosya_dir_collect_parents(struct dir_parent **parents, u32 *nparents)
+{
+	const u32 cap = 2u * DIR_SCAN_MAX + 2u;
+	struct dir_parent *found;
+	u32 n = 0, i;
+	int rc;
+	*parents = NULL;
+	*nparents = 0;
+	if (!tosya_dir_evict_ready())
+		return 0;
+	found = kvzalloc(cap * sizeof(*found), GFP_KERNEL);
+	if (!found)
+		return -ENOMEM;
+	rc = dir_scan_users("/data/user", found, &n, cap, DIR_SCOPE_PACKAGE);
+	if (!rc)
+		rc = dir_scan_users("/data/user_de", found, &n, cap,
+				    DIR_SCOPE_PACKAGE);
+	if (!rc)
+		rc = dir_collect_path("/sys/fs/cgroup/apps", found, &n, cap,
+				      DIR_SCOPE_ALL);
+	if (!rc)
+		rc = dir_collect_path("/sys/fs/cgroup/system", found, &n, cap,
+				      DIR_SCOPE_ALL);
+	if (rc) {
+		for (i = 0; i < n; i++)
+			path_put(&found[i].path);
+		kvfree(found);
+		return rc;
+	}
+	*parents = found;
+	*nparents = n;
+	return 0;
 }
 
 /*
@@ -152,15 +256,15 @@ void tosya_dir_refresh(void)
 		return;
 	}
 	mutex_lock(&g_dir_refresh_lock);
-	dir_scan_users("/data/user");
-	dir_scan_users("/data/user_de");
+	dir_scan_users("/data/user", NULL, NULL, 0, DIR_SCOPE_PACKAGE);
+	dir_scan_users("/data/user_de", NULL, NULL, 0, DIR_SCOPE_PACKAGE);
 	/*
 	 * The cgroup trees a running package is listed under. The entries there are uid_<n>, and the name
 	 * is what leaks -- an app zygote reaches them with search only. Registering the directory makes the
 	 * same name set answer them, and the index is the parent's, so the kernel's own hash is compared.
 	 */
-	dir_register_path("/sys/fs/cgroup/apps");
-	dir_register_path("/sys/fs/cgroup/system");
+	dir_register_path("/sys/fs/cgroup/apps", DIR_SCOPE_ALL);
+	dir_register_path("/sys/fs/cgroup/system", DIR_SCOPE_ALL);
 	mutex_unlock(&g_dir_refresh_lock);
 	tosya_status_set_hidden(dir_name_count(), dir_guard_count());
 	pr_info("tosya: %u directory(ies) protected, %u hidden name(s)\n",
@@ -188,7 +292,10 @@ int tosya_dir_name_add(u32 caller, const u8 *name, u32 len)
 	rc = dir_caller_app_of(caller, &app);
 	if (rc != 0)
 		return rc;
-	return dir_stage_add(app, name, len);
+	rc = dir_stage_add_kind(app, name, len, true);
+	if (rc == 0 && g_dir_stage_n > 65536u)
+		return -E2BIG;
+	return rc;
 }
 
 /* "uid_<decimal>": the name a cgroup gives the directory of one uid. */
@@ -210,73 +317,54 @@ static u32 dir_uid_name(u32 uid, u8 *out)
 	return 4u + n;
 }
 
-/* Stage the names a hidden uid owns outside the data trees, from the pairs the policy carried. */
-static void dir_stage_uid_names(void)
+int tosya_dir_rules_prepare(const u32 *pairs, u32 npairs,
+			    struct dir_transaction **out)
 {
-	u32 i;
-
-	for (i = 0; i + 1u < g_uid_pairs_n; i += 2u) {
+	const u32 package_names = g_dir_stage_unique;
+	const u32 package_pairs = g_dir_stage_n;
+	u32 i, derived;
+	struct dir_parent *parents;
+	u32 nparents;
+	int rc;
+	*out = NULL;
+	if (npairs > 65536u || (npairs && pairs == NULL)) {
+		dir_stage_reset();
+		return -E2BIG;
+	}
+	for (i = 0; i < npairs; i++) {
 		u8 name[16];
 		u32 app, len;
-
-		if (dir_caller_app_of(g_uid_pairs[i], &app) != 0)
-			continue;
-		len = dir_uid_name(g_uid_pairs[i + 1u], name);
-		(void)dir_stage_add(app, name, len);
+		rc = dir_caller_app_of(pairs[2u * i], &app);
+		if (rc)
+			goto fail;
+		len = dir_uid_name(pairs[2u * i + 1u], name);
+		rc = dir_stage_add_kind(app, name, len, false);
+		if (rc)
+			goto fail;
 	}
-}
-
-/**
- * tosya_dir_uid_pairs - keep the pairs the policy stream carried.
- * @pairs: caller uid and target uid, two words per pair
- * @words: how many words
- */
-void tosya_dir_uid_pairs(const u32 *pairs, u32 words)
-{
-	u32 *copy = NULL;
-
-	if (pairs != NULL && words != 0u) {
-		copy = kvzalloc((size_t)words * sizeof(u32), GFP_KERNEL);
-		if (copy == NULL)
-			return;
-		memcpy(copy, pairs, (size_t)words * sizeof(u32));
-	}
-	kvfree(g_uid_pairs);
-	g_uid_pairs = copy;
-	g_uid_pairs_n = copy != NULL ? words : 0u;
-}
-
-int tosya_dir_names_apply(void)
-{
-	int rc;
-
-	tosya_dir_refresh();
-	// Mark where stream records end so policy updates can re-append uid_<n> names.
-	g_dir_stage_stream_n = g_dir_stage_n;
-	g_dir_stage_stream_names_n = g_dir_stage_names_n;
-	dir_stage_uid_names();
-	rc = dir_names_apply();
-	g_dir_stage_published = rc == 0;
+	derived = g_dir_stage_n - package_pairs;
+	rc = tosya_dir_collect_parents(&parents, &nparents);
+	if (rc)
+		goto fail;
+	rc = dir_names_prepare_parents(out, parents, nparents);
+	if (rc)
+		goto fail;
+	dir_rules_set_source_counts(*out, package_names, package_pairs,
+				    derived);
+	return 0;
+fail:
+	dir_stage_reset();
 	return rc;
 }
 
-/* Rebuild the published set from the last names stream plus current policy uid pairs. */
-int tosya_dir_names_reapply(void)
+u32 tosya_dir_staged_pairs(void)
 {
-	int rc;
+	return g_dir_stage_n;
+}
 
-	if (!g_dir_stage_published)
-		return 0;
-	g_dir_stage_n = g_dir_stage_stream_n;
-	g_dir_stage_names_n = g_dir_stage_stream_names_n;
-	tosya_dir_refresh();
-	dir_stage_uid_names();
-	rc = dir_names_apply();
-	g_dir_stage_published = rc == 0;
-	if (rc == 0 && TOSYA_DEBUG_ON())
-		pr_info("tosya: names laid out again for %u pair(s)\n",
-			g_uid_pairs_n / 2u);
-	return rc;
+u32 tosya_dir_staged_names(void)
+{
+	return g_dir_stage_unique;
 }
 
 u32 tosya_dir_name_count(void)

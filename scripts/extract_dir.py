@@ -57,6 +57,13 @@ def main() -> int:
     out = root / "build" / "dir_block.inc"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(body)
+    hook = (root / "src/dir_hook.c").read_text()
+    lifecycle = hook[hook.index("void tosya_dir_names_reset("):
+                     hook.index("u32 tosya_dir_name_count(")]
+    header = (root / "src/include/tosya.h").read_text()
+    validator = header[header.index("static inline bool tosya_package_name_ok"):
+                       header.index("#define POLICY_MAX_PAIRS")]
+    (root / "build/dir_rules_block.inc").write_text(validator + lifecycle)
     print(f"extract_dir: {len(body.splitlines())} lines -> "
           f"{out.relative_to(root)}")
     return 0

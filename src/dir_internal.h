@@ -2,6 +2,10 @@
 #ifndef TOSYA_DIR_INTERNAL_H
 #define TOSYA_DIR_INTERNAL_H
 
+#ifdef __KERNEL__
+#include <linux/path.h>
+#endif
+
 /* TOSYA_DIR_BEGIN: lifted by scripts/extract_dir.py */
 #define DIR_ALIGN(p) ((u8 *)(((unsigned long)(p) + 7ul) & ~7ul))
 
@@ -28,24 +32,42 @@ struct dir_ent {
 
 #define DIR_HIT_NONE 0xffffffffu
 
+enum dir_scope {
+	DIR_SCOPE_ALL = 0,
+	DIR_SCOPE_PACKAGE = 1,
+};
+
+struct dir_group_view {
+	u32 ngpairs;
+	u16 wild_group;
+	u16 ngroups;
+	u16 *group_map; // [TOSYA_APP_SPAN] shared across parent dir_index instances
+	u32 *gpairs; // [ngpairs] deduplicated DIR_PAIR_MAKE(group_id, ent + 1)
+	u64 caller_bm[(TOSYA_APP_SPAN + 63u) / 64u];
+};
+
 /* Immutable published name set; released via RCU once replaced. */
 struct dir_names {
 	u64 key0;
 	u64 key1;
 	u32 nent;
 	u32 pair_bits;
+	u32 pkg_pair_bits;
 	u32 arena_bytes;
 	u32 key_words[4];
 	u32 ngpairs;
 	u16 wild_group;
 	u16 ngroups;
+	bool has_derived;
 	struct dir_ent *ent; // [nent]
 	u32 *pair; // [1 << pair_bits], DIR_PAIR_MAKE(app, ent + 1), 0 = empty
+	u32 *pkg_pair; // [1 << pkg_pair_bits] when has_derived is true
 	u8 *arena; // name bytes + zeroed TOSYA_NAME_MAX tail
 	u16 *group_map; // [TOSYA_APP_SPAN] shared across all parent dir_index instances
 	u32 *gpairs; // [ngpairs] deduplicated DIR_PAIR_MAKE(group_id, ent + 1)
 	u64 caller_bm[(TOSYA_APP_SPAN + 63u) /
 		      64u]; // 1.25KB bitmap for single-group fast path
+	struct dir_group_view pkg;
 	struct rcu_head rcu;
 };
 
@@ -118,13 +140,29 @@ struct dir_guard {
 	u64 ino;
 	dev_t dev;
 	u32 state; // enum dir_guard_state
+	u32 scope; // enum dir_scope
+};
+
+/* Paths are pinned only while preparing/publishing one rule transaction. */
+struct dir_parent {
+	struct inode *inode;
+	struct dentry *dentry;
+	u32 scope;
+#ifdef __KERNEL__
+	struct path path;
+#endif
 };
 
 // One record waiting for the end of its stream.
 struct dir_stage {
 	u32 app;
-	u32 len;
+	u32 name_id;
+	u8 is_pkg;
+};
+
+struct dir_stage_name {
 	u64 hash;
+	u32 len;
 	u32 off;
 };
 
@@ -133,6 +171,7 @@ struct dir_mask_blob {
 	u64 key1;
 	u64 hash; // full 64-bit dir_hash(orig_name, len)
 	u64 last_gen;
+	u64 created_gen;
 	u32 len;
 	u32 live;
 	u8 *bytes; // [len + 1] NUL-terminated mask, followed by [len] orig_name
@@ -149,15 +188,11 @@ extern bool g_dir_pinned;
 extern struct mutex g_dir_lock;
 extern struct rw_semaphore g_dir_sem;
 #endif
-extern u32 *g_uid_pairs;
-extern u32 g_uid_pairs_n;
 extern struct dir_stage *g_dir_stage;
 extern u32 g_dir_stage_n, g_dir_stage_cap;
 extern u8 *g_dir_stage_names;
 extern u32 g_dir_stage_names_n, g_dir_stage_names_cap;
-extern u32 g_dir_stage_stream_n;
-extern u32 g_dir_stage_stream_names_n;
-extern bool g_dir_stage_published;
+extern u32 g_dir_stage_unique;
 
 extern struct dir_mask_blob *g_mask_tab;
 extern u32 g_mask_tab_slots;
@@ -397,14 +432,36 @@ static inline u32 dir_index_hidden(const struct dir_index *ix, u32 app,
 #endif
 
 void dir_index_free(struct dir_index *ix);
-bool dir_names_group_build(struct dir_names *set);
+int dir_names_group_build(struct dir_names *set);
+struct dir_index *dir_index_build_scoped(const struct dir_names *set,
+					 const struct dentry *parent, u32 scope,
+					 u32 budget, int *error);
+struct dir_index *dir_index_build_budget(const struct dir_names *set,
+					 const struct dentry *parent,
+					 u32 budget, int *error);
+struct dir_index *dir_index_build_for(const struct dir_names *set,
+				      const struct dentry *parent, u32 scope,
+				      const struct dir_guard *replace);
 struct dir_index *dir_index_build(const struct dir_names *set,
-				  const struct dentry *parent);
+				  const struct dentry *parent,
+				  const struct dir_guard *replace);
 
+int dir_guard_add_inode_scoped(struct inode *inode, struct dentry *dentry,
+			       u32 scope);
 int dir_guard_add_inode(struct inode *inode, struct dentry *dentry);
 void dir_rebuild_pending(void);
 void dir_stage_reset(void);
+int dir_stage_add_kind(u32 app, const u8 *name, u32 len, bool is_pkg);
 int dir_stage_add(u32 app, const u8 *name, u32 len);
+struct dir_transaction;
+int dir_names_prepare(struct dir_transaction **out);
+int dir_names_prepare_parents(struct dir_transaction **out,
+			      struct dir_parent *parents, u32 nparents);
+int tosya_dir_collect_parents(struct dir_parent **parents, u32 *nparents);
+void dir_rules_set_source_counts(struct dir_transaction *tx, u32 names,
+				 u32 packages, u32 uids);
+void tosya_dir_rules_commit(struct dir_transaction *tx);
+void tosya_dir_rules_abort(struct dir_transaction *tx);
 int dir_names_apply(void);
 void dir_guard_remove_all(void);
 u32 dir_name_count(void);

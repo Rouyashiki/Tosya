@@ -1,41 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * netlink.c - privileged Generic Netlink v10 BEGIN/BATCH/END streams (include/kaux.h).
- * One netlink port owns the stream until END or a five-second idle timeout.
- * Policy pairs and hidden names are staged and atomically replaced at END.
- * APK records apply incrementally and rebuild the cuckoo index at END.
- */
-
+/* Generic Netlink v11. RULES candidates are private until END succeeds. */
 #include "tosya.h"
 #include <linux/kernel.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/slab.h>
-#include <linux/version.h> /* LINUX_VERSION_CODE for the resv_start_op guard */
+#include <linux/version.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
 #include <net/genetlink.h>
-
 #include "kaux.h"
 
-/* The policy is collected for the length of a stream and applied at END. */
-#define KAUX_POLICY_BYTES (4u * 1024u * 1024u)
-
-/* The stream in progress: its kind, whether one is open, and the policy so far. */
-static DEFINE_MUTEX(g_stream_lock);
-/* Serializes sleepable END apply/refresh work outside g_stream_lock. */
 static DEFINE_MUTEX(g_apply_lock);
-static bool g_open; /* a BEGIN without its END yet */
-static u32 g_owner;
+static bool g_open;
+static u32 g_owner, g_kind, g_offered, g_failed, g_section;
 static unsigned long g_deadline;
-static u32 g_kind;
-static u32 *g_policy; /* the pairs collected for the stream in progress */
-static u32 g_policy_words;
-static u32 g_policy_cap;
-static u32 g_offered; /* records this stream carried, for the status reply */
-static u32 g_failed; /* of those, how many did not land */
-
-/* Defined with its ops below; the status reply names it. */
+static struct kaux_rule_counts g_expected, g_received;
+static u32 *g_policy;
+struct kaux_dict_entry {
+	u8 *bytes;
+	u32 len;
+};
+static struct kaux_dict_entry *g_names;
+static u32 g_names_len;
 static struct genl_family kaux_family;
 
 static int kaux_version(struct genl_info *info)
@@ -44,13 +32,62 @@ static int kaux_version(struct genl_info *info)
 							       -EPROTONOSUPPORT;
 }
 
+static void kaux_free_names(void)
+{
+	u32 i;
+	if (g_names)
+		for (i = 0; i < g_names_len; i++)
+			kvfree(g_names[i].bytes);
+	kvfree(g_names);
+	g_names = NULL;
+	g_names_len = 0;
+}
+
+/* Caller holds g_apply_lock. Active rules are never owned by this stream. */
+static void kaux_discard(void)
+{
+	kaux_free_names();
+	kvfree(g_policy);
+	g_policy = NULL;
+	if (g_kind == KAUX_KIND_RULES)
+		tosya_dir_names_reset();
+	g_open = false;
+	memset(&g_received, 0, sizeof(g_received));
+}
+
+static void kaux_expiry(struct work_struct *work);
+static DECLARE_DELAYED_WORK(g_expiry_work, kaux_expiry);
+
+static bool kaux_expired(void)
+{
+	if (!g_open || time_before(jiffies, g_deadline))
+		return false;
+	if (g_kind == KAUX_KIND_RULES)
+		tosya_status_rules_error(-ETIMEDOUT, KAUX_RULE_STAGE_RECEIVE);
+	kaux_discard();
+	return true;
+}
+
+static void kaux_expiry(struct work_struct *work)
+{
+	(void)work;
+	mutex_lock(&g_apply_lock);
+	kaux_expired();
+	mutex_unlock(&g_apply_lock);
+}
+
+static void kaux_arm(void)
+{
+	g_deadline = jiffies + 5 * HZ;
+	mod_delayed_work(system_wq, &g_expiry_work, 5 * HZ);
+}
+
 static int kaux_begin(struct sk_buff *skb, struct genl_info *info)
 {
 	u32 kind;
-	int rc;
-
+	int rc = kaux_version(info);
+	struct kaux_rule_counts counts = {};
 	(void)skb;
-	rc = kaux_version(info);
 	if (rc)
 		return rc;
 	if (!info->attrs[KAUX_ATTR_KIND] ||
@@ -59,158 +96,185 @@ static int kaux_begin(struct sk_buff *skb, struct genl_info *info)
 	kind = nla_get_u32(info->attrs[KAUX_ATTR_KIND]);
 	if (kind > KAUX_KIND_MAX)
 		return -EINVAL;
-
 	mutex_lock(&g_apply_lock);
-	mutex_lock(&g_stream_lock);
-	if (g_open && time_before(jiffies, g_deadline)) {
-		mutex_unlock(&g_stream_lock);
-		mutex_unlock(&g_apply_lock);
-		return -EBUSY;
-	}
-	g_owner = info->snd_portid;
-	g_deadline = jiffies + 5 * HZ;
-	g_open = true;
-	g_kind = kind;
-	g_offered = 0;
-	g_failed = 0;
-	g_policy_words = 0;
-	/*
-	 * A names stream replaces the whole set, so one that was left half-built leaves nothing. Any
-	 * other stream leaves the published set -- and the records behind it -- alone: a policy that
-	 * arrives next re-lays that set out rather than waiting for names that may not come.
-	 */
-	if (kind == KAUX_KIND_NAMES)
-		tosya_dir_names_reset();
-	mutex_unlock(&g_stream_lock);
-	mutex_unlock(&g_apply_lock);
-	return 0;
-}
-
-/* The apk side: fixed-size 24-byte records applied incrementally. */
-static int kaux_batch_apks(u32 count, const u8 *buf, u32 len)
-{
-	u32 i, failed = 0;
-
-	if (count > KAUX_BATCH_BYTES / sizeof(struct kaux_apk_rec) ||
-	    len != count * sizeof(struct kaux_apk_rec))
-		return -EINVAL;
-
-	tosya_apk_stream_lock();
-	for (i = 0; i < count; i++) {
-		struct kaux_apk_rec r;
-
-		memcpy(&r, buf + (size_t)i * sizeof(r), sizeof(r));
-		if (r.op > KAUX_OP_MAX || r.pad != 0u) {
-			tosya_apk_stream_unlock();
-			return -EINVAL;
-		}
-		/* A later record can abort the stream after this one took
-		 * effect. Only an APK END refreshes the cached inode count. */
-		if (i == 0)
-			tosya_status_add_flags(KAUX_F_APKS_PENDING);
-		if (tosya_apk_stream_locked(r.op, r.uid, r.dev, r.ino))
-			failed++;
-	}
-	tosya_apk_stream_unlock();
-
-	if (failed) {
-		g_failed = (failed > ~0u - g_failed) ? ~0u : g_failed + failed;
-		pr_warn("tosya: %u of %u record(s) in a batch did not land\n",
-			failed, count);
-	}
-	return 0;
-}
-
-/*
- * The directory side: one record is one (caller, package) pair, and the set is
- * replaced at END, so nothing is published from a batch.
- */
-static int kaux_batch_names(u32 count, const u8 *buf, u32 len)
-{
-	u32 i, off = 0, failed = 0;
-
-	for (i = 0; i < count; i++) {
-		struct kaux_name_rec r;
-		u32 pad;
-
-		if (len - off < sizeof(r))
-			return -EINVAL;
-		memcpy(&r, buf + off, sizeof(r));
-		off += sizeof(r);
-		if (r.name_len > len - off)
-			return -EINVAL;
-		pad = (r.name_len + 3u) & ~3u;
-		if (pad > len - off)
-			return -EINVAL;
-		if (tosya_dir_name_add(r.caller, buf + off, r.name_len))
-			failed++;
-		off += pad;
-	}
-	if (off != len)
-		return -EINVAL;
-
-	if (failed) {
-		g_failed = (failed > ~0u - g_failed) ? ~0u : g_failed + failed;
-		pr_warn("tosya: %u of %u hidden name(s) did not land\n", failed,
-			count);
-	}
-	return 0;
-}
-
-/* The policy side: collected, because a policy is replaced and not edited. */
-static int kaux_batch_policy(u32 count, const u8 *buf, u32 len)
-{
-	u32 need;
-	int rc = 0;
-
-	if (count > KAUX_BATCH_BYTES / sizeof(struct kaux_policy_rec) ||
-	    len != count * sizeof(struct kaux_policy_rec))
-		return -EINVAL;
-
-	mutex_lock(&g_stream_lock);
-	/* Each policy record is two words (caller, target), matching g_policy layout. */
-	need = g_policy_words + count * 2u;
-	if (need > KAUX_POLICY_BYTES / sizeof(u32)) {
-		rc = -E2BIG;
+	kaux_expired();
+	if (g_open) {
+		rc = -EBUSY;
 		goto out;
 	}
-	if (need > g_policy_cap) {
-		u32 cap = g_policy_cap * 2u;
-		u32 *grown;
-
-		if (cap < 4096u)
-			cap = 4096u;
-		while (cap < need)
-			cap *= 2u;
-		grown = kvcalloc(cap, sizeof(*grown), GFP_KERNEL);
-		if (grown == NULL) {
-			rc = -ENOMEM;
-			goto out;
+	kaux_discard();
+	g_kind = kind;
+	g_owner = info->snd_portid;
+	g_section = 0;
+	g_offered = g_failed = 0;
+	if (kind == KAUX_KIND_RULES) {
+		tosya_status_rules_begin();
+		if (!info->attrs[KAUX_ATTR_COUNTS] ||
+		    nla_len(info->attrs[KAUX_ATTR_COUNTS]) != sizeof(counts)) {
+			rc = -EINVAL;
+			goto fail;
 		}
-		if (g_policy_words)
-			memcpy(grown, g_policy,
-			       g_policy_words * sizeof(*grown));
-		kvfree(g_policy);
-		g_policy = grown;
-		g_policy_cap = cap;
+		memcpy(&counts, nla_data(info->attrs[KAUX_ATTR_COUNTS]),
+		       sizeof(counts));
+		if (counts.uid_pairs > KAUX_MAX_UID_PAIRS ||
+		    counts.names > KAUX_MAX_NAMES ||
+		    counts.package_pairs > KAUX_MAX_PACKAGE_PAIRS) {
+			rc = -E2BIG;
+			goto fail;
+		}
+		if (counts.package_pairs && !counts.names) {
+			rc = -EINVAL;
+			goto fail;
+		}
+		g_expected = counts;
+		if (counts.uid_pairs) {
+			g_policy = kvcalloc(counts.uid_pairs,
+					    sizeof(struct kaux_policy_rec),
+					    GFP_KERNEL);
+			if (!g_policy) {
+				rc = -ENOMEM;
+				goto fail;
+			}
+		}
+		if (counts.names) {
+			g_names = kvcalloc(counts.names, sizeof(*g_names),
+					   GFP_KERNEL);
+			if (!g_names) {
+				rc = -ENOMEM;
+				goto fail;
+			}
+		}
+	} else if (info->attrs[KAUX_ATTR_COUNTS]) {
+		rc = -EINVAL;
+		goto fail;
 	}
-
-	if (count) {
-		memcpy(g_policy + g_policy_words, buf, len);
-		g_policy_words += count * 2u;
-	}
-
+	g_open = true;
+	kaux_arm();
+	goto out;
+fail:
+	if (kind == KAUX_KIND_RULES)
+		tosya_status_rules_error(rc, KAUX_RULE_STAGE_RECEIVE);
+	kaux_discard();
 out:
-	mutex_unlock(&g_stream_lock);
+	mutex_unlock(&g_apply_lock);
 	return rc;
 }
 
-/* g_apply_lock keeps the owner, kind and stream counters stable through dispatch. */
-static int kaux_batch_records(struct genl_info *info, u32 kind)
+static bool kaux_caller_valid(u32 caller)
+{
+	u32 app = caller % 100000u;
+	return caller == 0 ||
+	       (app >= TOSYA_APP_MIN && app < TOSYA_APP_MIN + TOSYA_APP_SPAN);
+}
+
+static int kaux_batch_rules(u32 section, u32 count, const u8 *buf, u32 len)
+{
+	u32 i, off = 0;
+	if (section > KAUX_SECTION_RELATIONS || section < g_section)
+		return -EINVAL;
+	g_section = section;
+	if (section == KAUX_SECTION_UIDS) {
+		if (count > g_expected.uid_pairs - g_received.uid_pairs ||
+		    count > KAUX_BATCH_BYTES / sizeof(struct kaux_policy_rec) ||
+		    len != count * sizeof(struct kaux_policy_rec))
+			return -EINVAL;
+		for (i = 0; i < count; i++) {
+			struct kaux_policy_rec rec;
+			memcpy(&rec, buf + i * sizeof(rec), sizeof(rec));
+			if (!kaux_caller_valid(rec.caller))
+				return -EINVAL;
+		}
+		if (len)
+			memcpy(g_policy + 2u * g_received.uid_pairs, buf, len);
+		g_received.uid_pairs += count;
+		return 0;
+	}
+	if (g_received.uid_pairs != g_expected.uid_pairs)
+		return -EINVAL;
+	if (section == KAUX_SECTION_NAMES) {
+		if (count > g_expected.names - g_received.names)
+			return -EINVAL;
+		for (i = 0; i < count; i++) {
+			struct kaux_name_rec rec;
+			struct kaux_dict_entry *entry;
+			u32 pad;
+			if (len - off < sizeof(rec))
+				return -EINVAL;
+			memcpy(&rec, buf + off, sizeof(rec));
+			off += sizeof(rec);
+			if (rec.name_id != g_received.names + 1u ||
+			    !rec.name_len || rec.name_len > KAUX_MAX_NAME_LEN)
+				return -EINVAL;
+			pad = (rec.name_len + 3u) & ~3u;
+			if (pad > len - off ||
+			    !tosya_package_name_ok(buf + off, rec.name_len))
+				return -EINVAL;
+			entry = &g_names[g_received.names];
+			entry->bytes = kvmalloc(rec.name_len, GFP_KERNEL);
+			if (!entry->bytes)
+				return -ENOMEM;
+			memcpy(entry->bytes, buf + off, rec.name_len);
+			entry->len = rec.name_len;
+			g_received.names++;
+			g_names_len = g_received.names;
+			off += pad;
+		}
+		return off == len ? 0 : -EINVAL;
+	}
+	if (g_received.names != g_expected.names ||
+	    count > g_expected.package_pairs - g_received.package_pairs ||
+	    count > KAUX_BATCH_BYTES / sizeof(struct kaux_name_pair) ||
+	    len != count * sizeof(struct kaux_name_pair))
+		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		struct kaux_name_pair rec;
+		const struct kaux_dict_entry *entry;
+		int rc;
+		memcpy(&rec, buf + i * sizeof(rec), sizeof(rec));
+		if (!kaux_caller_valid(rec.caller) || rec.name_id == 0 ||
+		    rec.name_id > g_received.names)
+			return -EINVAL;
+		entry = &g_names[rec.name_id - 1u];
+		rc = tosya_dir_name_add(rec.caller, entry->bytes, entry->len);
+		if (rc)
+			return rc;
+		g_received.package_pairs++;
+	}
+	return 0;
+}
+
+static int kaux_batch_apks(u32 count, const u8 *buf, u32 len)
+{
+	u32 i;
+	if (count > KAUX_BATCH_BYTES / sizeof(struct kaux_apk_rec) ||
+	    len != count * sizeof(struct kaux_apk_rec))
+		return -EINVAL;
+	/* Validate before applying any record from this batch. */
+	for (i = 0; i < count; i++) {
+		struct kaux_apk_rec rec;
+		memcpy(&rec, buf + i * sizeof(rec), sizeof(rec));
+		if (rec.op > KAUX_OP_MAX || rec.pad)
+			return -EINVAL;
+	}
+	tosya_apk_stream_lock();
+	for (i = 0; i < count; i++) {
+		struct kaux_apk_rec rec;
+		memcpy(&rec, buf + i * sizeof(rec), sizeof(rec));
+		tosya_status_add_flags(KAUX_F_APKS_PENDING);
+		if (tosya_apk_stream_locked(rec.op, rec.uid, rec.dev,
+					    rec.ino) &&
+		    g_failed != ~0u)
+			g_failed++;
+	}
+	tosya_apk_stream_unlock();
+	g_offered = count > ~0u - g_offered ? ~0u : g_offered + count;
+	return 0;
+}
+
+static int kaux_batch_records(struct genl_info *info)
 {
 	const u8 *buf = NULL;
-	u32 count, len = 0;
-
+	u32 count, len = 0, section;
 	if (!info->attrs[KAUX_ATTR_COUNT] ||
 	    nla_len(info->attrs[KAUX_ATTR_COUNT]) != sizeof(u32))
 		return -EINVAL;
@@ -218,149 +282,106 @@ static int kaux_batch_records(struct genl_info *info, u32 kind)
 	if (info->attrs[KAUX_ATTR_RECORDS]) {
 		buf = nla_data(info->attrs[KAUX_ATTR_RECORDS]);
 		len = nla_len(info->attrs[KAUX_ATTR_RECORDS]);
-		if (len > KAUX_BATCH_BYTES) {
-			pr_warn("tosya: a netlink payload of %u byte(s) was refused (cap %u)\n",
-				len, KAUX_BATCH_BYTES);
-			return -EINVAL;
-		}
 	}
-
-	g_offered = (count > ~0u - g_offered) ? ~0u : g_offered + count;
-	if (count == 0u)
-		return len == 0u ? 0 : -EINVAL;
-	if (buf == NULL || len == 0u)
+	if (len > KAUX_BATCH_BYTES || (!buf && count))
 		return -EINVAL;
-
-	switch (kind) {
-	case KAUX_KIND_POLICY:
-		return kaux_batch_policy(count, buf, len);
-	case KAUX_KIND_APKS:
-		return kaux_batch_apks(count, buf, len);
-	case KAUX_KIND_NAMES:
-		return kaux_batch_names(count, buf, len);
-	default:
+	if (g_kind == KAUX_KIND_APKS)
+		return info->attrs[KAUX_ATTR_SECTION] ?
+			       -EINVAL :
+			       kaux_batch_apks(count, buf, len);
+	if (!info->attrs[KAUX_ATTR_SECTION] ||
+	    nla_len(info->attrs[KAUX_ATTR_SECTION]) != sizeof(u32))
 		return -EINVAL;
-	}
+	section = nla_get_u32(info->attrs[KAUX_ATTR_SECTION]);
+	return kaux_batch_rules(section, count, buf, len);
 }
 
 static int kaux_batch(struct sk_buff *skb, struct genl_info *info)
 {
-	u32 kind;
-	int rc;
-
+	int rc = kaux_version(info);
 	(void)skb;
-	rc = kaux_version(info);
 	if (rc)
 		return rc;
-
 	mutex_lock(&g_apply_lock);
-	mutex_lock(&g_stream_lock);
-	if (!g_open || g_owner != info->snd_portid) {
-		mutex_unlock(&g_stream_lock);
-		mutex_unlock(&g_apply_lock);
-		return -EPERM;
+	if (g_owner != info->snd_portid || !g_open) {
+		rc = -EPERM;
+		goto out;
 	}
-	g_deadline = jiffies + 5 * HZ;
-	kind = g_kind;
-	mutex_unlock(&g_stream_lock);
-
-	rc = kaux_batch_records(info, kind);
+	if (kaux_expired()) {
+		rc = -ETIMEDOUT;
+		goto out;
+	}
+	rc = kaux_batch_records(info);
 	if (rc) {
-		mutex_lock(&g_stream_lock);
-		g_open = false;
-		mutex_unlock(&g_stream_lock);
+		if (g_kind == KAUX_KIND_RULES)
+			tosya_status_rules_error(rc, KAUX_RULE_STAGE_RECEIVE);
+		kaux_discard();
+	} else {
+		kaux_arm();
 	}
+out:
 	mutex_unlock(&g_apply_lock);
 	return rc;
 }
 
-/* One owner through END. BEGIN cannot overwrite the policy buffer during apply. */
 static int kaux_end(struct sk_buff *skb, struct genl_info *info)
 {
-	u32 kind, words, offered, failed, end_flags = 0;
-	int rc;
-
+	struct policy *policy = NULL;
+	struct dir_transaction *dir = NULL;
+	u32 package_names, package_pairs, uid_pairs, dir_pairs, index_bytes;
+	int rc = kaux_version(info);
 	(void)skb;
-	rc = kaux_version(info);
 	if (rc)
 		return rc;
-	if (info->attrs[KAUX_ATTR_FLAGS]) {
-		if (nla_len(info->attrs[KAUX_ATTR_FLAGS]) != sizeof(u32))
-			return -EINVAL;
-		end_flags = nla_get_u32(info->attrs[KAUX_ATTR_FLAGS]);
-		if (end_flags & ~KAUX_END_F_DEFER_DIR)
-			return -EINVAL;
-	}
-
 	mutex_lock(&g_apply_lock);
-	mutex_lock(&g_stream_lock);
 	if (!g_open || g_owner != info->snd_portid) {
-		mutex_unlock(&g_stream_lock);
-		mutex_unlock(&g_apply_lock);
-		return -EPERM;
+		rc = -EPERM;
+		goto out;
 	}
-	kind = g_kind;
-	words = g_policy_words;
-	offered = g_offered;
-	failed = g_failed;
-	g_open = false;
-	g_kind = 0;
-	g_offered = 0;
-	mutex_unlock(&g_stream_lock);
-
-	if (kind == KAUX_KIND_POLICY) {
-		int prc = policy_apply(g_policy, words / 2u);
-
-		if (prc != 0) {
-			rc = prc;
-			tosya_status_note(prc);
-		} else {
-			tosya_status_inc_policy_updates();
-			/* The directory half derives the uid names from the same pairs. */
-			tosya_dir_uid_pairs(g_policy, words);
-			/*
-			 * Re-lay the published names immediately unless the caller explicitly
-			 * deferred it because a KAUX_KIND_NAMES stream follows right behind.
-			 */
-			if ((end_flags & KAUX_END_F_DEFER_DIR) == 0u) {
-				int nrc = tosya_dir_names_reapply();
-
-				if (nrc != 0) {
-					rc = nrc;
-					tosya_status_note(nrc);
-				}
-			}
-		}
-	} else if (kind == KAUX_KIND_APKS) {
+	if (kaux_expired()) {
+		rc = -ETIMEDOUT;
+		goto out;
+	}
+	if (g_kind == KAUX_KIND_APKS) {
 		u32 left = tosya_apk_stream_finish();
-
-		pr_info("tosya: apk stream: %u record(s), %u in the table, %u refused\n",
-			offered, left, failed);
-		tosya_status_set_apks(left, offered, failed);
-		if (failed)
-			rc = -EIO;
-	} else if (kind == KAUX_KIND_NAMES) {
-		int nrc = tosya_dir_names_apply();
-
-		tosya_status_set_hidden_failed(failed);
-		if (nrc != 0) {
-			rc = nrc;
-			tosya_status_note(nrc);
-		} else {
-			tosya_status_inc_names_updates();
-			tosya_status_set_hidden(tosya_dir_name_count(),
-						tosya_dir_guard_count());
-			pr_info("tosya: hidden-name stream: %u record(s), %u name(s), %u refused\n",
-				offered, tosya_dir_name_count(), failed);
-			if (failed)
-				rc = -EIO;
-		}
+		tosya_status_set_apks(left, g_offered, g_failed);
+		rc = g_failed ? -EIO : 0;
+		goto discard;
 	}
+	if (memcmp(&g_received, &g_expected, sizeof(g_expected))) {
+		rc = -EINVAL;
+		tosya_status_rules_error(rc, KAUX_RULE_STAGE_VALIDATE);
+		goto discard;
+	}
+	/* All package relations already resolved their names into staging. */
+	kaux_free_names();
+	rc = policy_prepare(g_policy, g_received.uid_pairs, &policy);
+	if (rc) {
+		tosya_status_rules_error(rc, KAUX_RULE_STAGE_POLICY);
+		goto discard;
+	}
+	rc = tosya_dir_rules_prepare(g_policy, g_received.uid_pairs, &dir);
+	if (rc) {
+		policy_abort(policy);
+		tosya_status_rules_error(rc, KAUX_RULE_STAGE_DIRECTORY);
+		goto discard;
+	}
+	kvfree(g_policy);
+	g_policy = NULL;
+	tosya_dir_rules_counts(dir, &package_names, &package_pairs, &uid_pairs,
+			       &dir_pairs, &index_bytes);
+	/* Both candidates are complete. These operations allocate nothing and cannot fail. */
+	policy_commit(policy);
+	tosya_dir_rules_commit(dir);
+	tosya_status_rules_commit(package_names, package_pairs, uid_pairs,
+				  dir_pairs, index_bytes);
+discard:
+	kaux_discard();
+out:
 	mutex_unlock(&g_apply_lock);
 	return rc;
 }
 
-/* A user was added or removed: resolve the protected parents again. */
 static int kaux_refresh(struct sk_buff *skb, struct genl_info *info)
 {
 	(void)skb;
@@ -413,7 +434,8 @@ static int kaux_status(struct sk_buff *skb, struct genl_info *info)
 
 static const struct nla_policy kaux_policy[KAUX_ATTR_MAX + 1] = {
 	[KAUX_ATTR_KIND] = { .type = NLA_U32 },
-	[KAUX_ATTR_FLAGS] = { .type = NLA_U32 },
+	[KAUX_ATTR_COUNTS] = { .type = NLA_BINARY },
+	[KAUX_ATTR_SECTION] = { .type = NLA_BINARY },
 	[KAUX_ATTR_COUNT] = { .type = NLA_U32 },
 	[KAUX_ATTR_RECORDS] = { .type = NLA_BINARY, .len = KAUX_BATCH_BYTES },
 	[KAUX_ATTR_STATUS] = { .type = NLA_REJECT },
@@ -426,7 +448,8 @@ static const struct nla_policy kaux_policy[KAUX_ATTR_MAX + 1] = {
  */
 static const struct nla_policy kaux_batch_attrs[KAUX_ATTR_MAX + 1] = {
 	[KAUX_ATTR_KIND] = { .type = NLA_U32 },
-	[KAUX_ATTR_FLAGS] = { .type = NLA_U32 },
+	[KAUX_ATTR_COUNTS] = { .type = NLA_BINARY },
+	[KAUX_ATTR_SECTION] = { .type = NLA_BINARY },
 	[KAUX_ATTR_COUNT] = { .type = NLA_BINARY },
 	[KAUX_ATTR_RECORDS] = { .type = NLA_BINARY },
 	[KAUX_ATTR_STATUS] = { .type = NLA_REJECT },
@@ -482,8 +505,8 @@ int netlink_init(void)
 void netlink_exit(void)
 {
 	genl_unregister_family(&kaux_family);
-	kvfree(g_policy);
-	g_policy = NULL;
-	g_policy_cap = 0;
-	g_policy_words = 0;
+	cancel_delayed_work_sync(&g_expiry_work);
+	mutex_lock(&g_apply_lock);
+	kaux_discard();
+	mutex_unlock(&g_apply_lock);
 }

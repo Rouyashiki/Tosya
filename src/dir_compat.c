@@ -280,6 +280,16 @@ out:
 	return rc;
 }
 
+void __nocfi tosya_dir_compat_drain_readers(void)
+{
+	if (!tosya_dir_compat_ready())
+		return;
+	if (g_tasks_sync != 0ul) {
+		((void (*)(void))g_tasks_sync)();
+		synchronize_rcu();
+	}
+}
+
 void __nocfi tosya_dir_compat_publish_inode(struct inode *inode, bool drain)
 {
 	if (!tosya_dir_compat_ready())
@@ -291,10 +301,8 @@ void __nocfi tosya_dir_compat_publish_inode(struct inode *inode, bool drain)
 	 * voluntary context switch. Fresh I_NEW inodes have no such readers.
 	 * Registration does not complete until both kinds of old reader drain.
 	 */
-	if (drain && g_tasks_sync != 0ul) {
-		((void (*)(void))g_tasks_sync)();
-		synchronize_rcu();
-	}
+	if (drain)
+		tosya_dir_compat_drain_readers();
 	spin_lock(&inode->i_lock);
 	inode->i_opflags &= ~IOP_FASTPERM;
 	spin_unlock(&inode->i_lock);

@@ -17,19 +17,23 @@ Tosya is an Android GKI kernel module companion for **Hide My Applist (HMA / HMA
 
 1. If you previously installed the legacy `hma-uidfake` module, disable or uninstall it first.
 2. Download the latest `Tosya-*-all-kmi-arm64.zip` from [Releases](https://github.com/Rouyashiki/Tosya/releases) and flash it in your root manager.
-3. Reboot your device.
+3. Reboot if your root manager prompts you. KernelSU loads Tosya immediately on a successful first hot install.
 
 The installer selects the kernel module automatically when it finds a unique KMI match. If prompted, press **Volume Up** to cycle through the KMIs in the ZIP and **Volume Down** to confirm the one your kernel was built for. Installation stops after 120 seconds without a volume key press.
 
-After booting, rules sync automatically in the background whenever your HMA configuration or installed apps change.
+Once Tosya is running, rules sync automatically in the background whenever your HMA configuration or installed apps change.
+
+Normal boot and KernelSU late load use the same guarded kernel-module loader. On each emulated soft reboot, Tosya asks the running sync daemon to exit once. The service stage resumes synchronization from its saved APK records after a confirmed handoff. If loading fails or the handoff cannot be confirmed, perform a full device reboot.
+
+After disabling or uninstalling Tosya, **perform a full device reboot** to stop it. KernelSU skips `emulated-soft-reboot.sh` for disabled modules and modules marked for removal. A soft reboot leaves the kernel module loaded.
 
 > [!TIP]
-> Tosya disables itself on the next boot if its early-boot marker is still present. The marker is cleared at boot completion or after `service.sh` has waited 90 seconds, whichever comes first. Manual loads do not set the marker.
+> Before inserting the module, the loader checks the previous boot's crash marker. Tosya disables itself if the marker remains. Boot completion clears the marker, with a 90-second fallback in `service.sh`.
 
 ## Usage & Troubleshooting
 
-- **Check status & force sync**: Tap **Action** on the Tosya module in your root manager to inspect live kernel status, view recent sync logs, and trigger an immediate HMA sync (or load immediately on a fresh KernelSU install).
-- **Updating**: Use the update button in a compatible root manager or flash the newer ZIP manually. If your installed version predates the [update feed](https://tosyaupdates.rouyashiki.org/), install a recent build manually once. Reboot if the kernel module changes or if the installer or sync log reports that the running daemon cannot hand over its state.
+- Tap **Action** to request an immediate sync, inspect kernel status, and read the recent sync log.
+- Use the update button in a compatible root manager or flash the newer ZIP manually. If your installed version predates the [update feed](https://tosyaupdates.rouyashiki.org/), install a recent build manually once. KernelSU can hot-update userspace when the installed `.ko` is unchanged. A changed `.ko`, a conflicting update, or an unconfirmed handoff requires a full device reboot.
 - **Optional CLI** (root shell: `su -c /data/adb/modules/tosya/bin/tosya-sync <command>`):
   - `status` — show live kernel status and active rule counts.
   - `explain <caller> <target>` — show what the local HMA rules would do for this pair and why.
@@ -50,3 +54,16 @@ Technical internals and build instructions are available in the detailed documen
 - [Building from Source](docs/build.md)
 - [Changelog](CHANGELOG.md)
 - [LICENSE](LICENSE) (GPL-2.0)
+
+## Rule synchronization diagnostics
+
+Netlink v11 uploads the UID and directory rules as one transaction. A failed upload
+keeps the previous complete rules. Status shows active package and UID relationship
+counts separately from distinct names, together with the last failed stage and errno.
+Kernel capability health and synchronization success are reported separately.
+
+Capacity errors wait for changed rules, packages or Android users, or an Action
+request. Temporary errors retry automatically. Action confirms the daemon's actual
+result and returns failure when synchronization failed or could not be confirmed.
+
+Updating from v10 requires a full reboot to load the v11 kernel module.

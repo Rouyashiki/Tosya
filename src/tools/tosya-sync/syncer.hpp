@@ -31,6 +31,7 @@ struct SyncOptions {
     bool once = false;
     StartMode start_mode = StartMode::Normal;
     std::chrono::milliseconds handoff_timeout = std::chrono::seconds{30};
+    std::chrono::milliseconds manual_timeout = std::chrono::seconds{35};
     bool quiet = false;
     bool verbose = false;
 };
@@ -78,14 +79,18 @@ private:
     void release_instance_lock();
     [[nodiscard]] bool refresh_packages(bool& changed_out);
     [[nodiscard]] std::optional<RuleSet> load_rules_if_changed(
-        const std::filesystem::path& cfg_path, Tool hint, bool& changed_out);
+        const std::filesystem::path& cfg_path, Tool hint, bool& changed_out, bool& failed_out);
     [[nodiscard]] bool sync_now(std::string_view reason, bool force_refresh,
                                 const std::optional<kaux_status>& st_before);
-    [[nodiscard]] bool sync_apks();
+    [[nodiscard]] bool sync_rules_and_apks(std::string_view reason, bool force_refresh,
+                                           const std::optional<kaux_status>& st_before);
+    [[nodiscard]] bool sync_apks(bool pending_only = false);
     [[nodiscard]] bool save_apk_handoff(bool complete = true) const;
     [[nodiscard]] bool restore_apk_handoff();
     [[nodiscard]] bool write_lock_state() const;
     void report_status_failure();
+    void report_rules_failure(int error, const kaux_status& status, bool unconfirmed = false);
+    void report_input_failure(std::string_view stage, int error, std::string_view detail);
     void update_status_prop(const std::string& desc);
     [[nodiscard]] std::string format_status_summary(const kaux_status& st) const;
 
@@ -94,6 +99,9 @@ private:
     Logger& log_;
     int lock_fd_ = -1;
     std::uint64_t manual_seq_ = 0;
+    std::optional<bool> manual_result_;
+    std::string manual_request_;
+    std::string daemon_identity_;
 
     std::vector<std::uint8_t> xml_buf_;
     PackageDb pkg_db_;
@@ -108,22 +116,26 @@ private:
     std::optional<RuleSet> cached_rules_;
     std::vector<std::uint32_t> last_users_;
 
-    bool policy_pushed_ = false;
-    bool names_pushed_ = false;
+    bool rules_pushed_ = false;
+    bool retry_blocked_ = false;
+    int rules_error_ = 0;
+    bool input_failed_ = false;
+    std::string input_failure_;
+    std::uint32_t committed_generation_ = 0;
     bool apks_synced_ = false;
     bool apk_retry_pending_ = false;
     bool warned_no_config_ = false;
-    bool warned_no_users_ = false;
     Connection connection_ = Connection::Reachable;
     std::set<std::string, std::less<>> warned_missing_presets_;
 
-    std::vector<PolicyPair> pushed_pairs_;
-    std::vector<HiddenName> pushed_names_;
+    ExpandedPolicy pushed_rules_;
     std::size_t active_callers_ = 0;
 
     std::map<std::string, std::uint32_t, std::less<>> caller_uids_;
     std::map<std::string, std::string, std::less<>> early_code_dirs_;
     std::map<ApkId, PublishedApk> published_apks_;
+    // Complete target for the accepted rule generation, including unsent ADDs.
+    std::map<ApkId, ApkEntry> apk_target_;
 
     std::string last_prop_desc_;
 };

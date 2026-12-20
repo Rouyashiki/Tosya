@@ -1,13 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * kaux.h - Generic Netlink v10 wire format shared between tosya.ko and userspace.
+ * kaux.h - Generic Netlink v11 wire format shared between tosya.ko and userspace.
  *
- *   KAUX_CMD_PING     -> ACK
- *   KAUX_CMD_BEGIN    KAUX_ATTR_KIND (u32: POLICY / APKS / NAMES)
- *   KAUX_CMD_BATCH    KAUX_ATTR_COUNT (u32) + KAUX_ATTR_RECORDS (binary)
- *   KAUX_CMD_END      optional KAUX_ATTR_FLAGS (u32: KAUX_END_F_*)
- *   KAUX_CMD_STATUS   -> reply: KAUX_ATTR_STATUS = struct kaux_status (60 bytes)
- *   KAUX_CMD_REFRESH  re-scan protected parent directories
+ * RULES begins with declared counts and carries typed UID, dictionary and
+ * relation batches. END validates and publishes the whole candidate.
+ * APKS remains incremental. STATUS reports active counts and last rule result.
  *
  * Little-endian, naturally aligned, no packing.
  */
@@ -27,16 +24,23 @@
 #endif
 
 #define KAUX_FAMILY_NAME "tosya"
-#define KAUX_FAMILY_VERSION 10u
+#define KAUX_FAMILY_VERSION 11u
 #define KAUX_BATCH_BYTES 32768u
+#define KAUX_MAX_UID_PAIRS 65536u
+#define KAUX_MAX_PACKAGE_PAIRS 65536u
+#define KAUX_MAX_DIR_PAIRS 131072u
+#define KAUX_MAX_NAMES 65535u
+#define KAUX_MAX_NAME_LEN 255u
+#define KAUX_INDEX_BUDGET (64u * 1024u * 1024u)
 
 enum {
 	KAUX_ATTR_UNSPEC,
-	KAUX_ATTR_KIND, /* u32: KAUX_KIND_* (KAUX_CMD_BEGIN) */
-	KAUX_ATTR_FLAGS, /* u32: KAUX_END_F_* (optional on KAUX_CMD_END) */
-	KAUX_ATTR_COUNT, /* u32: record count (KAUX_CMD_BATCH) */
-	KAUX_ATTR_RECORDS, /* binary: record payload (KAUX_CMD_BATCH) */
-	KAUX_ATTR_STATUS, /* binary: struct kaux_status (KAUX_CMD_STATUS reply) */
+	KAUX_ATTR_KIND,
+	KAUX_ATTR_COUNTS, /* struct kaux_rule_counts, RULES BEGIN only */
+	KAUX_ATTR_COUNT,
+	KAUX_ATTR_RECORDS,
+	KAUX_ATTR_STATUS,
+	KAUX_ATTR_SECTION, /* KAUX_SECTION_*, RULES BATCH only */
 	__KAUX_ATTR_MAX
 };
 #define KAUX_ATTR_MAX (__KAUX_ATTR_MAX - 1)
@@ -53,20 +57,29 @@ enum {
 };
 #define KAUX_CMD_MAX (__KAUX_CMD_MAX - 1)
 
-/* Stream kinds accepted by KAUX_CMD_BEGIN (KAUX_ATTR_KIND). */
-#define KAUX_KIND_POLICY 0u
+#define KAUX_KIND_RULES 0u
 #define KAUX_KIND_APKS 1u
-/* Package names hidden under protected data directories; replaced whole at END. */
-#define KAUX_KIND_NAMES 2u
-#define KAUX_KIND_MAX KAUX_KIND_NAMES
+#define KAUX_KIND_MAX KAUX_KIND_APKS
 
-/* Record operations for KAUX_KIND_APKS (incremental add/drop ledger). */
+#define KAUX_SECTION_UIDS 0u
+#define KAUX_SECTION_NAMES 1u
+#define KAUX_SECTION_RELATIONS 2u
+
+struct kaux_rule_counts {
+	uint32_t uid_pairs;
+	uint32_t names;
+	uint32_t package_pairs;
+};
+
+#define KAUX_RULE_STAGE_NONE 0u
+#define KAUX_RULE_STAGE_RECEIVE 1u
+#define KAUX_RULE_STAGE_VALIDATE 2u
+#define KAUX_RULE_STAGE_POLICY 3u
+#define KAUX_RULE_STAGE_DIRECTORY 4u
+
 #define KAUX_OP_ADD 0u
 #define KAUX_OP_DEL 1u
 #define KAUX_OP_MAX KAUX_OP_DEL
-
-/* Optional flags on KAUX_CMD_END (KAUX_ATTR_FLAGS; absent or 0 = apply immediately). */
-#define KAUX_END_F_DEFER_DIR 0x1u
 
 /* One APK/library shadow record (fixed 24 bytes, 8-byte aligned). */
 struct kaux_apk_rec {
@@ -83,13 +96,16 @@ struct kaux_policy_rec {
 	uint32_t target;
 };
 
-/*
- * One hidden name header: who may not see it (0 = every caller, otherwise an
- * app uid), followed by name_len bytes zero-padded to a 4-byte boundary.
- */
+/* Sequential one-based dictionary IDs, followed by padded name bytes. */
 struct kaux_name_rec {
-	uint32_t caller;
+	uint32_t name_id;
 	uint32_t name_len;
+};
+
+/* A package relation references an existing dictionary ID. */
+struct kaux_name_pair {
+	uint32_t caller;
+	uint32_t name_id;
 };
 
 /* Fixed-size module status returned in KAUX_ATTR_STATUS. */
@@ -109,6 +125,15 @@ struct kaux_status {
 	uint32_t hidden_failed;
 	uint32_t policy_updates;
 	uint32_t names_updates;
+	uint32_t rules_generation;
+	uint32_t package_names;
+	uint32_t package_pairs;
+	uint32_t uid_pairs;
+	uint32_t dir_pairs;
+	int32_t rules_errno;
+	uint32_t rules_stage;
+	uint32_t rules_attempt;
+	uint32_t index_bytes;
 };
 
 /* Protocol marker ("kaux" in little-endian bytes). */
@@ -134,9 +159,11 @@ KAUX_STATIC_ASSERT(sizeof(struct kaux_apk_rec) == 24,
 		   "kaux_apk_rec is the wire image");
 KAUX_STATIC_ASSERT(sizeof(struct kaux_policy_rec) == 8,
 		   "kaux_policy_rec is the wire image");
+KAUX_STATIC_ASSERT(sizeof(struct kaux_rule_counts) == 12, "rule counts");
+KAUX_STATIC_ASSERT(sizeof(struct kaux_name_pair) == 8, "name relation");
 KAUX_STATIC_ASSERT(sizeof(struct kaux_name_rec) == 8,
 		   "kaux_name_rec is the wire image");
-KAUX_STATIC_ASSERT(sizeof(struct kaux_status) == 60,
+KAUX_STATIC_ASSERT(sizeof(struct kaux_status) == 96,
 		   "kaux_status is the wire image");
 
 #endif

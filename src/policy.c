@@ -56,7 +56,7 @@ struct policy g_policy_empty = {
 struct policy *g_pol __rcu = &g_policy_empty;
 u64 g_uid_callers[TOSYA_CALLER_LONGS];
 
-static void policy_release(struct policy *p)
+void policy_abort(struct policy *p)
 {
 	if (!p || p == &g_policy_empty)
 		return;
@@ -110,7 +110,7 @@ void policy_publish(struct policy *np)
 	synchronize_rcu();
 	for (w = 0; w < TOSYA_CALLER_LONGS; w++)
 		WRITE_ONCE(g_uid_callers[w], next_bm[w]);
-	policy_release(old);
+	policy_abort(old);
 }
 
 static u32 mask_bit(const u64 *m, u32 cid)
@@ -172,6 +172,30 @@ noinline u32 policy_lookup_slow(uid_t target, const struct policy_hot *hot,
 
 	return (u32)tosya_select((u64)(t | POLICY_UID_MASK_BIT), (u64)0,
 				 hit | wild);
+}
+
+void policy_commit(struct policy *candidate)
+{
+	policy_publish(candidate);
+}
+
+/* Validate an unpublished snapshot without changing readers' active policy. */
+u32 policy_lookup_snapshot(const struct policy *p, uid_t caller, uid_t target)
+{
+	const u32 app = (u32)caller % 100000u;
+	u32 cid = POLICY_ID_NONE;
+
+	if (caller != 0u) {
+		if (app < POLICY_APP_ID_MIN ||
+		    app >= POLICY_APP_ID_MIN + POLICY_APP_ID_SPAN)
+			return 0;
+		cid = p->cid[app - POLICY_APP_ID_MIN];
+		if (cid == 0xffffu)
+			cid = POLICY_ID_NONE;
+	}
+	if (cid == POLICY_ID_NONE && !p->wild)
+		return 0;
+	return policy_lookup_slow(target, &p->hot, cid);
 }
 
 static noinline void tosya_warn_untagged(void)

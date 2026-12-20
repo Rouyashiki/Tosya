@@ -31,8 +31,7 @@ public:
     [[nodiscard]] virtual bool ping() = 0;
     [[nodiscard]] virtual std::optional<kaux_status> status() = 0;
     [[nodiscard]] virtual bool refresh() = 0;
-    [[nodiscard]] virtual bool push_policy(std::span<const PolicyPair> pairs, bool defer_dir) = 0;
-    [[nodiscard]] virtual bool push_names(std::span<const HiddenName> names) = 0;
+    [[nodiscard]] virtual bool push_rules(const ExpandedPolicy& rules) = 0;
     [[nodiscard]] virtual bool push_apks(std::span<const ApkEntry> entries) = 0;
     [[nodiscard]] virtual int last_errno() const = 0;
 };
@@ -54,8 +53,7 @@ public:
     [[nodiscard]] bool ping() override;
     [[nodiscard]] std::optional<kaux_status> status() override;
     [[nodiscard]] bool refresh() override;
-    [[nodiscard]] bool push_policy(std::span<const PolicyPair> pairs, bool defer_dir) override;
-    [[nodiscard]] bool push_names(std::span<const HiddenName> names) override;
+    [[nodiscard]] bool push_rules(const ExpandedPolicy& rules) override;
     [[nodiscard]] bool push_apks(std::span<const ApkEntry> entries) override;
     [[nodiscard]] int last_errno() const override { return last_err_; }
 
@@ -67,15 +65,19 @@ private:
     };
 
     void close_socket();
+    void set_recv_timeout(int seconds);
     [[nodiscard]] bool ensure_connected();
-    [[nodiscard]] bool send_cmd_ack(std::uint8_t cmd, std::span<const AttrSpec> attrs);
-    [[nodiscard]] bool send_begin(std::uint32_t kind);
-    [[nodiscard]] bool send_batch(std::uint32_t count, const void* records, std::size_t len);
-    [[nodiscard]] bool send_end(std::uint32_t flags = 0u);
+    [[nodiscard]] bool send_cmd_ack(std::uint8_t cmd, std::span<const AttrSpec> attrs,
+                                    int timeout_sec = 0);
+    [[nodiscard]] bool send_begin(std::uint32_t kind, const kaux_rule_counts* counts = nullptr);
+    [[nodiscard]] bool send_batch(std::uint32_t count, const void* records, std::size_t len,
+                                  std::optional<std::uint32_t> section = std::nullopt);
+    [[nodiscard]] bool send_end();
 
     int fd_ = -1;
     std::uint16_t family_id_ = 0;
     std::uint32_t seq_ = 1;
+    int recv_timeout_sec_ = 0;
     int last_err_ = 0;
 };
 

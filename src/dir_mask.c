@@ -184,6 +184,7 @@ static int dir_mask_pool_get_words(const u32 key[4], u64 hash, const u8 *name,
 	blob->key1 = key1;
 	blob->hash = hash;
 	blob->last_gen = gen;
+	blob->created_gen = gen;
 	blob->len = len;
 	blob->live = 1u;
 	blob->bytes = bytes;

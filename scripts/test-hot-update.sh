@@ -60,11 +60,10 @@ wait_for_launch() {
   abort 'daemon launcher did not run'
 }
 
-mkdir -p "$live"/{state,ko,bin} "$staged"/{ko,bin}
-cp module/{action,load,service,start-sync}.sh "$staged/"
+mkdir -p "$staged"/{ko,bin}
+cp module/{action,first-install,load,post-fs-data,service,start-sync}.sh "$staged/"
 sed "s|/data/adb/modules/tosya|$live|g" module/customize.sh > "$root/customize.sh"
-touch "$live/ko/tosya.ko" "$staged/ko/android14-6.1_arm64_tosya.ko"
-cp "$TOSYA_SYNC_BIN" "$live/bin/tosya-sync"
+touch "$staged/ko/android14-6.1_arm64_tosya.ko"
 cat > "$staged/bin/tosya-sync" <<'EOF'
 #!/bin/sh
 if [ "$1" = ping ]; then
@@ -83,11 +82,35 @@ echo 1' > "$root/getprop"
 cat > "$root/insmod" <<'EOF'
 #!/bin/sh
 touch "$STARTED.insmod"
+rm -f "$STARTED.fail-ping"
 EOF
 chmod +x "$root/getprop" "$root/insmod"
 export PATH="$root:$PATH"
 
+uname() { if [ "$1" = -m ]; then echo aarch64; else echo 6.1.138-android14-11; fi; }
+ui_print() { echo "$*"; }
+abort() { echo "$*" >&2; exit 1; }
+set_perm_recursive() { :; }
+
+# Start with the same directory activation and callback as a first KernelSU install.
+export MODPATH=$root/fresh KSU_HAS_HOT_INSTALL=true
+cp -R "$staged" "$MODPATH"
+touch "$STARTED.fail-ping"
+# shellcheck source=/dev/null
+. "$root/customize.sh"
+if [ "${MODULE_HOT_INSTALL_REQUEST:-}" != true ] || [ -z "${MODULE_HOT_RUN_SCRIPT:-}" ]; then
+  abort 'first install did not request a startup callback'
+fi
+[ ! -e "$STARTED.insmod" ] || abort 'inserted the module before activation'
+mv "$MODPATH" "$live"
+sh "$live/$MODULE_HOT_RUN_SCRIPT"
+wait_for_start
+stop_daemon
+rm "$STARTED.insmod"
+echo 'PASS first hot install loads the module and starts sync after activation'
+
 # The previous daemon must write a real snapshot before releasing the lock.
+cp "$TOSYA_SYNC_BIN" "$live/bin/tosya-sync"
 "$live/bin/tosya-sync" --quiet --state-dir "$live/state" &
 pid=$!
 for _ in {1..100}; do
@@ -95,21 +118,20 @@ for _ in {1..100}; do
   sleep 0.02
 done
 grep -q "^$pid 0 apks-v1$" "$live/state/sync.lock"
-"$TOSYA_SYNC_BIN" --once --state-dir "$live/state"
+if "$live/bin/tosya-sync" --once --state-dir "$live/state"; then
+  abort 'sync succeeded without a kernel module'
+fi
 grep -q "^$pid 1 apks-v1$" "$live/state/sync.lock"
-echo 'PASS a busy --once forwards the request to the running daemon'
+grep -Eq "^result-v2 [0-9a-f]{32} failed$" "$live/state/sync.lock"
+echo 'PASS a busy --once forwards and reports the daemon failure'
 
-uname() { if [ "$1" = -m ]; then echo aarch64; else echo 6.1.138-android14-11; fi; }
-ui_print() { echo "$*"; }
-abort() { echo "$*" >&2; exit 1; }
-set_perm_recursive() { :; }
 expect_reboot_update() (
   unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
   # shellcheck source=/dev/null
   . "$root/customize.sh"
   [ "${MODULE_HOT_INSTALL_REQUEST:-}" != true ] || abort 'unsafe hot install requested'
-  [ ! -e "$MODPATH/state/previous-sync" ]
-  [ ! -e "$MODPATH/state/sync.lock" ]
+  [ -f "$MODPATH/state/previous-sync.pending" ]
+  cmp /proc/sys/kernel/random/boot_id "$MODPATH/state/boot-id"
   kill -0 "$pid"
 )
 
@@ -124,17 +146,24 @@ kill -0 "$pid"
 
 # Simulate an installer and boot shell with no flock command.
 mkdir "$root/no-flock"
-for tool in grep head tail mkdir cp rm chmod cmp ln stat sleep sh date touch insmod getprop; do
+for tool in grep head tail mkdir cat cp rm chmod cmp ln mv stat sleep sh sync date touch insmod getprop; do
   ln -s "$(command -v "$tool")" "$root/no-flock/$tool"
 done
 cp -R "$staged" "$root/no-probe"
 : > "$live/state/sync.lock"
 PATH="$root/no-flock" MODPATH=$root/no-probe KSU_HAS_HOT_INSTALL=true expect_reboot_update
+[ ! -e "$root/no-probe/state/sync.lock" ]
+# A failed ping must not treat an update without flock as a fresh installation.
+cp -R "$staged" "$root/no-probe-no-ping"
+touch "$STARTED.fail-ping"
+PATH="$root/no-flock" MODPATH=$root/no-probe-no-ping KSU_HAS_HOT_INSTALL=true expect_reboot_update
+rm "$STARTED.fail-ping"
 echo 'PASS missing flock defers activation to reboot'
 
 cp -R "$staged" "$root/legacy-lock"
 echo "$pid 0" > "$live/state/sync.lock"
 MODPATH=$root/legacy-lock KSU_HAS_HOT_INSTALL=true expect_reboot_update
+[ ! -e "$root/legacy-lock/state/sync.lock" ]
 echo "$pid 0 apks-v1" > "$live/state/sync.lock"
 echo 'PASS daemon without APK transfer support defers activation to reboot'
 
@@ -149,6 +178,7 @@ export MODPATH=$staged KSU_HAS_HOT_INSTALL=true
 sleep 0.1
 kill -0 "$pid" || abort 'staging terminated the live daemon before activation'
 [ "$live/state/sync.lock" -ef "$MODPATH/state/sync.lock" ]
+cmp /proc/sys/kernel/random/boot_id "$MODPATH/state/boot-id"
 
 # Keep the old daemon stopped between ftruncate and pwrite of its lock state.
 kill -STOP "$pid"
@@ -174,23 +204,15 @@ grep -q 'reboot required' "$live/state/sync.log" || abort 'missing callback fall
 kill -0 "$pid"
 echo 'PASS callback without flock preserves the old daemon and avoids a blocked replacement'
 
-# The old daemon still owns the lock. Action must not queue a waiter per tap.
+# Action reports an ongoing handoff without launching a daemon.
 rm "$STARTED.fail-ping"
-for _ in 1 2 3; do
-  sh "$live/action.sh" > /dev/null
-  wait_for_launch
-  read -r duplicate < "$STARTED"
-  for _ in {1..100}; do
-    [ -e "/proc/$duplicate/exe" ] || break
-    sleep 0.02
-  done
-  [ ! -e "/proc/$duplicate/exe" ] || abort 'Action left a daemon waiting for the handoff'
-  [ -f "$live/state/previous-sync" ] || abort 'Action consumed the pending handoff'
-  rm "$STARTED"
-done
+sh "$live/action.sh" > "$root/action.log" && abort 'Action reported a successful sync during handoff'
+grep -q 'handoff in progress' "$root/action.log"
+grep -q 'Recent sync.log' "$root/action.log"
+[ ! -e "$STARTED" ] && [ ! -e "$STARTED.insmod" ] && [ -f "$live/state/previous-sync" ]
 kill -0 "$pid"
 touch "$STARTED.fail-ping"
-echo 'PASS repeated Action launches exit while the old daemon holds the lock'
+echo 'PASS Action reports a pending handoff without loading or starting a daemon'
 
 # Keep the launch probe separate from the installed executable so the daemon
 # can check its identity against the live module after the directory swap.
@@ -293,7 +315,7 @@ expect_missing_snapshot() {
   timeout -k 1 3 "$TOSYA_SYNC_BIN" --state-dir "$live/state" --quiet \
     --log "$live/state/sync.log" "$@" || rc=$?
   [ "$rc" -eq 1 ] || abort 'accepted a missing daemon snapshot'
-  grep -q 'cannot read pending APK records, reboot required' "$live/state/sync.log"
+  grep -q 'cannot read pending APK records, full reboot required' "$live/state/sync.log"
   cmp "$root/expected.lock" "$live/state/sync.lock"
   [ -f "$live/state/previous-sync" ] || abort 'lost marker after an interrupted handoff'
 }
@@ -371,7 +393,25 @@ timeout 3 "$TOSYA_SYNC_BIN" --state-dir "$live/state" --log "$live/state/sync.lo
 grep -q 'cannot read pending APK records' "$live/state/sync.log"
 [ -f "$live/state/previous-sync" ] || abort 'lost a damaged handoff before reboot'
 echo 'PASS truncated APK state defers a hot restart to reboot'
+# The boot service must see a different kernel generation for this cold boot.
+echo 00000000-0000-4000-8000-000000000000 > "$live/state/boot-id"
+sed -i 's|/bin/tosya-sync|/bin/launch|' "$live/load.sh"
+PATH="$root/no-flock" sh "$live/post-fs-data.sh"
+[ -f "$STARTED.insmod" ] || abort 'boot stage skipped the loader'
+rm "$STARTED.insmod"
 PATH="$root/no-flock" sh "$live/service.sh"
-[ -f "$STARTED.insmod" ] || abort 'boot service skipped the loader'
+[ ! -e "$STARTED.insmod" ] || abort 'service repeated kernel insertion'
 wait_for_start
-echo 'PASS boot retries the loader and completes the handoff without shell flock'
+echo 'PASS full boot recovers from a damaged handoff without shell flock'
+
+# A killed daemon must be relaunched by action.sh when no handoff is pending.
+# Only stub the kernel ping probe since this host has no loaded tosya.ko.
+read -r dead_pid < "$STARTED"
+kill -KILL "$dead_pid"
+wait "$dead_pid" 2>/dev/null || true
+rm -f "$STARTED" "$STARTED.fail-ping"
+sed 's|"\$CTL" ping|true|' "$live/action.sh" > "$live/action-recover.sh"
+sh "$live/action-recover.sh" > "$root/action-recover.log" 2>&1 || true
+wait_for_start
+grep -q '^daemon-v1 ' "$live/state/sync.lock"
+echo 'PASS Action restarts a dead background daemon when module is active'

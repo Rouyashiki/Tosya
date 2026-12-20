@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "json.hpp"
+#include "kaux.h"
 #include "packages.hpp"
 
 namespace tosya_sync {
@@ -31,11 +32,11 @@ struct PolicyPair {
     [[nodiscard]] auto operator<=>(const PolicyPair& o) const = default;
 };
 
-struct HiddenName {
+struct NamePair {
     std::uint32_t caller = 0;
-    std::string name;
+    std::uint32_t name_id = 0;
 
-    [[nodiscard]] auto operator<=>(const HiddenName& o) const = default;
+    [[nodiscard]] auto operator<=>(const NamePair& o) const = default;
 };
 
 struct PresetCache {
@@ -46,7 +47,9 @@ struct PresetCache {
 
 struct ExpandedPolicy {
     std::vector<PolicyPair> uid_pairs;
-    std::vector<HiddenName> dir_names;
+    std::vector<std::string> names;
+    std::vector<NamePair> name_pairs;
+    int error = 0;
     std::size_t active_callers = 0;
     std::vector<std::string> missing_presets;
 };
@@ -59,6 +62,8 @@ struct Decision {
 [[nodiscard]] bool is_valid_package_name(std::string_view name);
 
 [[nodiscard]] Tool detect_config_tool(const JsonValue& root, const std::filesystem::path& path);
+
+[[nodiscard]] PresetCache parse_preset_cache(const JsonValue& root, std::string source_path = {});
 
 [[nodiscard]] PresetCache load_preset_cache(const std::filesystem::path& config_path,
                                             std::string* warn_out = nullptr);

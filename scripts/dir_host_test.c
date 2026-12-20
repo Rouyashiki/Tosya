@@ -32,7 +32,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 
 #define TOSYA_DIR_MAX 8u
-#define TOSYA_HIDDEN_MAX 64u
+#define TOSYA_DIR_REL_MAX 131072u
+#define TOSYA_DIR_NAME_MAX 65535u
+#define TOSYA_DIR_INDEX_BUDGET (64u * 1024u * 1024u)
 #define TOSYA_NAME_MAX 255u
 #define TOSYA_APP_MIN 10000u
 #define TOSYA_APP_SPAN 10000u
@@ -102,15 +104,49 @@ static inline bool is_err(const void *p)
 #define container_of(ptr, type, member) \
 	((type *)(-(ptrdiff_t)offsetof(type, member) + (char *)(ptr)))
 
+#ifdef TOSYA_CAPACITY_TEST
+static long capacity_fail_after = -1;
+static size_t capacity_live_bytes, capacity_peak_bytes, capacity_alloc_calls;
+union capacity_header {
+	size_t bytes;
+	max_align_t align;
+};
+#endif
 static void *kzalloc(size_t n, int flags)
 {
 	(void)flags;
+#ifdef TOSYA_CAPACITY_TEST
+	union capacity_header *h;
+	if (capacity_fail_after == 0)
+		return NULL;
+	if (capacity_fail_after > 0)
+		capacity_fail_after--;
+	h = calloc(1, sizeof(*h) + n);
+	if (!h)
+		return NULL;
+	h->bytes = n;
+	capacity_live_bytes += n;
+	if (capacity_live_bytes > capacity_peak_bytes)
+		capacity_peak_bytes = capacity_live_bytes;
+	capacity_alloc_calls++;
+	return h + 1;
+#else
 	return calloc(1, n);
+#endif
 }
 #define kvzalloc(n, flags) kzalloc((n), (flags))
 static void kfree_p(const void *p)
 {
+#ifdef TOSYA_CAPACITY_TEST
+	union capacity_header *h;
+	if (p == NULL)
+		return;
+	h = (union capacity_header *)p - 1;
+	capacity_live_bytes -= h->bytes;
+	free(h);
+#else
 	free((void *)p);
+#endif
 }
 #define kfree(p) kfree_p(p)
 #define kvfree(p) kfree_p(p)

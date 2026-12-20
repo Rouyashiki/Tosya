@@ -36,13 +36,13 @@ static const u64 dir_ph_seeds[DIR_PH_SEEDS] = {
 	0x517cc1b727220a95ull,
 };
 
-static u32 dir_pair_count(const struct dir_names *s)
+static u32 dir_pair_count(const u32 *pair_tab, u32 pair_bits)
 {
-	const u32 slots = 1u << s->pair_bits;
+	const u32 slots = 1u << pair_bits;
 	u32 i, n = 0;
 
 	for (i = 0; i < slots; i++)
-		n += s->pair[i] != 0u;
+		n += pair_tab[i] != 0u;
 	return n;
 }
 
@@ -52,7 +52,7 @@ static u32 dir_index_bits(u32 items)
 	u32 bits = DIR_BUCKET_BITS_MIN;
 
 	while (bits < DIR_BUCKET_BITS_MAX &&
-	       (u64)items * 2u > (u64)(1u << bits))
+	       (u64)(1u << bits) < (u64)items * 2u)
 		bits++;
 	return bits;
 }
@@ -132,28 +132,35 @@ static u64 dir_ent_list_hash(const u32 *ents, u32 n)
 
 /*
  * Fold callers with identical hidden-entry sets (with wildcard entries pre-merged)
- * into shared group_ids once per published dir_names set. All protected parent
- * directories share set->group_map and set->gpairs.
+ * into shared group_ids once per published dir_names view. Protected parent
+ * directories share the selected view's group_map and gpairs.
  */
-bool dir_names_group_build(struct dir_names *set)
+static int dir_group_build_table(const struct dir_names *set,
+				 const u32 *pair_tab, u32 pair_bits,
+				 u16 *group_map, u64 *caller_bm,
+				 u32 **gpairs_out, u32 *ngpairs_out,
+				 u16 *wild_group_out, u16 *ngroups_out)
 {
-	const u32 slots = 1u << set->pair_bits;
-	const u32 npairs = dir_pair_count(set);
+	const u32 slots = 1u << pair_bits;
+	const u32 npairs = dir_pair_count(pair_tab, pair_bits);
 	u32 *raw = NULL, *wild = NULL, *merged = NULL, *gents = NULL;
 	struct dir_group_meta *metas = NULL;
 	u32 nraw = 0, nwild = 0, nents_used = 0, nents_cap = 0;
+	u32 ngpairs = 0;
+	u16 wild_group = DIR_GROUP_NONE, ngroups = 0;
 	u32 i, gcap = 0;
-	bool ok = false;
+	int rc = -ENOMEM;
 
-	set->wild_group = DIR_GROUP_NONE;
-	set->ngroups = 0;
-	set->ngpairs = 0;
-	set->gpairs = NULL;
+	*wild_group_out = DIR_GROUP_NONE;
+	*ngroups_out = 0;
+	*ngpairs_out = 0;
+	*gpairs_out = NULL;
 	for (i = 0; i < TOSYA_APP_SPAN; i++)
-		set->group_map[i] = DIR_GROUP_NONE;
-	memset(set->caller_bm, 0, sizeof(set->caller_bm));
+		group_map[i] = DIR_GROUP_NONE;
+	memset(caller_bm, 0,
+	       ((TOSYA_APP_SPAN + 63u) / 64u) * sizeof(*caller_bm));
 	if (npairs == 0u)
-		return true;
+		return 0;
 
 	raw = kvzalloc((size_t)npairs * sizeof(u32), GFP_KERNEL);
 	wild = kvzalloc((size_t)npairs * sizeof(u32), GFP_KERNEL);
@@ -162,7 +169,7 @@ bool dir_names_group_build(struct dir_names *set)
 		goto out;
 
 	for (i = 0; i < slots; i++) {
-		const u32 pair = set->pair[i];
+		const u32 pair = pair_tab[i];
 		u32 app, ent;
 
 		if (pair == 0u)
@@ -198,16 +205,16 @@ bool dir_names_group_build(struct dir_names *set)
 		goto out;
 
 	if (nwild > 0u) {
-		const u16 wg = set->ngroups++;
+		const u16 wg = ngroups++;
 
 		metas[wg].hash = dir_ent_list_hash(wild, nwild);
 		metas[wg].off = nents_used;
 		metas[wg].len = nwild;
 		memcpy(gents + nents_used, wild, (size_t)nwild * sizeof(u32));
 		nents_used += nwild;
-		set->wild_group = wg;
+		wild_group = wg;
 		for (i = 0; i < TOSYA_APP_SPAN; i++)
-			set->group_map[i] = wg;
+			group_map[i] = wg;
 	}
 
 	i = 0;
@@ -248,15 +255,18 @@ bool dir_names_group_build(struct dir_names *set)
 				merged[nm++] = v;
 		}
 		h = dir_ent_list_hash(merged, nm);
-		for (g = 0; g < set->ngroups; g++) {
+		for (g = 0; g < ngroups; g++) {
 			if (metas[g].len == nm && metas[g].hash == h &&
 			    memcmp(gents + metas[g].off, merged,
 				   (size_t)nm * sizeof(u32)) == 0)
 				break;
 		}
-		if (g == set->ngroups) {
-			if (set->ngroups >= DIR_GROUP_NONE)
+		if (g == ngroups) {
+			if (ngroups >= DIR_GROUP_NONE ||
+			    nm > TOSYA_DIR_REL_MAX - nents_used) {
+				rc = -E2BIG;
 				goto out;
+			}
 			if (nents_used + nm > nents_cap) {
 				u32 next_cap = nents_cap * 2u;
 				u32 *grown;
@@ -279,41 +289,69 @@ bool dir_names_group_build(struct dir_names *set)
 			memcpy(gents + nents_used, merged,
 			       (size_t)nm * sizeof(u32));
 			nents_used += nm;
-			set->ngroups++;
+			ngroups++;
 		}
-		set->group_map[app] = (u16)g;
+		group_map[app] = (u16)g;
 		i = a_end;
 	}
 
 	if (nents_used > 0u) {
 		u32 g, k;
 
-		set->gpairs =
+		*gpairs_out =
 			kvzalloc((size_t)nents_used * sizeof(u32), GFP_KERNEL);
-		if (set->gpairs == NULL)
+		if (*gpairs_out == NULL)
 			goto out;
-		for (g = 0; g < set->ngroups; g++) {
+		for (g = 0; g < ngroups; g++) {
 			for (k = 0; k < metas[g].len; k++)
-				set->gpairs[set->ngpairs++] = DIR_PAIR_MAKE(
+				(*gpairs_out)[ngpairs++] = DIR_PAIR_MAKE(
 					g, gents[metas[g].off + k] + 1u);
 		}
 	}
-	if (set->wild_group != DIR_GROUP_NONE) {
-		memset(set->caller_bm, 0xff, sizeof(set->caller_bm));
+	if (wild_group != DIR_GROUP_NONE) {
+		memset(caller_bm, 0xff,
+		       ((TOSYA_APP_SPAN + 63u) / 64u) * sizeof(*caller_bm));
 	} else {
 		for (i = 0; i < TOSYA_APP_SPAN; i++) {
-			if (set->group_map[i] != DIR_GROUP_NONE)
-				set->caller_bm[i >> 6] |= 1ull << (i & 63u);
+			if (group_map[i] != DIR_GROUP_NONE)
+				caller_bm[i >> 6] |= 1ull << (i & 63u);
 		}
 	}
-	ok = true;
+	*ngpairs_out = ngpairs;
+	*wild_group_out = wild_group;
+	*ngroups_out = ngroups;
+	rc = 0;
 out:
 	kvfree(gents);
 	kvfree(metas);
 	kvfree(merged);
 	kvfree(wild);
 	kvfree(raw);
-	return ok;
+	return rc;
+}
+
+int dir_names_group_build(struct dir_names *set)
+{
+	int rc = dir_group_build_table(set, set->pair, set->pair_bits,
+				       set->group_map, set->caller_bm,
+				       &set->gpairs, &set->ngpairs,
+				       &set->wild_group, &set->ngroups);
+	if (rc != 0)
+		return rc;
+	if (set->has_derived) {
+		rc = dir_group_build_table(
+			set, set->pkg_pair, set->pkg_pair_bits,
+			set->pkg.group_map, set->pkg.caller_bm,
+			&set->pkg.gpairs, &set->pkg.ngpairs,
+			&set->pkg.wild_group, &set->pkg.ngroups);
+		if (rc != 0) {
+			kvfree(set->gpairs);
+			set->gpairs = NULL;
+			set->ngpairs = 0;
+			return rc;
+		}
+	}
+	return 0;
 }
 
 /*
@@ -349,21 +387,23 @@ static bool dir_index_prep_ents(const struct dir_names *set,
 }
 
 /*
- * Lay @set out in @ix using single-cacheline 3-way buckets with @ix->ph_a over
- * the deduplicated rule-set groups already built on @set.
+ * Lay the selected view out in @ix using single-cacheline 3-way buckets with
+ * @ix->ph_a over the deduplicated rule-set groups already built on @set.
  */
-static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
+static int dir_index_fill(struct dir_index *ix, const u16 *group_map,
+			  const u64 *caller_bm, u16 wild_group, u16 ngroups,
+			  const u32 *gpairs, u32 ngpairs,
 			  const struct dir_ent_meta *meta,
 			  const struct dir_mask_val *masks)
 {
 	u32 i;
 
-	ix->group = set->group_map;
-	ix->caller_bm = set->caller_bm;
-	ix->wild_group = set->wild_group;
-	ix->ngroups = set->ngroups;
-	for (i = 0; i < set->ngpairs; i++) {
-		const u32 pair = set->gpairs[i];
+	ix->group = group_map;
+	ix->caller_bm = caller_bm;
+	ix->wild_group = wild_group;
+	ix->ngroups = ngroups;
+	for (i = 0; i < ngpairs; i++) {
+		const u32 pair = gpairs[i];
 		const u32 grp = DIR_PAIR_APP(pair);
 		const u32 ent = DIR_PAIR_ENT(pair) - 1u;
 		const struct dir_ent_meta *m = &meta[ent];
@@ -379,11 +419,19 @@ static int dir_index_fill(struct dir_index *ix, const struct dir_names *set,
 }
 
 /*
- * Build one parent's single-cacheline 3-way index of @set.
+ * Build one parent's single-cacheline 3-way index of @set for @scope.
  */
-struct dir_index *dir_index_build(const struct dir_names *set,
-				  const struct dentry *parent)
+struct dir_index *dir_index_build_scoped(const struct dir_names *set,
+					 const struct dentry *parent, u32 scope,
+					 u32 budget, int *error)
 {
+	const bool use_pkg = (scope == DIR_SCOPE_PACKAGE && set->has_derived);
+	const u16 *group_map = use_pkg ? set->pkg.group_map : set->group_map;
+	const u64 *caller_bm = use_pkg ? set->pkg.caller_bm : set->caller_bm;
+	const u16 wild_group = use_pkg ? set->pkg.wild_group : set->wild_group;
+	const u16 ngroups = use_pkg ? set->pkg.ngroups : set->ngroups;
+	const u32 *gpairs = use_pkg ? set->pkg.gpairs : set->gpairs;
+	const u32 ngpairs = use_pkg ? set->pkg.ngpairs : set->ngpairs;
 	const u32 nent = set->nent;
 	const u32 entries = nent != 0u ? nent : 1u;
 	struct dir_ent_meta *meta =
@@ -392,6 +440,7 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		kvzalloc((size_t)entries * sizeof(*tmp_masks), GFP_KERNEL);
 	u32 bits;
 
+	*error = -ENOMEM;
 #ifdef __KERNEL__
 	BUILD_BUG_ON(sizeof(struct dir_bucket) != 64);
 	BUILD_BUG_ON(TOSYA_NAME_MAX > 255u);
@@ -404,7 +453,7 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		return NULL;
 	}
 
-	for (bits = dir_index_bits(set->ngpairs); bits <= DIR_BUCKET_BITS_MAX;
+	for (bits = dir_index_bits(ngpairs); bits <= DIR_BUCKET_BITS_MAX;
 	     bits++) {
 		const u32 nbuckets = 1u << bits;
 		const size_t buckets_bytes =
@@ -422,6 +471,11 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		total += (size_t)entries * sizeof(u32) + 8u;
 		total += (size_t)entries * sizeof(u32) + 8u;
 #endif
+		if (total > budget) {
+			*error = -E2BIG;
+			break;
+		}
+		*error = -ENOMEM;
 		ix = kvzalloc(total, GFP_KERNEL);
 		if (ix == NULL) {
 			kvfree(meta);
@@ -461,10 +515,12 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 		ix->bytes = (u32)total;
 		for (seed = 0; seed < DIR_PH_SEEDS; seed++) {
 			ix->ph_a = dir_ph_seeds[seed];
-			if (dir_index_fill(ix, set, meta, tmp_masks) ==
-			    DIR_FILL_OK) {
+			if (dir_index_fill(ix, group_map, caller_bm, wild_group,
+					   ngroups, gpairs, ngpairs, meta,
+					   tmp_masks) == DIR_FILL_OK) {
 				kvfree(meta);
 				kvfree(tmp_masks);
+				*error = 0;
 				return ix;
 			}
 			memset(ix->bucket, 0, buckets_bytes);
@@ -475,9 +531,56 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 #endif
 		}
 		kvfree(ix);
+		*error = -ENOSPC;
 	}
 	kvfree(meta);
 	kvfree(tmp_masks);
 	return NULL;
+}
+
+struct dir_index *dir_index_build_budget(const struct dir_names *set,
+					 const struct dentry *parent,
+					 u32 budget, int *error)
+{
+	return dir_index_build_scoped(set, parent, DIR_SCOPE_ALL, budget,
+				      error);
+}
+
+/*
+ * Charge the resulting resident set. The caller holds g_dir_lock, so only
+ * eviction can remove indices while we sum them under RCU. A replacement
+ * excludes its stable guard slot even when the parent's dentry address changed.
+ */
+struct dir_index *dir_index_build_for(const struct dir_names *set,
+				      const struct dentry *parent, u32 scope,
+				      const struct dir_guard *replace)
+{
+	u32 i, used = 0;
+	int error;
+	bool over = false;
+	rcu_read_lock();
+	for (i = 0; i < READ_ONCE(g_dir_pool_hwm); i++) {
+		const struct dir_index *ix = rcu_dereference(g_dir_pool[i].idx);
+		if (ix == NULL || &g_dir_pool[i] == replace)
+			continue;
+		if (ix->bytes > TOSYA_DIR_INDEX_BUDGET - used) {
+			over = true;
+			break;
+		}
+		used += ix->bytes;
+	}
+	rcu_read_unlock();
+	if (over)
+		return NULL;
+	return dir_index_build_scoped(set, parent, scope,
+				      TOSYA_DIR_INDEX_BUDGET - used, &error);
+}
+
+struct dir_index *dir_index_build(const struct dir_names *set,
+				  const struct dentry *parent,
+				  const struct dir_guard *replace)
+{
+	return dir_index_build_for(
+		set, parent, replace ? replace->scope : DIR_SCOPE_ALL, replace);
 }
 /* TOSYA_DIR_END */

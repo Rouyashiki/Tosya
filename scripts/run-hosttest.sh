@@ -16,12 +16,12 @@ mkdir -p build
 export TMPDIR="$PWD/build"
 
 out=build/policy_host_test
-cc -O1 -g -D_GNU_SOURCE -pthread -DTOSYA_HOST_TEST -I src -I scripts/hosttest -I src/include -o "$out" scripts/policy_host_test.c
+clang -std=c2x -O1 -g -D_GNU_SOURCE -pthread -DTOSYA_HOST_TEST -I src -I scripts/hosttest -I src/include -o "$out" scripts/policy_host_test.c
 "$out"
 
 # Unified callsite BL hook engine: veneer encoding and BL instruction scanner.
 callsite=build/callsite_test
-clang -std=c23 -O1 -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -pthread -I src -I src/include -I scripts -o "$callsite" \
+clang -std=c2x -O1 -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -pthread -I src -I src/include -I scripts -o "$callsite" \
   scripts/callsite_test.c src/callsite.c
 "$callsite"
 
@@ -30,10 +30,27 @@ clang -std=c23 -O1 -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -pthread -I 
 # hidden from, the inode for everyone else, and no dentry left to answer for either.
 python3 scripts/extract_dir.py
 dir=build/dir_test
-clang -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -std=c23 -O1 -g \
+clang -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -std=c2x -O1 -g \
   -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
   -Werror=invalid-pp-token -I build -o "$dir" scripts/dir_host_test.c
 "$dir"
+
+# Large rule transaction, resource boundaries, and every allocation failure.
+capacity=build/dir_capacity_test
+clang -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -std=c2x -O1 -g \
+  -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+  -I build -o "$capacity" scripts/dir_capacity_test.c
+"$capacity"
+
+# Repeated publication must retain the input names and reclaim every old index.
+leak=build/dir_leak_test
+clang -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -std=c2x -O1 -g \
+  -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-but-set-variable \
+  -I build -o "$leak" scripts/dir_collide_test.c
+"$leak" leak
+"$leak" leak-device
+
+python3 scripts/test-soft-reboot.py
 
 # Same sources, one more round under ASan/UBSan: a proxy outliving its owner is not
 # a warning, it is a fault the first time it runs.
@@ -45,7 +62,7 @@ clang -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -std=c23 -O1
 # though its path could not be stored.
 python3 scripts/extract_shadow.py
 shadow=build/shadow_test
-clang -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -std=c23 -O1 -g \
+clang -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -std=c2x -O1 -g \
   -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable \
   -DTOSYA_SHADOW_TEST -Werror=invalid-pp-token -I build -I src/include -I scripts/hosttest -o "$shadow" \
   scripts/shadow_host_test.c
@@ -59,7 +76,7 @@ done
 # it is there to see is a record freed while a reader could still be inside it, or a lock order that
 # does not exist. It is built apart because the address sanitizer and this one cannot share a run.
 tsan=build/shadow_tsan
-clang -fsanitize=thread -fno-omit-frame-pointer -pthread -std=c23 -O1 -g \
+clang -fsanitize=thread -fno-omit-frame-pointer -pthread -std=c2x -O1 -g \
   -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable \
 -DTOSYA_SHADOW_TEST   -Werror=invalid-pp-token -I build -I src/include -I scripts/hosttest -o "$tsan" \
   scripts/shadow_host_test.c
@@ -70,19 +87,26 @@ TSAN_OPTIONS="suppressions=$PWD/scripts/tsan.supp" timeout 600 "$tsan" contend
 # in one of them is still a fault. The thread sanitizer is not repeated here, because none of these
 # three has a second thread to share anything with.
 asan=build/policy_host_test_asan
-cc -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -D_GNU_SOURCE -pthread \
+clang -std=c2x -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -D_GNU_SOURCE -pthread \
   -DTOSYA_HOST_TEST -I src -I scripts/hosttest -I src/include -o "$asan" \
   scripts/policy_host_test.c
 "$asan"
 
 asan=build/callsite_test_asan
-clang -fsanitize=address,undefined -fno-omit-frame-pointer -std=c23 -O1 -g \
+clang -fsanitize=address,undefined -fno-omit-frame-pointer -std=c2x -O1 -g \
   -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -pthread -I src -I src/include -I scripts \
   -o "$asan" scripts/callsite_test.c src/callsite.c
 "$asan"
 
 plain=build/dir_test_plain
-clang -std=c23 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+clang -std=c2x -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
   -I build -o "$plain" scripts/dir_host_test.c
 "$plain"
 
+transaction=build/policy_transaction_test
+clang -std=c2x -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
+  -D_GNU_SOURCE -pthread -DTOSYA_HOST_TEST -I src -I scripts/hosttest -I src/include \
+  -o "$transaction" scripts/policy_transaction_test.c
+"$transaction"
+
+python3 scripts/test-netlink-flow.py

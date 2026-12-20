@@ -18,6 +18,7 @@ namespace tosya_sync {
 namespace {
 
 constexpr int kRecvTimeoutSec = 3;
+constexpr int kEndRecvTimeoutSec = 30;
 
 static_assert(sizeof(PolicyPair) == sizeof(kaux_policy_rec));
 static_assert(offsetof(PolicyPair, caller) == offsetof(kaux_policy_rec, caller));
@@ -52,7 +53,7 @@ static_assert(NetlinkClient::kMaxBatchPayload <= KAUX_BATCH_BYTES);
             return -1;
         }
         const auto* nlh = static_cast<const nlmsghdr*>(buf);
-        if (nlh->nlmsg_len < NLMSG_HDRLEN) {
+        if (nlh->nlmsg_len < NLMSG_HDRLEN || std::cmp_greater(nlh->nlmsg_len, n)) {
             err_out = EPROTO;
             return -1;
         }
@@ -75,6 +76,16 @@ void NetlinkClient::close_socket() {
         fd_ = -1;
     }
     family_id_ = 0;
+    recv_timeout_sec_ = 0;
+}
+
+void NetlinkClient::set_recv_timeout(int seconds) {
+    if (fd_ < 0 || recv_timeout_sec_ == seconds)
+        return;
+    timeval tv{};
+    tv.tv_sec = seconds;
+    if (::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0)
+        recv_timeout_sec_ = seconds;
 }
 
 bool NetlinkClient::ensure_connected() {
@@ -96,9 +107,7 @@ bool NetlinkClient::ensure_connected() {
         return false;
     }
 
-    timeval tv{};
-    tv.tv_sec = kRecvTimeoutSec;
-    (void)::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    set_recv_timeout(kRecvTimeoutSec);
 #ifdef NETLINK_CAP_ACK
     const int cap_ack = 1;
     (void)::setsockopt(fd_, SOL_NETLINK, NETLINK_CAP_ACK, &cap_ack, sizeof(cap_ack));
@@ -181,7 +190,8 @@ bool NetlinkClient::ensure_connected() {
     return false;
 }
 
-bool NetlinkClient::send_cmd_ack(std::uint8_t cmd, std::span<const AttrSpec> attrs) {
+bool NetlinkClient::send_cmd_ack(std::uint8_t cmd, std::span<const AttrSpec> attrs,
+                                 int timeout_sec) {
     if (!ensure_connected())
         return false;
 
@@ -216,45 +226,57 @@ bool NetlinkClient::send_cmd_ack(std::uint8_t cmd, std::span<const AttrSpec> att
     }
     nlh->nlmsg_len = static_cast<std::uint32_t>(total);
 
-    if (!send_all_nl(fd_, buf.data(), total, last_err_)) {
-        close_socket();
-        return false;
-    }
-
-    std::uint8_t rep[512];
-    const ssize_t n = recv_nl_seq(fd_, rep, sizeof(rep), seq, last_err_);
-    if (n < 0) {
-        close_socket();
-        return false;
-    }
-
-    const auto* rh = reinterpret_cast<const nlmsghdr*>(rep);
-    if (rh->nlmsg_type == NLMSG_ERROR) {
-        if (static_cast<std::size_t>(n) < NLMSG_HDRLEN + sizeof(nlmsgerr) ||
-            rh->nlmsg_len < NLMSG_HDRLEN + sizeof(nlmsgerr)) {
-            last_err_ = EPROTO;
+    const bool override_timeout = timeout_sec > 0 && timeout_sec != kRecvTimeoutSec;
+    if (override_timeout)
+        set_recv_timeout(timeout_sec);
+    const bool ok = [&]() -> bool {
+        if (!send_all_nl(fd_, buf.data(), total, last_err_)) {
             close_socket();
             return false;
         }
-        const auto* err = reinterpret_cast<const nlmsgerr*>(NLMSG_DATA(rh));
-        if (err->error == 0) {
-            last_err_ = 0;
-            return true;
-        }
-        last_err_ = err->error < 0 ? -err->error : EIO;
-        if (last_err_ == ENOENT || last_err_ == EPROTONOSUPPORT)
-            close_socket();
-        return false;
-    }
 
-    last_err_ = 0;
-    return true;
+        std::uint8_t rep[512];
+        const ssize_t n = recv_nl_seq(fd_, rep, sizeof(rep), seq, last_err_);
+        if (n < 0) {
+            close_socket();
+            return false;
+        }
+
+        const auto* rh = reinterpret_cast<const nlmsghdr*>(rep);
+        if (rh->nlmsg_type == NLMSG_ERROR) {
+            if (static_cast<std::size_t>(n) < NLMSG_HDRLEN + sizeof(nlmsgerr) ||
+                rh->nlmsg_len < NLMSG_HDRLEN + sizeof(nlmsgerr)) {
+                last_err_ = EPROTO;
+                close_socket();
+                return false;
+            }
+            const auto* err = reinterpret_cast<const nlmsgerr*>(NLMSG_DATA(rh));
+            if (err->error == 0) {
+                last_err_ = 0;
+                return true;
+            }
+            last_err_ = err->error < 0 ? -err->error : EIO;
+            if (last_err_ == ENOENT || last_err_ == EPROTONOSUPPORT)
+                close_socket();
+            return false;
+        }
+
+        last_err_ = EPROTO;
+        close_socket();
+        return false;
+    }();
+    if (override_timeout)
+        set_recv_timeout(kRecvTimeoutSec);
+    return ok;
 }
 
-bool NetlinkClient::send_begin(std::uint32_t kind) {
-    const AttrSpec attr{.type = KAUX_ATTR_KIND, .data = &kind, .len = sizeof(kind)};
+bool NetlinkClient::send_begin(std::uint32_t kind, const kaux_rule_counts* counts) {
+    const AttrSpec attrs[] = {
+        {.type = KAUX_ATTR_KIND, .data = &kind, .len = sizeof(kind)},
+        {.type = KAUX_ATTR_COUNTS, .data = counts, .len = sizeof(kaux_rule_counts)},
+    };
     for (int attempt = 0; attempt < 4; ++attempt) {
-        if (send_cmd_ack(KAUX_CMD_BEGIN, std::span<const AttrSpec>(&attr, 1)))
+        if (send_cmd_ack(KAUX_CMD_BEGIN, std::span(attrs).first(counts ? 2 : 1)))
             return true;
         if (last_err_ != EBUSY)
             return false;
@@ -263,23 +285,20 @@ bool NetlinkClient::send_begin(std::uint32_t kind) {
     return false;
 }
 
-bool NetlinkClient::send_batch(std::uint32_t count, const void* records, std::size_t len) {
-    if (len == 0) {
-        const AttrSpec attr{.type = KAUX_ATTR_COUNT, .data = &count, .len = sizeof(count)};
-        return send_cmd_ack(KAUX_CMD_BATCH, std::span<const AttrSpec>(&attr, 1));
-    }
-    const AttrSpec attrs[2] = {
+bool NetlinkClient::send_batch(std::uint32_t count, const void* records, std::size_t len,
+                               std::optional<std::uint32_t> section) {
+    const AttrSpec attrs[] = {
         {.type = KAUX_ATTR_COUNT, .data = &count, .len = sizeof(count)},
         {.type = KAUX_ATTR_RECORDS, .data = records, .len = len},
+        {.type = KAUX_ATTR_SECTION,
+         .data = section ? &*section : nullptr,
+         .len = sizeof(std::uint32_t)},
     };
-    return send_cmd_ack(KAUX_CMD_BATCH, attrs);
+    return send_cmd_ack(KAUX_CMD_BATCH, std::span(attrs).first(section ? 3 : 2));
 }
 
-bool NetlinkClient::send_end(std::uint32_t flags) {
-    if (flags == 0u)
-        return send_cmd_ack(KAUX_CMD_END, {});
-    const AttrSpec attr{.type = KAUX_ATTR_FLAGS, .data = &flags, .len = sizeof(flags)};
-    return send_cmd_ack(KAUX_CMD_END, std::span<const AttrSpec>(&attr, 1));
+bool NetlinkClient::send_end() {
+    return send_cmd_ack(KAUX_CMD_END, {}, kEndRecvTimeoutSec);
 }
 
 bool NetlinkClient::ping() {
@@ -365,72 +384,76 @@ std::optional<kaux_status> NetlinkClient::status() {
     return std::nullopt;
 }
 
-bool NetlinkClient::push_policy(std::span<const PolicyPair> pairs, bool defer_dir) {
-    if (pairs.size() > kMaxPairs) {
-        last_err_ = E2BIG;
+bool NetlinkClient::push_rules(const ExpandedPolicy& rules) {
+    if (rules.error || rules.uid_pairs.size() > KAUX_MAX_UID_PAIRS ||
+        rules.names.size() > KAUX_MAX_NAMES || rules.name_pairs.size() > KAUX_MAX_PACKAGE_PAIRS) {
+        last_err_ = rules.error ? rules.error : E2BIG;
         return false;
     }
-    if (!send_begin(KAUX_KIND_POLICY))
-        return false;
-
-    const std::size_t per_batch = kMaxBatchPayload / sizeof(kaux_policy_rec);
-    for (std::size_t off = 0; off < pairs.size(); off += per_batch) {
-        const std::size_t chunk = std::min(per_batch, pairs.size() - off);
-        if (!send_batch(static_cast<std::uint32_t>(chunk), pairs.data() + off,
-                        chunk * sizeof(kaux_policy_rec)))
-            return false;
-    }
-
-    return send_end(defer_dir ? KAUX_END_F_DEFER_DIR : 0u);
-}
-
-bool NetlinkClient::push_names(std::span<const HiddenName> names) {
-    for (const auto& item : names) {
-        const std::size_t pad = (item.name.size() + 3u) & ~std::size_t{3u};
-        if (item.name.size() > kMaxBatchPayload || sizeof(kaux_name_rec) + pad > kMaxBatchPayload) {
-            last_err_ = E2BIG;
+    for (const auto& name : rules.names) {
+        if (name.empty() || name.size() > KAUX_MAX_NAME_LEN || !is_valid_package_name(name)) {
+            last_err_ = EINVAL;
             return false;
         }
     }
-    if (!send_begin(KAUX_KIND_NAMES))
+    for (const auto& pair : rules.name_pairs) {
+        if (pair.name_id == 0 || pair.name_id > rules.names.size()) {
+            last_err_ = EINVAL;
+            return false;
+        }
+    }
+    const kaux_rule_counts counts{
+        .uid_pairs = static_cast<std::uint32_t>(rules.uid_pairs.size()),
+        .names = static_cast<std::uint32_t>(rules.names.size()),
+        .package_pairs = static_cast<std::uint32_t>(rules.name_pairs.size()),
+    };
+    if (!send_begin(KAUX_KIND_RULES, &counts))
+        return false;
+
+    const auto fixed = [&](const auto& records, std::uint32_t section) {
+        using Record = typename std::remove_cvref_t<decltype(records)>::value_type;
+        const auto per_batch = kMaxBatchPayload / sizeof(Record);
+        for (std::size_t off = 0; off < records.size(); off += per_batch) {
+            const auto n = std::min(per_batch, records.size() - off);
+            if (!send_batch(static_cast<std::uint32_t>(n), records.data() + off, n * sizeof(Record),
+                            section))
+                return false;
+        }
+        return true;
+    };
+    static_assert(sizeof(NamePair) == sizeof(kaux_name_pair));
+    static_assert(offsetof(NamePair, name_id) == offsetof(kaux_name_pair, name_id));
+    static_assert(std::is_trivially_copyable_v<NamePair>);
+    if (!fixed(rules.uid_pairs, KAUX_SECTION_UIDS))
         return false;
 
     std::vector<std::uint8_t> records;
     records.reserve(kMaxBatchPayload);
-
     std::size_t idx = 0;
-    while (idx < names.size()) {
+    while (idx < rules.names.size()) {
         records.clear();
         std::uint32_t count = 0;
-
-        while (idx < names.size()) {
-            const auto& item = names[idx];
-            const std::size_t nlen = item.name.size();
-            const std::size_t pad = (nlen + 3u) & ~std::size_t{3u};
-            const std::size_t rec_size = sizeof(kaux_name_rec) + pad;
-            if (count > 0 && records.size() + rec_size > kMaxBatchPayload)
+        while (idx < rules.names.size()) {
+            const auto& name = rules.names[idx];
+            const auto padded = (name.size() + 3u) & ~std::size_t{3u};
+            const auto bytes = sizeof(kaux_name_rec) + padded;
+            if (records.size() + bytes > kMaxBatchPayload)
                 break;
-            if (records.size() + rec_size > kMaxBatchPayload) {
-                last_err_ = E2BIG;
-                return false;
-            }
-
-            const std::size_t at = records.size();
-            records.resize(at + rec_size, 0);
-            kaux_name_rec rec{};
-            rec.caller = item.caller;
-            rec.name_len = static_cast<std::uint32_t>(nlen);
+            const auto at = records.size();
+            records.resize(at + bytes, 0);
+            const kaux_name_rec rec{
+                .name_id = static_cast<std::uint32_t>(idx + 1),
+                .name_len = static_cast<std::uint32_t>(name.size()),
+            };
             std::memcpy(records.data() + at, &rec, sizeof(rec));
-            std::memcpy(records.data() + at + sizeof(rec), item.name.data(), nlen);
-            ++count;
+            std::memcpy(records.data() + at + sizeof(rec), name.data(), name.size());
             ++idx;
+            ++count;
         }
-
-        if (!send_batch(count, records.data(), records.size()))
+        if (!send_batch(count, records.data(), records.size(), KAUX_SECTION_NAMES))
             return false;
     }
-
-    return send_end(0u);
+    return fixed(rules.name_pairs, KAUX_SECTION_RELATIONS) && send_end();
 }
 
 bool NetlinkClient::push_apks(std::span<const ApkEntry> entries) {
@@ -463,7 +486,7 @@ bool NetlinkClient::push_apks(std::span<const ApkEntry> entries) {
             return false;
     }
 
-    return send_end(0u);
+    return send_end();
 }
 
 }  // namespace tosya_sync
