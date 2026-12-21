@@ -3,6 +3,18 @@
 # Supports KernelSU (ksud insmod), APatch (apd insmod), and fallback insmod.
 # tosya.ko unlinks itself from /proc/modules after init, so active state is
 # probed via Generic Netlink v11 ('tosya-sync ping') rather than lsmod.
+tosya_set_desc() {
+  _dir="$1"
+  _msg="$2"
+  _extra="${3:-}"
+  [ -f "$_dir/cleanup.sh" ] || return 0
+  if [ -n "$_extra" ]; then
+    sh "$_dir/cleanup.sh" --set-description "$_msg" "$_extra" >/dev/null 2>&1 || true
+  else
+    sh "$_dir/cleanup.sh" --set-description "$_msg" >/dev/null 2>&1 || true
+  fi
+}
+
 tosya_load() {
   _moddir="$1"
   _ko="$_moddir/ko/tosya.ko"
@@ -19,11 +31,15 @@ tosya_load() {
     1) ;; # No compatible module responded.
     3)
       echo "[load] active tosya.ko in RAM has mismatched netlink ABI, full reboot required"
+      tosya_set_desc "$_moddir" \
+        "kernel⚠️ sync❌ | 内核模块已更新，请完整重启设备 / ABI mismatch, full reboot required"
       rm -f "$_guard"
       return 1
       ;;
     *)
       echo "[load] cannot run tosya-sync ping, full reboot required"
+      tosya_set_desc "$_moddir" \
+        "kernel❌ sync❌ | 同步组件无法运行，请重新刷入并完整重启 / cannot run tosya-sync, full reboot required"
       return 1
       ;;
   esac
@@ -31,7 +47,13 @@ tosya_load() {
   if [ -f "$_guard" ]; then
     echo "[load] previous boot did not reach boot_completed; auto-disabling module"
     rm -f "$_guard"
+    if read -r _auto_boot < /proc/sys/kernel/random/boot_id && [ -n "$_auto_boot" ]; then
+      mkdir -p "$_moddir/state" && printf '%s\n' "$_auto_boot" > "$_moddir/state/auto-disabled" || true
+    fi
     touch "$_moddir/disable"
+    tosya_set_desc "$_moddir" \
+      "startup❌ | 上次启动未完成已自动禁用，排查后再重新启用 / auto-disabled after incomplete boot" \
+      --allow-disabled
     return 1
   fi
   date '+%Y-%m-%d %H:%M:%S' > "$_guard" || return 1
@@ -39,6 +61,8 @@ tosya_load() {
 
   if [ ! -f "$_ko" ]; then
     echo "[load] missing $_ko (unsupported KMI on $(uname -r)), full reboot required"
+    tosya_set_desc "$_moddir" \
+      "kernel❌ sync❌ | 缺少匹配的内核模块，请重新刷入并完整重启 / missing tosya.ko, full reboot required"
     rm -f "$_guard"
     return 1
   fi
@@ -73,6 +97,8 @@ tosya_load() {
       _rc=$?
     else
       echo "[load] APatch apd lacks 'insmod'; upgrade APatch"
+      tosya_set_desc "$_moddir" \
+        "kernel❌ sync❌ | 当前 APatch 不支持加载内核模块，请升级 APatch / upgrade APatch for insmod support"
       rm -f "$_guard"
       return 1
     fi
@@ -92,6 +118,8 @@ tosya_load() {
   fi
 
   echo "[load] tosya netlink v11 did not come up, full reboot required"
+  tosya_set_desc "$_moddir" \
+    "kernel❌ sync❌ | 内核模块加载失败，请查看 Action 日志或完整重启 / kernel module load failed"
   rm -f "$_guard"
   return 1
 }

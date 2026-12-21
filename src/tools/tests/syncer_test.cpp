@@ -190,12 +190,12 @@ bool check_status(const SyncOptions& opts, Logger& log) {
         const auto last_log = read_file(opts.log_path);
         return !daemon.sync_now("retry") && read_file(opts.log_path) == last_log;
     };
-    if (!daemon.sync_now("startup") || !check_failure(ENOENT, "not reachable") ||
-        !check_failure(EPROTONOSUPPORT, "ABI mismatch") || !check_failure(ENOENT, "not reachable"))
+    if (!daemon.sync_now("startup") || !check_failure(ENOENT, "unreachable") ||
+        !check_failure(EPROTONOSUPPORT, "ABI mismatch") || !check_failure(ENOENT, "unreachable"))
         return false;
     transport.error = 0;
     return daemon.sync_now("recovery") &&
-           read_file(opts.status_prop_path).find("[active]") != std::string::npos;
+           read_file(opts.status_prop_path).find("kernel✅ sync✅") != std::string::npos;
 }
 
 bool check_timeout(SyncOptions opts, Transport& transport, Logger& log) {
@@ -299,7 +299,7 @@ bool check_rules_retry(SyncOptions opts, Logger& log) {
     transport.commit_on_error = true;
     transport.rule_fail_errno = ETIMEDOUT;
     if (daemon.sync_now("config/packages changed") || transport.rule_calls != 8 ||
-        read_file(opts.status_prop_path).find("commit not confirmed") == std::string::npos)
+        read_file(opts.status_prop_path).find("commit unconfirmed") == std::string::npos)
         return false;
     transport.rule_fail_errno = 0;
     if (!daemon.sync_now("retry") || transport.rule_calls != 9)
@@ -350,7 +350,9 @@ bool check_apk_retry_with_rejected_rules(SyncOptions opts, Logger& log, bool dro
     if (daemon.sync_now("retry") || transport.rule_calls != rules ||
         transport.apks.size() != (dropping ? 0u : 1u))
         return false;
-    return read_file(opts.status_prop_path).find("sync failed") != std::string::npos;
+    const auto description = read_file(opts.status_prop_path);
+    return description.find("sync❌") != std::string::npos &&
+           description.find("rule limit exceeded") != std::string::npos;
 }
 
 bool check_apk_replacement_retry(SyncOptions opts, Logger& log, bool change_uid) {
@@ -457,7 +459,7 @@ bool check_shared_uid_statistics(SyncOptions opts, Logger& log) {
     const auto description = read_file(opts.status_prop_path);
     std::ofstream(opts.config_override) << "{}";
     return synced && transport.rule_calls == 1 &&
-           description.find("2 callers") != std::string::npos;
+           description.find("2 target apps") != std::string::npos;
 }
 
 bool check_input_failure(SyncOptions opts, Logger& log) {
@@ -478,7 +480,7 @@ bool check_input_failure(SyncOptions opts, Logger& log) {
     std::ofstream(opts.packages_xml) << packages;
     std::ofstream(opts.config_override) << "{";
     if (daemon.sync_now("manual") || transport.st.rules_generation != generation ||
-        read_file(opts.status_prop_path).find("[sync failed] config") == std::string::npos)
+        read_file(opts.status_prop_path).find("failed to read config") == std::string::npos)
         return false;
     const auto log_before = read_file(opts.log_path);
     if (daemon.sync_now("retry") || read_file(opts.log_path) != log_before)
@@ -490,7 +492,7 @@ bool check_input_failure(SyncOptions opts, Logger& log) {
     generation = transport.st.rules_generation;
     std::ofstream(opts.packages_xml) << "not xml";
     if (daemon.sync_now("manual") || transport.st.rules_generation != generation ||
-        read_file(opts.status_prop_path).find("[sync failed] packages") == std::string::npos)
+        read_file(opts.status_prop_path).find("failed to read packages") == std::string::npos)
         return false;
     std::ofstream(opts.packages_xml) << packages;
     if (!daemon.sync_now("config/packages changed"))
@@ -1114,6 +1116,124 @@ bool check_unconfirmed_add(SyncOptions opts, Logger& log) {
     return next.run_daemon() == 0 && transport.st.apk_updates == 2 && transport.deletes == 0 &&
            transport.apks.size() == 1 && transport.apks.begin()->second == 10004;
 }
+
+bool check_status_prop_formatting(SyncOptions opts, Logger& log) {
+    opts.state_dir.clear();
+    const auto dir = opts.status_prop_path.parent_path() / "prop-format";
+    std::filesystem::create_directories(dir);
+    opts.status_prop_path = dir / "module.prop";
+    opts.config_override = dir / "hma_oss_config.json";
+    std::ofstream(opts.status_prop_path) << "id=tosya\ndescription=default\n";
+    std::ofstream(opts.packages_xml)
+        << R"(<packages><package name="test.caller" userId="10100"/><package name="test.target" userId="10200"/></packages>)";
+    std::ofstream(opts.config_override)
+        << R"({"scope":{"test.caller":{"extraAppList":["test.target"]}}})";
+    Transport transport;
+    transport.st.flags = KAUX_F_FIND_USER | KAUX_F_COMMIT_CREDS | KAUX_F_D_LOOKUP |
+                         KAUX_F_UNLOCK_INODE | KAUX_F_EVICT;
+    Syncer degraded(opts, transport, log);
+    if (!degraded.sync_now("startup"))
+        return false;
+    const auto deg_desc = read_file(opts.status_prop_path);
+    const bool deg_ok =
+        deg_desc.find("kernel⚠️ (missing fast lookup)") != std::string::npos &&
+        deg_desc.find("sync✅ | HMA: 1 target app, 1 hidden pkg") != std::string::npos;
+
+    transport.st.flags |= KAUX_F_DIR_COMPAT;
+    std::ofstream(opts.config_override)
+        << R"({"scope":{"test.caller":{"extraAppList":["test.target"],"applyPresets":[]}}})";
+    const bool compat_ok = degraded.sync_now("config/packages changed");
+    const auto compat_desc = read_file(opts.status_prop_path);
+    return deg_ok && compat_ok &&
+           compat_desc.find("kernel✅ sync✅ | HMA-OSS: 1 target app, 1 hidden pkg · dir-compat") !=
+               std::string::npos;
+}
+
+bool check_status_prop_disabled_guard(SyncOptions opts, Logger& log) {
+    opts.state_dir.clear();
+    const auto dir = opts.status_prop_path.parent_path() / "prop-disabled";
+    std::filesystem::create_directories(dir);
+    opts.status_prop_path = dir / "module.prop";
+    const auto disable = dir / "disable";
+    std::ofstream(opts.status_prop_path) << "id=tosya\ndescription=original\n";
+    std::ofstream(opts.config_override) << "{}";
+    std::ofstream{disable};
+    Transport transport;
+    transport.st.flags = KAUX_F_FIND_USER | KAUX_F_COMMIT_CREDS | KAUX_F_LOOKUP_FAST |
+                         KAUX_F_D_LOOKUP | KAUX_F_UNLOCK_INODE | KAUX_F_EVICT;
+    Syncer daemon(opts, transport, log);
+    if (!daemon.sync_now("startup") ||
+        read_file(opts.status_prop_path).find("description=original") == std::string::npos)
+        return false;
+    std::filesystem::remove(disable);
+    if (!daemon.sync_now("manual", true) ||
+        read_file(opts.status_prop_path).find("kernel✅ sync✅") == std::string::npos)
+        return false;
+
+    // External overwrites (both in-place and atomic rename, e.g. soft-reboot cleanup)
+    // must be refreshed even when the computed status string has not changed.
+    std::ofstream(opts.status_prop_path) << "id=tosya\ndescription=disabled⏸️ | external\n";
+    if (!daemon.sync_now("manual", true) ||
+        read_file(opts.status_prop_path).find("kernel✅ sync✅") == std::string::npos)
+        return false;
+    const auto ext_tmp = dir / "module.prop.ext";
+    std::ofstream(ext_tmp) << "id=tosya\ndescription=disabled⏸️ | replaced inode\n";
+    std::filesystem::rename(ext_tmp, opts.status_prop_path);
+    return daemon.sync_now("manual", true) &&
+           read_file(opts.status_prop_path).find("kernel✅ sync✅") != std::string::npos;
+}
+
+bool check_status_prop_startup_and_app_dirs(SyncOptions opts, Logger& log) {
+    const auto dir = opts.status_prop_path.parent_path() / "prop-edge";
+    std::filesystem::create_directories(dir / "state");
+    opts.state_dir = dir / "state";
+    opts.status_prop_path = dir / "module.prop";
+    opts.app_root = dir / "app";
+    std::filesystem::create_directories(opts.app_root);
+
+    // A daemon startup failure before sync_now("startup") must replace 'starting'.
+    std::ofstream(opts.status_prop_path) << "id=tosya\ndescription=kernel⏳ sync⏳ | starting\n";
+    std::ofstream(opts.state_dir / "previous-sync") << "unavailable\n";
+    Transport startup_transport;
+    startup_transport.st.flags = KAUX_F_FIND_USER | KAUX_F_COMMIT_CREDS | KAUX_F_LOOKUP_FAST |
+                                 KAUX_F_D_LOOKUP | KAUX_F_UNLOCK_INODE | KAUX_F_EVICT;
+    Syncer failed_daemon(opts, startup_transport, log);
+    if (failed_daemon.run_daemon() == 0)
+        return false;
+    const auto startup_desc = read_file(opts.status_prop_path);
+    if (startup_desc.find("kernel✅ sync❌") == std::string::npos ||
+        startup_desc.find("sync daemon startup failed") == std::string::npos)
+        return false;
+
+    // Early app-dir APK push failure must refresh module.prop to apk retry pending immediately.
+    opts.state_dir.clear();
+    std::ofstream(opts.packages_xml)
+        << R"(<packages><package name="test.caller" userId="10100"/><package name="test.target" userId="10200"/></packages>)";
+    std::ofstream(opts.config_override)
+        << R"({"scope":{"test.caller":{"extraAppList":["test.target"]}}})";
+    Transport app_transport;
+    app_transport.st.flags = startup_transport.st.flags;
+    Syncer daemon(opts, app_transport, log);
+    if (!daemon.sync_now("startup") ||
+        read_file(opts.status_prop_path).find("kernel✅ sync✅") == std::string::npos)
+        return false;
+
+    const auto early_pkg_dir = opts.app_root / "~~slotA" / "test.caller-abc";
+    std::filesystem::create_directories(early_pkg_dir);
+    std::ofstream(early_pkg_dir / "base.apk") << "apk";
+    app_transport.apk_fail_errno = EAGAIN;
+    if (daemon.handle_app_dirs({"~~slotA"}))
+        return false;
+    const auto pending_desc = read_file(opts.status_prop_path);
+    if (pending_desc.find("kernel✅ sync⏳") == std::string::npos ||
+        pending_desc.find("apk retry pending") == std::string::npos)
+        return false;
+
+    app_transport.apk_fail_errno = 0;
+    return daemon.sync_now("retry") &&
+           read_file(opts.status_prop_path).find("kernel✅ sync✅") != std::string::npos &&
+           read_file(opts.status_prop_path).find("apk retry pending") == std::string::npos;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1176,6 +1296,12 @@ int main(int argc, char** argv) {
            "timed-out manual completion cannot satisfy the next request");
     report(check_status(opts, log),
            "status tracks connection errors and suppresses duplicate warnings");
+    report(check_status_prop_formatting(opts, log),
+           "status prop renders kernel warnings, tool name, singular counts, and dir-compat");
+    report(check_status_prop_disabled_guard(opts, log),
+           "status prop skips updates while disabled, resumes, and refreshes external overrides");
+    report(check_status_prop_startup_and_app_dirs(opts, log),
+           "status prop reports early daemon startup failure and handle_app_dirs APK retry state");
     report(check_rules_retry(opts, log),
            "rules retry after changes, pause on capacity, recover and reconcile lost ACK");
     report(check_input_failure(opts, log),

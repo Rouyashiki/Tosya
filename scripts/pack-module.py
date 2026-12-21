@@ -178,6 +178,8 @@ def main() -> None:
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     scripts = [
         "customize.sh",
+        "cleanup.sh",
+        "uninstall.sh",
         "first-install.sh",
         "load.sh",
         "post-fs-data.sh",

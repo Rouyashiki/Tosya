@@ -7,9 +7,11 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -59,6 +61,68 @@ constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uin
     if (st.flags & KAUX_F_DIR_COMPAT)
         result += " [directory compatibility]";
     return result;
+}
+
+[[nodiscard]] std::string_view tool_display_name(Tool tool) {
+    return tool == Tool::HmaOss ? "HMA-OSS" : "HMA";
+}
+
+[[nodiscard]] std::string kernel_badge(const kaux_status& st) {
+    std::string missing;
+    const auto require = [&](std::uint32_t flag, std::string_view feature) {
+        if ((st.flags & flag) == 0) {
+            if (!missing.empty())
+                missing += ", ";
+            missing += feature;
+        }
+    };
+    require(KAUX_F_FIND_USER, "UID lookup");
+    require(KAUX_F_COMMIT_CREDS, "UID tracking");
+    if ((st.flags & KAUX_F_DIR_COMPAT) == 0)
+        require(KAUX_F_LOOKUP_FAST, "fast lookup");
+    require(KAUX_F_D_LOOKUP, "dir updates");
+    require(KAUX_F_UNLOCK_INODE, "inode init");
+    require(KAUX_F_EVICT, "inode reclaim");
+    // hidden_guards counts live parents only. HIDDEN also covers dormant parents.
+    if (st.hidden_names != 0 && st.hidden_guards == 0)
+        require(KAUX_F_HIDDEN, "dir guards");
+    return missing.empty() ? std::string{"kernel✅"} : "kernel⚠️ (missing " + missing + ")";
+}
+
+[[nodiscard]] bool module_inactive(const std::filesystem::path& prop_path) {
+    auto dir = prop_path.parent_path();
+    if (dir.empty())
+        dir = ".";
+    for (const char* marker : {"disable", "remove"}) {
+        struct stat st = {};
+        if (::lstat((dir / marker).c_str(), &st) == 0 || errno != ENOENT)
+            return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool is_not_supported(int err) {
+#if defined(EOPNOTSUPP) && EOPNOTSUPP != ENOTSUP
+    return err == ENOTSUP || err == EOPNOTSUPP;
+#else
+    return err == ENOTSUP;
+#endif
+}
+
+[[nodiscard]] bool write_all_fd(int fd, std::string_view data) {
+    std::size_t off = 0;
+    while (off < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (n == 0)
+            return false;
+        off += static_cast<std::size_t>(n);
+    }
+    return true;
 }
 
 [[nodiscard]] std::string rule_stage_name(std::uint32_t stage) {
@@ -666,16 +730,34 @@ void Syncer::report_status_failure() {
     const int error = transport_.last_errno();
     retry_blocked_ = error == EPROTONOSUPPORT;
     const auto state = error == EPROTONOSUPPORT ? Connection::AbiMismatch : Connection::Unreachable;
-    if (connection_ == state)
-        return;
-    connection_ = state;
+    if (connection_ != state) {
+        connection_ = state;
+        if (state == Connection::AbiMismatch) {
+            log_.warn("tosya.ko netlink ABI mismatch (expected v" +
+                      std::to_string(KAUX_FAMILY_VERSION) + "); reboot required");
+        } else {
+            log_.warn("tosya netlink family unreachable (errno=" + std::to_string(error) + ")");
+        }
+    }
     if (state == Connection::AbiMismatch) {
-        log_.warn("tosya.ko netlink ABI mismatch (expected v" +
-                  std::to_string(KAUX_FAMILY_VERSION) + "); reboot required");
-        update_status_prop("[reboot required] tosya.ko ABI mismatch");
+        update_status_prop(
+            "kernel⚠️ sync❌ | 内核模块已更新，请完整重启设备 / ABI mismatch, full reboot "
+            "required");
     } else {
-        log_.warn("tosya netlink family unreachable (errno=" + std::to_string(error) + ")");
-        update_status_prop("[waiting] tosya.ko not reachable");
+        update_status_prop(
+            "kernel❌ sync⏳ | 内核模块未响应，请完整重启设备 / kernel module unreachable (full "
+            "reboot required)");
+    }
+}
+
+void Syncer::report_daemon_startup_failure() {
+    if (const auto st = transport_.status()) {
+        update_status_prop(
+            kernel_badge(*st) +
+            " sync❌ | 同步守护进程启动或交接失败，请完整重启设备 / sync daemon startup failed, "
+            "full reboot required");
+    } else {
+        report_status_failure();
     }
 }
 
@@ -688,7 +770,14 @@ void Syncer::report_input_failure(std::string_view stage, int error, std::string
     if (input_failure_ != message)
         log_.warn(message);
     input_failure_ = message;
-    update_status_prop(message);
+    const std::string stage_str(stage);
+    const std::string prop_desc =
+        committed_generation_ != 0
+            ? "kernel✅ sync❌ | 读取 " + stage_str + " 失败，旧规则仍生效 / failed to read " +
+                  stage_str + " (previous rules active)"
+            : "kernel✅ sync❌ | 读取 " + stage_str +
+                  " 失败，请查看 Action 日志 / failed to read " + stage_str + " (check Action log)";
+    update_status_prop(prop_desc);
 }
 
 void Syncer::report_rules_failure(int error, const kaux_status& status, bool unconfirmed) {
@@ -707,7 +796,22 @@ void Syncer::report_rules_failure(int error, const kaux_status& status, bool unc
     if (rules_error_ != error)
         log_.warn(message);
     rules_error_ = error;
-    update_status_prop(message);
+    const bool has_prev = status.rules_generation != 0;
+    std::string prop_desc;
+    if (unconfirmed) {
+        prop_desc =
+            "kernel✅ sync⏳ | 规则提交未确认，正在重试 / rule commit unconfirmed (retrying)";
+    } else if (error == E2BIG || error == ENOSPC) {
+        prop_desc = has_prev ? "kernel✅ sync❌ | 隐藏规则超出内核上限，请精简 HMA "
+                               "列表（旧规则仍生效） / rule limit exceeded (previous rules active)"
+                             : "kernel✅ sync❌ | 隐藏规则超出内核上限，请精简 HMA 列表 / "
+                               "rule limit exceeded (no active rules)";
+    } else {
+        prop_desc = "kernel✅ sync❌ | 规则同步失败 (errno=" + std::to_string(error) +
+                    ")，请查看 Action 日志 / rules rejected (errno=" + std::to_string(error) +
+                    (has_prev ? ", previous rules active)" : ")");
+    }
+    update_status_prop(prop_desc);
 }
 
 bool Syncer::sync_now(std::string_view reason, bool force_refresh,
@@ -735,7 +839,6 @@ bool Syncer::sync_rules_and_apks(std::string_view reason, bool force_refresh,
     if (connection_ != Connection::Reachable) {
         retry_blocked_ = false;
         connection_ = Connection::Reachable;
-        last_prop_desc_.clear();
         warned_no_config_ = false;
         log_.info("tosya netlink family reachable again");
     }
@@ -755,8 +858,10 @@ bool Syncer::sync_rules_and_apks(std::string_view reason, bool force_refresh,
         if (!warned_no_config_) {
             warned_no_config_ = true;
             log_.warn("no readable HMA / HMA-OSS config found yet");
-            update_status_prop("[waiting] no HMA config found");
         }
+        update_status_prop(
+            "kernel✅ sync⏳ | 未找到 HMA 配置，请先在 HMA 中保存设置或解锁屏幕 / waiting for HMA "
+            "config");
         return false;
     }
     if (warned_no_config_) {
@@ -883,10 +988,7 @@ bool Syncer::sync_rules_and_apks(std::string_view reason, bool force_refresh,
             report_rules_failure(current->rules_errno ? -current->rules_errno : EAGAIN, *current);
             return false;
         }
-        std::string desc = format_status_summary(*current);
-        if (!apk_ok)
-            desc += " (apk retry pending)";
-        update_status_prop(desc);
+        update_status_prop(format_status_summary(*current, apk_ok));
     } else {
         // Do not leave a previous success visible if the final status read failed.
         report_status_failure();
@@ -1084,30 +1186,78 @@ bool Syncer::handle_app_dirs(const std::vector<std::string>& dirs) {
         apk_retry_pending_ = !apk_ok;
         if (!apk_ok)
             ok = false;
+        if (const auto current = transport_.status()) {
+            if (current->rules_generation == committed_generation_ && current->rules_errno == 0)
+                update_status_prop(format_status_summary(*current, apk_ok));
+        } else {
+            report_status_failure();
+            ok = false;
+        }
     }
     return ok;
 }
 
-std::string Syncer::format_status_summary(const kaux_status& st) const {
-    char buf[256];
-    (void)std::snprintf(buf, sizeof(buf),
-                        "%zu callers, %zu uid / %u dir rules, %u apks, %u guards, "
-                        "flags=0x%02x",
-                        active_callers_, pushed_rules_.uid_pairs.size(), st.hidden_names,
-                        st.apk_inodes, st.hidden_guards, st.flags);
-    std::string sync = st.rules_generation != 0 ? "[synced] " : "[waiting] ";
+std::string Syncer::format_status_summary(const kaux_status& st, bool apk_ok) const {
+    std::string_view sync_badge = "sync✅";
     if (st.rules_errno != 0)
-        sync = "[sync failed] ";
-    return health_summary(st) + " " + sync + buf;
+        sync_badge = "sync❌";
+    else if (st.rules_generation == 0 || !apk_ok)
+        sync_badge = "sync⏳";
+    const std::string_view tool =
+        cached_rules_ ? tool_display_name(cached_rules_->tool()) : std::string_view{"HMA"};
+    const std::size_t hidden_pkgs = pushed_rules_.names.size();
+    std::string desc = kernel_badge(st) + " " + std::string(sync_badge) + " | " +
+                       std::string(tool) + ": " + std::to_string(active_callers_) +
+                       (active_callers_ == 1u ? " target app, " : " target apps, ") +
+                       std::to_string(hidden_pkgs) +
+                       (hidden_pkgs == 1u ? " hidden pkg" : " hidden pkgs");
+    if (st.flags & KAUX_F_DIR_COMPAT)
+        desc += " · dir-compat";
+    if (!apk_ok)
+        desc += " · apk retry pending";
+    return desc;
 }
 
-void Syncer::update_status_prop(const std::string& desc) {
-    if (opts_.status_prop_path.empty() || desc == last_prop_desc_)
+void Syncer::update_status_prop(const std::string& desc) const {
+    if (opts_.status_prop_path.empty() || desc.empty() ||
+        desc.find_first_of("\r\n") != std::string::npos || desc.find('\0') != std::string::npos ||
+        module_inactive(opts_.status_prop_path))
+        return;
+
+    const LocalFd orig_fd(
+        ::open(opts_.status_prop_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (orig_fd.get() < 0)
+        return;
+    struct stat orig_st = {};
+    if (::fstat(orig_fd.get(), &orig_st) != 0 || !S_ISREG(orig_st.st_mode) || orig_st.st_size < 0 ||
+        std::cmp_greater(orig_st.st_size, kMaxConfigBytes))
         return;
 
     std::string content;
-    if (!read_text_file(opts_.status_prop_path, content))
+    content.resize(static_cast<std::size_t>(orig_st.st_size));
+    std::size_t off = 0;
+    while (off < content.size()) {
+        const ssize_t n = ::read(orig_fd.get(), content.data() + off, content.size() - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return;
+        }
+        if (n == 0)
+            break;
+        off += static_cast<std::size_t>(n);
+    }
+    content.resize(off);
+
+    std::array<char, 256> selinux_ctx{};
+    bool has_selinux = false;
+    const ssize_t ctx_len =
+        ::fgetxattr(orig_fd.get(), "security.selinux", selinux_ctx.data(), selinux_ctx.size());
+    if (ctx_len > 0) {
+        has_selinux = true;
+    } else if (ctx_len < 0 && errno != ENODATA && !is_not_supported(errno)) {
         return;
+    }
 
     std::string updated;
     updated.reserve(content.size() + desc.size() + 16);
@@ -1136,18 +1286,44 @@ void Syncer::update_status_prop(const std::string& desc) {
         updated.append(desc);
         updated.push_back('\n');
     }
-
-    const std::string tmp = opts_.status_prop_path.string() + ".tmp";
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0)
+    if (updated == content)
         return;
-    const ssize_t w = ::write(fd, updated.data(), updated.size());
-    ::close(fd);
-    if (std::cmp_equal(w, updated.size()) &&
-        ::rename(tmp.c_str(), opts_.status_prop_path.c_str()) == 0) {
-        last_prop_desc_ = desc;
+
+    auto dir_path = opts_.status_prop_path.parent_path();
+    if (dir_path.empty())
+        dir_path = ".";
+    static std::atomic<std::uint64_t> tmp_seq{0};
+    const std::uint64_t seq = tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+    const std::filesystem::path tmp_path =
+        dir_path / (".module.prop.tmp." + std::to_string(::getpid()) + "." + std::to_string(seq));
+    const auto raw_mode = static_cast<std::uint32_t>(orig_st.st_mode) & 07777u;
+    const mode_t mode = static_cast<mode_t>(raw_mode != 0u ? raw_mode : 0644u);
+
+    bool ok = false;
+    {
+        const LocalFd out_fd(
+            ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode));
+        if (out_fd.get() < 0)
+            return;
+
+        ok = ::fchmod(out_fd.get(), mode) == 0;
+        if (ok && has_selinux) {
+            if (::fsetxattr(out_fd.get(), "security.selinux", selinux_ctx.data(),
+                            static_cast<std::size_t>(ctx_len), 0) != 0 &&
+                !is_not_supported(errno)) {
+                ok = false;
+            }
+        }
+        ok = ok && write_all_fd(out_fd.get(), updated) && ::fsync(out_fd.get()) == 0;
+    }
+
+    if (ok && !module_inactive(opts_.status_prop_path) &&
+        ::rename(tmp_path.c_str(), opts_.status_prop_path.c_str()) == 0) {
+        const LocalFd dir_fd(::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (dir_fd.get() >= 0)
+            (void)::fsync(dir_fd.get());
     } else {
-        (void)::unlink(tmp.c_str());
+        (void)::unlink(tmp_path.c_str());
     }
 }
 
@@ -1238,15 +1414,21 @@ int Syncer::run_once() {
 
 int Syncer::run_daemon() {
     const auto lock = acquire_instance_lock(LockMode::Daemon);
-    if (lock == LockResult::Duplicate || lock == LockResult::Failed) {
+    if (lock == LockResult::Duplicate) {
         release_instance_lock();
-        return lock == LockResult::Duplicate && opts_.quiet ? 0 : 1;
+        return opts_.quiet ? 0 : 1;
+    }
+    if (lock == LockResult::Failed) {
+        release_instance_lock();
+        report_daemon_startup_failure();
+        return 1;
     }
 
     Watcher watcher;
     if (!watcher.open(opts_.config_override, opts_.packages_xml, opts_.users_dir, opts_.app_root,
                       log_)) {
         release_instance_lock();
+        report_daemon_startup_failure();
         return 1;
     }
 
@@ -1255,11 +1437,13 @@ int Syncer::run_daemon() {
     if (daemon_identity_.empty()) {
         log_.warn("cannot establish sync daemon identity");
         release_instance_lock();
+        report_daemon_startup_failure();
         return 1;
     }
     // Only a daemon with a published PID can accept forwarded syncs or retire.
     if (!write_lock_state()) {
         release_instance_lock();
+        report_daemon_startup_failure();
         return 1;
     }
     if (lock == LockResult::Handoff) {

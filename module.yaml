@@ -2,7 +2,7 @@
 schemaVersion: 1
 id: tosya
 name: Tosya
-summary: Standalone kernel module, try to solve hma's some problem
+summary: Kernel-level app hiding companion for Hide My Applist (HMA / HMA-OSS)
 description: README.md
 license: GPL-2.0
 homepage: https://github.com/Rouyashiki/Tosya

@@ -42,7 +42,7 @@ After disabling or uninstalling Tosya, **perform a full device reboot** to stop 
 
 `explain` and `list` read the local configuration even when `tosya.ko` is unavailable. Check `status` and the sync log to confirm the kernel received an update.
 
-The module description and `status` show `[degraded]` when the kernel reports missing capabilities or directory rules have no registered parents. Rule counts can still be nonzero. A dormant parent stays registered even when the live guard count is zero.
+The module description shows `kernel⚠️` and `status` shows `[degraded]` when the kernel reports missing capabilities or directory rules have no registered parents. Rule counts can still be nonzero. A dormant parent stays registered even when the live guard count is zero.
 
 When VFS inlining removes direct fast-walk call sites, Tosya automatically uses directory compatibility if its required paths are verified. Selection depends on the running kernel's call paths across supported KMIs. `DIR_COMPAT` in `status` identifies that backend; kernels with usable direct hooks keep using them.
 

@@ -89,10 +89,12 @@ private:
     [[nodiscard]] bool restore_apk_handoff();
     [[nodiscard]] bool write_lock_state() const;
     void report_status_failure();
+    void report_daemon_startup_failure();
     void report_rules_failure(int error, const kaux_status& status, bool unconfirmed = false);
     void report_input_failure(std::string_view stage, int error, std::string_view detail);
-    void update_status_prop(const std::string& desc);
-    [[nodiscard]] std::string format_status_summary(const kaux_status& st) const;
+    void update_status_prop(const std::string& desc) const;
+    [[nodiscard]] std::string format_status_summary(const kaux_status& st,
+                                                    bool apk_ok = true) const;
 
     SyncOptions opts_;
     TosyaTransport& transport_;
@@ -136,8 +138,6 @@ private:
     std::map<ApkId, PublishedApk> published_apks_;
     // Complete target for the accepted rule generation, including unsent ADDs.
     std::map<ApkId, ApkEntry> apk_target_;
-
-    std::string last_prop_desc_;
 };
 
 }  // namespace tosya_sync

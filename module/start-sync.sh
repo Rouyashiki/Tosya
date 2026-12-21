@@ -77,6 +77,8 @@ retire_previous_sync() {
   return 0
 }
 
+[ -f "$MODDIR/cleanup.sh" ] && sh "$MODDIR/cleanup.sh" --ensure-hook >/dev/null 2>&1 || true
+
 if [ -x "$MODDIR/bin/tosya-sync" ]; then
   (
     trap '' HUP

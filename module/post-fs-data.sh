@@ -4,17 +4,27 @@ cd "${0%/*}" || exit 1
 [ ! -f disable ] && [ ! -f remove ] || exit 0
 mkdir -p state || exit 1
 exec >>state/sync.log 2>&1
+set_desc() {
+  [ -f ./cleanup.sh ] && sh ./cleanup.sh --set-description "$1" >/dev/null 2>&1 || true
+}
+rm -f state/auto-disabled
+if [ -f ./cleanup.sh ] && ! sh ./cleanup.sh --ensure-hook; then
+  echo "[load] warning: failed to restore cleanup hook"
+fi
+set_desc "kernel⏳ sync⏳ | starting"
 marker=state/previous-sync
 pending=state/previous-sync.pending
 : >> "$pending" || exit 1
 if ! read -r boot_id < /proc/sys/kernel/random/boot_id || [ -z "$boot_id" ]; then
   echo "[load] cannot identify the running kernel, full reboot required"
+  set_desc "kernel❌ sync❌ | 无法确认内核启动状态，请完整重启设备 / boot state unreadable, full reboot required"
   exit 1
 fi
 
 last_boot=
 if [ -e state/boot-id ] && ! read -r last_boot < state/boot-id; then
   echo "[load] cannot read saved boot ID, full reboot required"
+  set_desc "kernel❌ sync❌ | 无法确认内核启动状态，请完整重启设备 / boot state unreadable, full reboot required"
   exit 1
 fi
 if [ "$last_boot" = "$boot_id" ]; then
@@ -27,6 +37,11 @@ if [ "$last_boot" = "$boot_id" ]; then
   fi
   echo unavailable > "$pending"
   echo "[load] same kernel boot without a confirmed sync handoff, full reboot required"
+  if [ -x ./bin/tosya-sync ] && ./bin/tosya-sync ping >/dev/null 2>&1; then
+    set_desc "kernel✅ sync❌ | 软重启交接未完成，请完整重启设备 / handoff unconfirmed, full reboot required"
+  else
+    set_desc "kernel❌ sync❌ | 启动或交接未完成，请完整重启设备 / startup unconfirmed, full reboot required"
+  fi
   exit 1
 fi
 

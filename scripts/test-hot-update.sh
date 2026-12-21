@@ -7,6 +7,10 @@ root=$(mktemp -d)
 live=$root/live
 staged=$root/staged
 export KSU=true
+export TOSYA_ADB_DIR=$root/adb
+export TOSYA_MODULE_DIR=$live
+export TOSYA_UPDATE_DIR=$root/adb/modules_update/tosya
+mkdir -p "$TOSYA_ADB_DIR"
 export STARTED=$root/started
 pid=
 stop_daemon() {
@@ -61,7 +65,8 @@ wait_for_launch() {
 }
 
 mkdir -p "$staged"/{ko,bin}
-cp module/{action,first-install,load,post-fs-data,service,start-sync}.sh "$staged/"
+cp module/{action,cleanup,first-install,load,post-fs-data,service,start-sync,uninstall}.sh "$staged/"
+cp module/module.prop "$staged/"
 sed "s|/data/adb/modules/tosya|$live|g" module/customize.sh > "$root/customize.sh"
 touch "$staged/ko/android14-6.1_arm64_tosya.ko"
 cat > "$staged/bin/tosya-sync" <<'EOF'
@@ -415,3 +420,71 @@ sh "$live/action-recover.sh" > "$root/action-recover.log" 2>&1 || true
 wait_for_start
 grep -q '^daemon-v1 ' "$live/state/sync.lock"
 echo 'PASS Action restarts a dead background daemon when module is active'
+
+# Exercise cleanup hook installation, soft/full reboot handling, crash-guard alert, and uninstall.
+stop_daemon
+hook=$TOSYA_ADB_DIR/service.d/.tosyacleanup.sh
+[ -f "$live/module.prop.orig" ] || abort 'missing module.prop.orig after install'
+[ -x "$hook" ] || abort 'missing executable cleanup hook after install'
+
+sh "$live/cleanup.sh" --set-description 'kernel✅ sync✅ | HMA-OSS: 1 target app, 2 hidden pkgs'
+touch "$live/disable"
+cp /proc/sys/kernel/random/boot_id "$live/state/boot-id"
+sh "$hook"
+grep -q 'disabled⏸️' "$live/module.prop" || abort 'soft reboot did not show disabled notice'
+[ -x "$hook" ] || abort 'soft reboot prematurely removed cleanup hook'
+echo 'PASS cleanup hook warns on soft reboot while disabled and keeps itself installed'
+
+echo 00000000-0000-4000-8000-000000000000 > "$live/state/boot-id"
+sh "$hook"
+cmp "$live/module.prop.orig" "$live/module.prop" || abort 'full reboot did not restore module.prop'
+[ ! -e "$hook" ] || abort 'full reboot did not remove cleanup hook'
+echo 'PASS cleanup hook restores module.prop.orig and self-deletes after full reboot'
+
+rm -f "$live/disable" "$live/state/booting" "$live/state/previous-sync.pending"
+echo 00000000-0000-4000-8000-000000000000 > "$live/state/boot-id"
+PATH="$root/no-flock" sh "$live/post-fs-data.sh"
+[ -x "$hook" ] || abort 'post-fs-data did not reinstall missing cleanup hook'
+echo 'PASS post-fs-data restores missing cleanup hook with restricted PATH'
+
+rm -f "$live/state/previous-sync.pending"
+touch "$STARTED.fail-ping" "$live/state/booting"
+echo 00000000-0000-4000-8000-000000000000 > "$live/state/boot-id"
+if PATH="$root/no-flock" sh "$live/post-fs-data.sh"; then
+  abort 'crash-guard did not abort load'
+fi
+[ -f "$live/disable" ] || abort 'crash-guard did not create disable marker'
+[ -s "$live/state/auto-disabled" ] || abort 'crash-guard did not record auto-disabled boot_id'
+grep -q 'startup❌' "$live/module.prop" || abort 'crash-guard did not update module description'
+grep -q 'auto-disabled' "$live/module.prop" || abort 'crash-guard description missing reason'
+sh "$hook"
+grep -q 'startup❌' "$live/module.prop" || abort 'cleanup hook overwrote same-boot crash alert'
+[ -x "$hook" ] || abort 'cleanup hook removed itself during crash-guard boot'
+echo 00000000-0000-4000-8000-000000000001 > "$live/state/auto-disabled"
+echo 00000000-0000-4000-8000-000000000001 > "$live/state/boot-id"
+sh "$hook"
+cmp "$live/module.prop.orig" "$live/module.prop" || abort 'next reboot did not clear crash alert'
+[ ! -e "$live/state/auto-disabled" ] || abort 'next reboot kept auto-disabled marker'
+[ ! -e "$hook" ] || abort 'next reboot kept cleanup hook after restoring crash alert'
+echo 'PASS crash-guard keeps alert for current boot and restores after next full reboot'
+
+rm -f "$live/disable"
+sh "$live/cleanup.sh" --install-hook
+[ -x "$hook" ] || abort 'failed to reinstall hook before zero-byte recovery test'
+for leftover in "$TOSYA_ADB_DIR"/.tosyacleanup.tmp.* "$TOSYA_ADB_DIR/service.d"/.tosyacleanup.tmp.*; do
+  [ ! -e "$leftover" ] || abort "left temporary hook file: $leftover"
+done
+touch "$live/disable"
+: > "$live/module.prop"
+echo 00000000-0000-4000-8000-000000000002 > "$live/state/boot-id"
+sh "$hook"
+cmp "$live/module.prop.orig" "$live/module.prop" || abort 'failed to recover zero-byte module.prop'
+[ ! -e "$hook" ] || abort 'kept cleanup hook after zero-byte module.prop recovery'
+echo 'PASS cleanup hook recovers a zero-byte module.prop from module.prop.orig'
+
+rm -f "$live/disable"
+sh "$live/cleanup.sh" --install-hook
+[ -x "$hook" ] || abort 'failed to reinstall hook before uninstall test'
+sh "$live/uninstall.sh"
+[ ! -e "$hook" ] || abort 'uninstall.sh did not remove cleanup hook'
+echo 'PASS uninstall.sh removes cleanup hook'

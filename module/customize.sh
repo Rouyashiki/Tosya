@@ -111,6 +111,16 @@ set_perm_recursive "$MODPATH" 0 0 0755 0644
 for f in "$MODPATH"/*.sh; do
   [ -f "$f" ] && chmod 0755 "$f"
 done
+if [ -f "$MODPATH/module.prop" ]; then
+  [ ! -L "$MODPATH/module.prop" ] && [ -f "$MODPATH/cleanup.sh" ] && [ ! -L "$MODPATH/cleanup.sh" ] ||
+    abort "! Invalid module metadata or cleanup script"
+  rm -f "$MODPATH/module.prop.orig" &&
+    cp "$MODPATH/module.prop" "$MODPATH/module.prop.orig" &&
+    chmod 0644 "$MODPATH/module.prop.orig" ||
+    abort "! Cannot save original module description"
+  sh "$MODPATH/cleanup.sh" --install-hook ||
+    abort "! Cannot install module cleanup hook"
+fi
 [ -d "$MODPATH/bin" ] && chmod 0755 "$MODPATH"/bin/*
 [ -f "$MODPATH/ko/tosya.ko" ] && chmod 0644 "$MODPATH/ko/tosya.ko"
 
