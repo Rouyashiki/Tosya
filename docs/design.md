@@ -126,9 +126,12 @@ setpriority / ioprio_set         -> -ESRCH when the request reaches USER lookup
 
 The USER branches of `getpriority`, `setpriority`, `ioprio_get`, and `ioprio_set` use `find_user()`
 to look up an existing `user_struct`. The fast-path stub in `hooks_asm.S` bypasses RCU for
-unruled callers, targets below `10000`, and root (`fsuid == 0`). For ruled callers (and pending
-isolated children when wildcard rules are active), `tosya_find_user_ruled()` queries the
-RCU-published policy snapshot and selects either the original UID or `uid | POLICY_UID_MASK_BIT`
+unruled callers and root (`fsuid == 0`), while routing every target UID of a ruled caller
+uniformly into `tosya_find_user_ruled()` so `uid < 10000` and `uid >= 10000` take the same path.
+For ruled callers (and pending isolated children when wildcard rules are active),
+`tosya_find_user_ruled()` queries the RCU-published policy snapshot, folds target eligibility
+(`target >= 10000` and non-self) branchlessly after the lookup, and selects either the original
+UID or `uid | POLICY_UID_MASK_BIT`
 (bit 30) via `csel`. Because bit 30 lies above `2 * UIDHASH_BITS` for every Linux UID hash table,
 the masked UID hashes into the target's own bucket without needing a replacement pool or runtime
 hash probing, while never matching a real UID or `INVALID_UID`. If the native lookup still returns

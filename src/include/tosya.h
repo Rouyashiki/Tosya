@@ -277,24 +277,31 @@ static __always_inline u64 tosya_select(u64 when_true, u64 when_false,
 #endif
 }
 
+static __always_inline u32 tosya_barrier_u32(u32 val)
+{
+#if defined(__aarch64__)
+	asm("" : "+r"(val));
+#endif
+	return val;
+}
+
 /*
  * Ruled-caller UID hiding check; caller has already verified either tag != 0
  * with active g_uid_callers[app] or pending isolated child (app ==
- * TOSYA_APP_SPAN for caller-0 wildcard rules), and target >= POLICY_APP_ID_MIN.
+ * TOSYA_APP_SPAN for caller-0 wildcard rules). Target eligibility (target >=
+ * POLICY_APP_ID_MIN and target != self) is folded branchlessly after the
+ * lookup so every target UID takes the same path.
  */
 static __always_inline u32 policy_query_ruled(u32 target, u32 app)
 {
 	const struct policy_hot *hot;
+	const u32 target_app = target % 100000u;
+	const u32 is_self = (u32)(app < POLICY_APP_ID_SPAN) &
+			    (u32)(target_app == app + POLICY_APP_ID_MIN);
+	const u32 eligible = tosya_barrier_u32(
+		(u32)(target >= POLICY_APP_ID_MIN) & (is_self ^ 1u));
 	u32 cid, res;
 
-	if (likely(app < POLICY_APP_ID_SPAN)) {
-		if (likely(target < 100000u)) {
-			if (target == app + POLICY_APP_ID_MIN)
-				return 0;
-		} else if (target % 100000u == app + POLICY_APP_ID_MIN) {
-			return 0;
-		}
-	}
 	rcu_read_lock();
 	// struct policy_hot is the first member of the snapshot, so this is the same object.
 	hot = (const struct policy_hot *)rcu_dereference(g_pol);
@@ -335,9 +342,11 @@ static __always_inline u32 policy_query_ruled(u32 target, u32 app)
 		const u32 wild = eq & (sl->flags >> 15);
 
 		res = (u32)tosya_select((u64)(target | POLICY_UID_MASK_BIT),
-					(u64)0, hit | wild);
+					(u64)0, (hit | wild) & eligible);
 	} else {
-		res = policy_lookup_slow((uid_t)target, hot, cid);
+		const u32 slow = policy_lookup_slow((uid_t)target, hot, cid);
+
+		res = (u32)tosya_select((u64)slow, (u64)0, eligible);
 	}
 	rcu_read_unlock();
 	return res;
@@ -350,16 +359,11 @@ static __always_inline u32 policy_query(uid_t target)
 	const u32 app = tag_app - 1u;
 
 	if (unlikely(tag_app == 0)) {
-		if (tosya_tag_pending()) {
-			if (unlikely((u32)target < POLICY_APP_ID_MIN))
-				return 0;
+		if (tosya_tag_pending())
 			return policy_query_ruled((u32)target, TOSYA_APP_SPAN);
-		}
 		policy_tagless_note();
 		return 0;
 	}
-	if (unlikely((u32)target < POLICY_APP_ID_MIN))
-		return 0;
 	if (likely(app < POLICY_APP_ID_SPAN &&
 		   !tosya_caller_active(g_uid_callers, app)))
 		return 0;

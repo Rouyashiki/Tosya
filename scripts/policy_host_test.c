@@ -146,6 +146,32 @@ static void check_tag_path(void)
 	if (tag != 377 || !hidden || policy_query(10457))
 		g_fail = 1;
 
+	/* Targets below POLICY_APP_ID_MIN and caller's own app UID (across users)
+	 * must always evaluate to 0 through the uniform ruled query path. */
+	if (policy_query(0) || policy_query(1000) || policy_query(8998) ||
+	    policy_query(9999)) {
+		printf("%-22s low uid hidden\n", "query: low uids");
+		g_fail = 1;
+	}
+	{
+		static u32 self_wild[] = { 0, 10376, 0, 110376 };
+
+		policy_apply(self_wild, 2);
+		if (policy_query(10376) || policy_query(110376)) {
+			printf("%-22s self uid hidden\n", "query: self uid");
+			g_fail = 1;
+		}
+	}
+
+	/* Pending isolated child applies wildcard rules only to >= 10000. */
+	policy_apply(wild, 1);
+	fake_current.thread_info.flags = TOSYA_TAG_PENDING;
+	if (!policy_query(10456) || policy_query(0) || policy_query(9999) ||
+	    policy_query(10457)) {
+		printf("%-22s bad pending query\n", "query: pending");
+		g_fail = 1;
+	}
+
 	fake_current.thread_info.flags = 0;
 }
 

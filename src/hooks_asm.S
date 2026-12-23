@@ -26,7 +26,6 @@
 
 #define OFF_ORIG(idx)		(OFF_FAST_ORIG + (idx) * 8)
 
-#define TOSYA_APP_MIN		10000
 #define TOSYA_APP_SPAN		10000
 #define TOSYA_SHADOW_DEV_MAX	4
 
@@ -59,9 +58,11 @@ SYM_FUNC_END(tosya_commit_creds_asm)
 
 /*
  * tosya_find_user_asm(kuid_t uid)
- * Tagged apps without UID hiding rules (and targets < 10000 or fsuid == 0)
- * bypass RCU and tail-call find_user() directly. Pending isolated children
- * inherit wildcard rules via app = TOSYA_APP_SPAN.
+ * Tagged apps without UID hiding rules (and fsuid == 0) bypass RCU and
+ * tail-call find_user() directly. Ruled callers enter tosya_find_user_ruled()
+ * uniformly for every target UID so uid < 10000 and uid >= 10000 execute the
+ * same path. Pending isolated children inherit wildcard rules via
+ * app = TOSYA_APP_SPAN.
  */
 	.balign 16
 SYM_FUNC_START(tosya_find_user_asm)
@@ -70,10 +71,8 @@ SYM_FUNC_START(tosya_find_user_asm)
 	ldr	x14, [x13]
 	ubfx	x9, x14, #40, #14
 	cbz	x9, .Lfu_tag_zero
-	mov	w11, #TOSYA_APP_MIN
-	cmp	w0, w11
-	b.lo	.Lfu_orig
 	sub	w10, w9, #1
+	mov	w11, #TOSYA_APP_SPAN
 	cmp	w10, w11
 	b.hs	.Lfu_orig
 	adrp	x11, g_uid_callers
@@ -91,9 +90,6 @@ SYM_FUNC_START(tosya_find_user_asm)
 	b	tosya_find_user_ruled
 .Lfu_tag_zero:
 	tbz	x14, #55, .Lfu_untagged
-	mov	w11, #TOSYA_APP_MIN
-	cmp	w0, w11
-	b.lo	.Lfu_orig
 	mov	w10, #TOSYA_APP_SPAN
 	b	.Lfu_check_root
 .Lfu_orig:
