@@ -25,6 +25,12 @@ clang -std=c2x -O1 -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -pthread -I 
   scripts/callsite_test.c src/callsite.c
 "$callsite"
 
+# Conflict detection matchers for incompatible modules and built-in configs.
+conflict=build/conflict_test
+clang -std=c2x -O1 -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -I src -I src/include -o "$conflict" \
+  scripts/conflict_test.c src/conflict.c
+"$conflict"
+
 # The directory guard: six protected parent inodes, one visible child, and a caller
 # identity the test sets. The matrix is the promise -- ENOENT for the caller a name is
 # hidden from, the inode for everyone else, and no dentry left to answer for either.
@@ -96,6 +102,12 @@ asan=build/callsite_test_asan
 clang -fsanitize=address,undefined -fno-omit-frame-pointer -std=c2x -O1 -g \
   -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -pthread -I src -I src/include -I scripts \
   -o "$asan" scripts/callsite_test.c src/callsite.c
+"$asan"
+
+asan=build/conflict_test_asan
+clang -fsanitize=address,undefined -fno-omit-frame-pointer -std=c2x -O1 -g \
+  -Wall -Wextra -Wno-unused-function -D_GNU_SOURCE -I src -I src/include \
+  -o "$asan" scripts/conflict_test.c src/conflict.c
 "$asan"
 
 plain=build/dir_test_plain

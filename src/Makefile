@@ -40,7 +40,7 @@ KBUILD_ARGS := M=$(MDIR)
 endif
 
 obj-m += tosya.o
-tosya-objs := main.o patch.o callsite.o probe.o a64_scan.o inline_alloc.o status.o \
+tosya-objs := main.o patch.o conflict.o callsite.o probe.o a64_scan.o inline_alloc.o status.o \
 	tag.o hooks.o hooks_asm.o inode_index.o inode_hook.o dir_mask.o \
 	dir_index.o dir_guard.o dir_hook.o dir_compat.o policy.o policy_build.o netlink.o
 

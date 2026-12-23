@@ -15,6 +15,31 @@ tosya_set_desc() {
   fi
 }
 
+tosya_detect_conflict() {
+  _proc_modules="${TOSYA_PROC_MODULES:-/proc/modules}"
+  _proc_config="${TOSYA_PROC_CONFIG:-/proc/config.gz}"
+  _sys_module_dir="${TOSYA_SYS_MODULE_DIR:-/sys/module}"
+  if { [ -r "$_proc_modules" ] && grep -Eq '^fgetpriority[[:space:]]' "$_proc_modules" 2>/dev/null; } ||
+    [ -d "$_sys_module_dir/fgetpriority" ]; then
+    echo "fgetpriority (loaded module)"
+    return 0
+  fi
+  if [ -r "$_proc_config" ]; then
+    if command -v gzip >/dev/null 2>&1; then
+      if gzip -dc "$_proc_config" 2>/dev/null | grep -qx 'CONFIG_FGETPRIORITY=y'; then
+        echo "CONFIG_FGETPRIORITY=y (built-in kernel config)"
+        return 0
+      fi
+    elif command -v zcat >/dev/null 2>&1; then
+      if zcat "$_proc_config" 2>/dev/null | grep -qx 'CONFIG_FGETPRIORITY=y'; then
+        echo "CONFIG_FGETPRIORITY=y (built-in kernel config)"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
 tosya_load() {
   _moddir="$1"
   _ko="$_moddir/ko/tosya.ko"
@@ -56,6 +81,14 @@ tosya_load() {
       --allow-disabled
     return 1
   fi
+  if _conflict="$(tosya_detect_conflict)"; then
+    echo "[load] conflict: $_conflict is incompatible with Tosya; refusing to load"
+    tosya_set_desc "$_moddir" \
+      "conflict❌ | 检测到冲突组件 fgetpriority，请禁用或卸载后完整重启 / conflicting fgetpriority detected, remove it and reboot"
+    rm -f "$_guard"
+    return 1
+  fi
+
   date '+%Y-%m-%d %H:%M:%S' > "$_guard" || return 1
   sync
 
@@ -115,6 +148,14 @@ tosya_load() {
   echo "[load] $_loader exit=$_rc at $(date '+%m-%d %H:%M:%S')"
   if "$_ctl" ping >/dev/null 2>&1; then
     return 0
+  fi
+
+  if _conflict="$(tosya_detect_conflict)"; then
+    echo "[load] conflict: $_conflict is incompatible with Tosya; refusing to load"
+    tosya_set_desc "$_moddir" \
+      "conflict❌ | 检测到冲突组件 fgetpriority，请禁用或卸载后完整重启 / conflicting fgetpriority detected, remove it and reboot"
+    rm -f "$_guard"
+    return 1
   fi
 
   echo "[load] tosya netlink v11 did not come up, full reboot required"

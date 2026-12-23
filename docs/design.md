@@ -13,6 +13,7 @@ a64_scan.c        abstract interpreter for recovering struct nameidata offsets f
 hooks.c           callsite BL handlers and install/fallback orchestration
 hooks_asm.S       zero-stack, zero-PAC ARM64 fast-path stubs with asm-offsets
 patch.c           kallsyms resolution, safe reads, instruction batches, and core-data pointer writes
+conflict.c        mutual-exclusion guard against conflicting modules (fgetpriority) and IKCONFIG
 inode_hook.c      per-file file_operations shadow open for naming isolated children
 inode_index.c     RCU-published two-bucket cuckoo index for tracked (dev, ino) pairs
 dir_mask.c        name hashing, synthetic mask generation, and generational mask pool
@@ -56,6 +57,18 @@ arguments, `NZCV`, and Shadow Call Stack (`x18`), and lands on `BTI c` / `PAC*SP
 rewritten `BL` instructions are verified and published atomically in a single `stop_machine()`
 pass via `aarch64_insn_patch_text_nosync()`, with a permanent module reference held prior to
 publication.
+
+## Conflict protection
+
+Before registering the module notifier, allocating policy tables, or patching any call site,
+`conflict.c` refuses kernels exposing conflicting symbols (`gphook_find_user`) or
+`CONFIG_FGETPRIORITY=y` in inflated `kernel_config_data` (IKCONFIG); unreadable IKCONFIG logs a
+warning and continues. It then acquires `module_mutex`, scans the kernel's `modules` list
+(including `UNFORMED` and `GOING` entries) for conflicting modules (`fgetpriority`), and arms an
+`INT_MAX`-priority module notifier before releasing the lock; missing `module_mutex` or `modules`
+fails closed with `-EOPNOTSUPP`. Once active, `MODULE_STATE_COMING` loads of conflicting modules
+are rejected with `-EBUSY` before their init routines run, setting `KAUX_F_CONFLICT_BLOCKED` in
+status until module unload.
 
 ## VFS fallback selection and lifetime
 

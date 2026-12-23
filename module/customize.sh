@@ -6,6 +6,49 @@ ui_print "- Tosya (kernel module + tosya-sync)"
 _arch="$(uname -m)"
 [ "$_arch" = "aarch64" ] || abort "! Unsupported architecture: $_arch (arm64 only)"
 
+_adb_dir="${TOSYA_ADB_DIR:-/data/adb}"
+_proc_modules="${TOSYA_PROC_MODULES:-/proc/modules}"
+_proc_config="${TOSYA_PROC_CONFIG:-/proc/config.gz}"
+_sys_module_dir="${TOSYA_SYS_MODULE_DIR:-/sys/module}"
+
+fgetpriority_builtin() {
+  [ -r "$_proc_config" ] || return 1
+  if command -v gzip >/dev/null 2>&1; then
+    gzip -dc "$_proc_config" 2>/dev/null | grep -qx 'CONFIG_FGETPRIORITY=y'
+  elif command -v zcat >/dev/null 2>&1; then
+    zcat "$_proc_config" 2>/dev/null | grep -qx 'CONFIG_FGETPRIORITY=y'
+  else
+    return 1
+  fi
+}
+
+fgetpriority_loaded() {
+  { [ -r "$_proc_modules" ] && grep -Eq '^fgetpriority[[:space:]]' "$_proc_modules" 2>/dev/null; } ||
+    [ -d "$_sys_module_dir/fgetpriority" ]
+}
+
+fgetpriority_module_enabled() {
+  for _fgp_dir in "$_adb_dir/modules/fgetpriority" "$_adb_dir/modules_update/fgetpriority"; do
+    if [ -d "$_fgp_dir" ] && [ ! -e "$_fgp_dir/disable" ] && [ ! -L "$_fgp_dir/disable" ] &&
+      [ ! -e "$_fgp_dir/remove" ] && [ ! -L "$_fgp_dir/remove" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if fgetpriority_builtin; then
+  abort "! Conflict: running kernel has CONFIG_FGETPRIORITY=y built in, which is incompatible with Tosya."
+fi
+if fgetpriority_module_enabled; then
+  abort "! Conflict: fgetpriority is enabled and incompatible with Tosya. Disable or remove fgetpriority and reboot before installing Tosya."
+fi
+_fgetpriority_live=false
+if fgetpriority_loaded; then
+  _fgetpriority_live=true
+  ui_print "! Conflict: fgetpriority is still loaded in the running kernel; a full reboot is required before Tosya can load."
+fi
+
 # 6.1.138-android14-11-g0c3559bcd85-ab14529422 -> android14-6.1
 # 6.18.32-android17-5-g0123456789ab -> android17-6.18-kg5
 # 6.18.65-android17-6-gabcdef012345 -> android17-6.18-kg6
@@ -203,7 +246,7 @@ if [ -f "$_live/ko/tosya.ko" ] || [ "$_ping_rc" -eq 0 ] || [ "$_ping_rc" -eq 3 ]
   if ! cat /proc/sys/kernel/random/boot_id > "$MODPATH/state/boot-id" || [ ! -s "$MODPATH/state/boot-id" ]; then
     abort "! Cannot record kernel boot ID"
   fi
-  if [ "$_mgr" = KernelSU ] && [ "$_ping_rc" -eq 0 ] &&
+  if [ "$_mgr" = KernelSU ] && [ "$_ping_rc" -eq 0 ] && [ "$_fgetpriority_live" != true ] &&
      [ ! -e "$_live/state/previous-sync" ] && [ ! -e "$_live/state/previous-sync.pending" ] &&
      cmp -s "$MODPATH/ko/tosya.ko" "$_live/ko/tosya.ko" && prepare_sync_update; then
     MODULE_HOT_INSTALL_REQUEST=true
@@ -214,10 +257,11 @@ if [ -f "$_live/ko/tosya.ko" ] || [ "$_ping_rc" -eq 0 ] || [ "$_ping_rc" -eq 3 ]
     echo unavailable > "$MODPATH/state/previous-sync.pending" || abort "! Cannot defer update"
     ui_print "! Kernel module changed or sync handoff unavailable. A full reboot is required."
   fi
-elif [ "$_mgr" = KernelSU ] && [ "${KSU_HAS_HOT_INSTALL:-}" = true ]; then
+elif [ "$_mgr" = KernelSU ] && [ "${KSU_HAS_HOT_INSTALL:-}" = true ] && [ "$_fgetpriority_live" != true ]; then
   MODULE_HOT_INSTALL_REQUEST=true
   MODULE_HOT_RUN_SCRIPT=first-install.sh
   ui_print "- Requesting a first hot install to load Tosya and start sync immediately."
 else
+  MODULE_HOT_INSTALL_REQUEST=false
   ui_print "- Reboot to load Tosya and start sync."
 fi

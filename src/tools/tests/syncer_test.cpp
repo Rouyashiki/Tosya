@@ -1144,9 +1144,16 @@ bool check_status_prop_formatting(SyncOptions opts, Logger& log) {
         << R"({"scope":{"test.caller":{"extraAppList":["test.target"],"applyPresets":[]}}})";
     const bool compat_ok = degraded.sync_now("config/packages changed");
     const auto compat_desc = read_file(opts.status_prop_path);
-    return deg_ok && compat_ok &&
-           compat_desc.find("kernel✅ sync✅ | HMA-OSS: 1 target app, 1 hidden pkg · dir-compat") !=
-               std::string::npos;
+    const bool compat_match =
+        compat_desc.find("kernel✅ sync✅ | HMA-OSS: 1 target app, 1 hidden pkg · dir-compat") !=
+        std::string::npos;
+
+    transport.st.flags |= KAUX_F_CONFLICT_BLOCKED;
+    const bool blocked_ok = degraded.sync_now("manual", true);
+    const auto blocked_desc = read_file(opts.status_prop_path);
+    return deg_ok && compat_ok && compat_match && blocked_ok &&
+           blocked_desc.find("kernel✅ sync✅ | HMA-OSS: 1 target app, 1 hidden pkg · dir-compat · "
+                             "conflict blocked") != std::string::npos;
 }
 
 bool check_status_prop_disabled_guard(SyncOptions opts, Logger& log) {

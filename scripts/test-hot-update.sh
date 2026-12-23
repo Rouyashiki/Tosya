@@ -175,6 +175,7 @@ echo 'PASS daemon without APK transfer support defers activation to reboot'
 cp -R "$staged" "$root/third"
 cp -R "$staged" "$root/third-no-ping"
 cp -R "$staged" "$root/idle-install"
+cp -R "$staged" "$root/conflict-template"
 export MODPATH=$staged KSU_HAS_HOT_INSTALL=true
 # shellcheck source=/dev/null
 . "$root/customize.sh"
@@ -488,3 +489,99 @@ sh "$live/cleanup.sh" --install-hook
 sh "$live/uninstall.sh"
 [ ! -e "$hook" ] || abort 'uninstall.sh did not remove cleanup hook'
 echo 'PASS uninstall.sh removes cleanup hook'
+
+# Exercise fgetpriority mutual-exclusion conflict detection in customize.sh and load.sh.
+fgp_dir=$TOSYA_ADB_DIR/modules/fgetpriority
+fgp_mods=$root/fake_proc_modules
+fgp_cfg=$root/fake_config.gz
+fgp_sys=$root/fake_sys_module
+mkdir -p "$fgp_dir" "$fgp_sys"
+: > "$fgp_mods"
+if (
+  unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
+  export MODPATH=$root/conflict-enabled KSU_HAS_HOT_INSTALL=true
+  export TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$root/missing_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys
+  cp -R "$root/conflict-template" "$MODPATH"
+  # shellcheck source=/dev/null
+  . "$root/customize.sh"
+) > "$root/conflict-enabled.log" 2>&1; then
+  abort 'customize.sh allowed install while fgetpriority module was enabled'
+fi
+grep -q 'Conflict: fgetpriority is enabled' "$root/conflict-enabled.log"
+[ ! -e "$hook" ] || abort 'customize.sh installed cleanup hook before conflict abort'
+
+rm -rf "$fgp_dir"
+fgp_upd=$TOSYA_ADB_DIR/modules_update/fgetpriority
+mkdir -p "$fgp_upd"
+if (
+  unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
+  export MODPATH=$root/conflict-staged KSU_HAS_HOT_INSTALL=true
+  export TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$root/missing_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys
+  cp -R "$root/conflict-template" "$MODPATH"
+  # shellcheck source=/dev/null
+  . "$root/customize.sh"
+) > "$root/conflict-staged.log" 2>&1; then
+  abort 'customize.sh allowed install while fgetpriority was staged in modules_update'
+fi
+grep -q 'Conflict: fgetpriority is enabled' "$root/conflict-staged.log"
+rm -rf "$fgp_upd"
+
+printf 'CONFIG_ARM64=y\nCONFIG_FGETPRIORITY=y\n' | gzip -c > "$fgp_cfg"
+if (
+  unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
+  export MODPATH=$root/conflict-builtin KSU_HAS_HOT_INSTALL=true
+  export TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$fgp_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys
+  cp -R "$root/conflict-template" "$MODPATH"
+  # shellcheck source=/dev/null
+  . "$root/customize.sh"
+) > "$root/conflict-builtin.log" 2>&1; then
+  abort 'customize.sh allowed install with built-in CONFIG_FGETPRIORITY=y'
+fi
+grep -q 'CONFIG_FGETPRIORITY=y' "$root/conflict-builtin.log"
+
+mkdir -p "$fgp_dir"
+touch "$fgp_dir/disable"
+printf 'fgetpriority 16384 0 - Live 0x0000000000000000 (OE)\n' > "$fgp_mods"
+(
+  unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
+  export MODPATH=$root/conflict-live KSU_HAS_HOT_INSTALL=true
+  export TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$root/missing_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys
+  cp -R "$root/conflict-template" "$MODPATH"
+  rm -rf "$live"
+  touch "$STARTED.fail-ping"
+  # shellcheck source=/dev/null
+  . "$root/customize.sh"
+  [ "${MODULE_HOT_INSTALL_REQUEST:-}" != true ] || abort 'requested hot install while fgetpriority was loaded'
+) > "$root/conflict-live.log" 2>&1
+grep -q 'still loaded in the running kernel' "$root/conflict-live.log"
+echo 'PASS customize.sh blocks enabled/built-in fgetpriority and defers hot install when loaded'
+
+mkdir -p "$live"
+cp -R "$root/conflict-template"/. "$live/"
+chmod 0755 "$live"/*.sh "$live/bin"/*
+cp "$live/module.prop" "$live/module.prop.orig"
+mkdir -p "$live/state"
+touch "$live/ko/tosya.ko" "$STARTED.fail-ping"
+rm -f "$STARTED.insmod" "$live/state/booting" "$live/state/previous-sync.pending"
+echo 00000000-0000-4000-8000-000000000003 > "$live/state/boot-id"
+if TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$root/missing_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys \
+  sh "$live/post-fs-data.sh"; then
+  abort 'post-fs-data.sh loaded Tosya while fgetpriority was active'
+fi
+[ ! -e "$STARTED.insmod" ] || abort 'loader called insmod despite loaded fgetpriority'
+[ ! -e "$live/state/booting" ] || abort 'conflict refusal left crash-guard marker behind'
+grep -q 'conflict❌' "$live/module.prop" || abort 'conflict refusal did not update module.prop'
+grep -q 'conflict: fgetpriority (loaded module)' "$live/state/sync.log"
+
+: > "$fgp_mods"
+cp "$live/module.prop.orig" "$live/module.prop"
+rm -f "$live/state/previous-sync.pending" "$live/state/sync.log"
+echo 00000000-0000-4000-8000-000000000004 > "$live/state/boot-id"
+if TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$fgp_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys \
+  sh "$live/post-fs-data.sh"; then
+  abort 'post-fs-data.sh loaded Tosya with built-in CONFIG_FGETPRIORITY=y'
+fi
+[ ! -e "$STARTED.insmod" ] || abort 'loader called insmod despite built-in CONFIG_FGETPRIORITY=y'
+grep -q 'conflict❌' "$live/module.prop" || abort 'built-in conflict did not update module.prop'
+grep -q 'CONFIG_FGETPRIORITY=y' "$live/state/sync.log"
+echo 'PASS load.sh refuses to load on active or built-in fgetpriority without arming crash-guard'

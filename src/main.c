@@ -10,6 +10,7 @@
 #include <linux/workqueue.h>
 
 #include "tosya.h"
+#include "conflict.h"
 
 struct static_key_false tosya_debug_key;
 
@@ -69,9 +70,27 @@ static int __init tosya_init(void)
 #endif
 {
 	int installed;
+	int rc;
 
-	if (policy_init())
+	rc = tosya_conflict_check_builtin();
+	if (rc)
+		return rc;
+	rc = tosya_conflict_guard_init();
+	if (rc) {
+		pr_err("tosya: module conflict guard unavailable (%d)\n", rc);
+		return rc;
+	}
+	rc = tosya_conflict_guard_acquire();
+	if (rc) {
+		tosya_conflict_guard_exit();
+		return rc;
+	}
+
+	if (policy_init()) {
+		tosya_conflict_guard_release();
+		tosya_conflict_guard_exit();
 		return -ENOMEM;
+	}
 
 	tosya_debug_init(tosya_debug);
 
@@ -110,6 +129,8 @@ static void __exit tosya_exit(void)
 	tosya_dir_exit();
 	hooks_remove();
 	policy_free();
+	tosya_conflict_guard_release();
+	tosya_conflict_guard_exit();
 	pr_info("tosya: unloaded\n");
 }
 

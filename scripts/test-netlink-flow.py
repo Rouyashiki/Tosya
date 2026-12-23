@@ -63,6 +63,8 @@ static struct dir_transaction directory;
 static u32 policy_aborts;
 static u32 tosya_dir_name_count(void) {return hidden_names;}
 static void tosya_dir_guard_counts(u32 *l,u32 *d) {*l=hidden_guards;*d=0;}
+static bool conflict_blocked;
+static bool tosya_conflict_blocked(void) {return conflict_blocked;}
 static void tosya_dir_names_reset(void) {staged=0;}
 static void tosya_dir_refresh(void) {}
 static int tosya_dir_name_add(u32 c,const u8 *n,u32 l) {(void)c;(void)n;(void)l;if(add_rc)return add_rc;staged++;return 0;}
@@ -252,6 +254,13 @@ int main(void) {
  i.attrs[KAUX_ATTR_COUNT]=NULL;i.attrs[KAUX_ATTR_RECORDS]=NULL;
  assert(kaux_begin(NULL,&i)==0 && end(7)==0);
  assert(!(g_status.flags & KAUX_F_APKS_PENDING) && g_status.apk_updates==2);
+ struct kaux_status st;
+ tosya_status_get(&st);
+ assert(!(st.flags & KAUX_F_CONFLICT_BLOCKED));
+ conflict_blocked=true;
+ tosya_status_get(&st);
+ assert(st.flags & KAUX_F_CONFLICT_BLOCKED);
+ conflict_blocked=false;
  assert(!g_apply_lock && allocations==frees);
  puts("PASS v11 production stream handlers, fault rollback, counts, timeout, ownership, ABI, APK");
 }

@@ -60,6 +60,8 @@ constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uin
         missing.empty() ? std::string{"[active]"} : "[degraded] (missing " + missing + ")";
     if (st.flags & KAUX_F_DIR_COMPAT)
         result += " [directory compatibility]";
+    if (st.flags & KAUX_F_CONFLICT_BLOCKED)
+        result += " [conflicting module blocked]";
     return result;
 }
 
@@ -1213,6 +1215,8 @@ std::string Syncer::format_status_summary(const kaux_status& st, bool apk_ok) co
                        (hidden_pkgs == 1u ? " hidden pkg" : " hidden pkgs");
     if (st.flags & KAUX_F_DIR_COMPAT)
         desc += " · dir-compat";
+    if (st.flags & KAUX_F_CONFLICT_BLOCKED)
+        desc += " · conflict blocked";
     if (!apk_ok)
         desc += " · apk retry pending";
     return desc;
@@ -1529,7 +1533,7 @@ int Syncer::cmd_status() {
         return 1;
     }
     std::printf("tosya status (abi=v%u):\n", st->version);
-    std::printf("  flags:       0x%02x [%s%s%s%s%s%s%s%s%s%s]\n", st->flags,
+    std::printf("  flags:       0x%02x [%s%s%s%s%s%s%s%s%s%s%s]\n", st->flags,
                 (st->flags & KAUX_F_FIND_USER) ? "FIND_USER " : "",
                 (st->flags & KAUX_F_COMMIT_CREDS) ? "COMMIT_CREDS " : "",
                 (st->flags & KAUX_F_LOOKUP_FAST) ? "LOOKUP_FAST " : "",
@@ -1539,7 +1543,8 @@ int Syncer::cmd_status() {
                 (st->flags & KAUX_F_APKS) ? "APKS " : "",
                 (st->flags & KAUX_F_APKS_PENDING) ? "APKS_PENDING " : "",
                 (st->flags & KAUX_F_HIDDEN) ? "HIDDEN " : "",
-                (st->flags & KAUX_F_DIR_COMPAT) ? "DIR_COMPAT" : "");
+                (st->flags & KAUX_F_DIR_COMPAT) ? "DIR_COMPAT " : "",
+                (st->flags & KAUX_F_CONFLICT_BLOCKED) ? "CONFLICT_BLOCKED" : "");
     std::printf("  directory:   guards=%u names=%u package_names=%u package_pairs=%u "
                 "uid_pairs=%u dir_pairs=%u index_bytes=%u\n",
                 st->hidden_guards, st->hidden_names, st->package_names, st->package_pairs,

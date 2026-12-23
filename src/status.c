@@ -10,6 +10,7 @@
 #include <linux/version.h>
 
 #include "tosya.h"
+#include "conflict.h"
 #include "kaux.h"
 
 static struct kaux_status g_status = {
@@ -29,6 +30,10 @@ void tosya_status_get(struct kaux_status *out)
 		out->flags |= KAUX_F_HIDDEN;
 	else
 		out->flags &= ~KAUX_F_HIDDEN;
+	if (tosya_conflict_blocked())
+		out->flags |= KAUX_F_CONFLICT_BLOCKED;
+	else
+		out->flags &= ~KAUX_F_CONFLICT_BLOCKED;
 	/* The reader checks these before it believes anything else, so they are set
 	 * here and not left to whoever filled the rest in. */
 	out->magic = KAUX_STATUS_MAGIC;

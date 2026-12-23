@@ -15,9 +15,11 @@ Tosya is an Android GKI kernel module companion for **Hide My Applist (HMA / HMA
 
 ## Installation & Migration
 
-1. If you previously installed the legacy `hma-uidfake` module, disable or uninstall it first.
+1. If you previously installed the legacy `hma-uidfake` module or conflicting `fgetpriority`, disable or uninstall them first and reboot.
 2. Download the latest `Tosya-*-all-kmi-arm64.zip` from [Releases](https://github.com/Rouyashiki/Tosya/releases) and flash it in your root manager.
 3. Reboot if your root manager prompts you. KernelSU loads Tosya immediately on a successful first hot install.
+
+Tosya is mutually exclusive with `fgetpriority` (both the `fgetpriority` LKM and kernels built with `CONFIG_FGETPRIORITY=y`), because both patch `find_user` call sites. Before installing hooks, Tosya refuses to initialize if `fgetpriority` is already loaded or built in; once active, its module notifier rejects later `fgetpriority` loads with `-EBUSY` and surfaces `CONFLICT_BLOCKED` in `status`.
 
 The installer selects the kernel module automatically when it finds a unique KMI match. If prompted, press **Volume Up** to cycle through the KMIs in the ZIP and **Volume Down** to confirm the one your kernel was built for. Installation stops after 120 seconds without a volume key press.
 
