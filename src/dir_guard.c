@@ -1306,7 +1306,7 @@ int dir_guard_add_inode_scoped(struct inode *inode, struct dentry *dentry,
 	if (already_live) {
 #ifdef __KERNEL__
 		/* Reuse the installed reclaim path. A later VFS owner can chain it
-		 * through a replacement s_op table outside the core-data patch range.
+		 * through its own copied s_op table.
 		 * A new alias still needs its own comparison coverage. */
 		int rc = tosya_dir_compat_attach_dentry(dentry);
 

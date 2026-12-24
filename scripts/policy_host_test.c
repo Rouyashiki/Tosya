@@ -175,6 +175,65 @@ static void check_tag_path(void)
 	fake_current.thread_info.flags = 0;
 }
 
+static void check_tag_prime(void)
+{
+	struct cred c_root = { .fsuid = 0 };
+	struct cred c_sys = { .fsuid = 1000 };
+	struct cred c_u1_sys = { .fsuid = 101000 };
+	struct cred c_iso = { .fsuid = 90042 };
+	struct cred c_high = { .fsuid = 40042 };
+	struct cred c_app = { .fsuid = 10123 };
+	struct cred c_u1_app = { .fsuid = 110123 };
+	struct cred c_sdk = { .fsuid = 20042 };
+	struct cred c_pcc = { .fsuid = 30042 };
+	struct task_struct t_null = { 0 };
+	struct task_struct t_root = { .thread_info.flags = 0x55UL,
+				      .real_cred = &c_root };
+	struct task_struct t_sys = { .real_cred = &c_sys };
+	struct task_struct t_u1_sys = { .real_cred = &c_u1_sys };
+	struct task_struct t_iso = { .real_cred = &c_iso };
+	struct task_struct t_high = { .real_cred = &c_high };
+	struct task_struct t_app = { .real_cred = &c_app };
+	struct task_struct t_app_worker = { .thread_info.flags = 0x105UL,
+					    .real_cred = &c_app };
+	struct task_struct t_u1_app = { .real_cred = &c_u1_app };
+	struct task_struct t_sdk = { .real_cred = &c_sdk };
+	struct task_struct t_pcc = { .real_cred = &c_pcc };
+	struct task_struct t_kept = {
+		.thread_info.flags = TOSYA_TAG_SET(77u),
+		.real_cred = &c_app,
+	};
+	bool ok;
+
+	t_null.next_task = &t_root;
+	t_root.next_task = &t_sys;
+	t_sys.next_task = &t_u1_sys;
+	t_u1_sys.next_task = &t_iso;
+	t_iso.next_task = &t_high;
+	t_high.next_task = &t_app;
+	t_app.next_thread = &t_app_worker;
+	t_app.next_task = &t_u1_app;
+	t_u1_app.next_task = &t_sdk;
+	t_sdk.next_task = &t_pcc;
+	t_pcc.next_task = &t_kept;
+
+	fake_tasks = &t_null;
+	tosya_tag_prime();
+	fake_tasks = nullptr;
+
+	ok = tosya_ti_tag(&t_null) == 0 && tosya_ti_tag(&t_root) == 0 &&
+	     t_root.thread_info.flags == 0x55UL && tosya_ti_tag(&t_sys) == 0 &&
+	     tosya_ti_tag(&t_u1_sys) == 0 && tosya_ti_tag(&t_iso) == 0 &&
+	     tosya_ti_tag(&t_high) == 0 && tosya_ti_tag(&t_app) == 124 &&
+	     tosya_ti_tag(&t_app_worker) == 124 &&
+	     (t_app_worker.thread_info.flags & 0xffffUL) == 0x105UL &&
+	     tosya_ti_tag(&t_u1_app) == 124 && tosya_ti_tag(&t_sdk) == 43 &&
+	     tosya_ti_tag(&t_pcc) == 43 && tosya_ti_tag(&t_kept) == 77;
+	printf("%-22s %s\n", "tag: prime walk", ok ? "PASS" : "FAIL");
+	if (!ok)
+		g_fail = 1;
+}
+
 static void mask_bit_check(void)
 {
 	static const u32 widths[] = { 3, 7, 8, 12 };
@@ -263,6 +322,7 @@ int main(void)
 	check_sweep("two users", huge, hw * 2, hugec, 0, 30000, 30000);
 
 	check_tag_path();
+	check_tag_prime();
 	mask_bit_check();
 
 	printf("%s\n", g_fail ? "FAIL" : "PASS");

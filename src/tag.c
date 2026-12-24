@@ -89,7 +89,7 @@ void tosya_tag_prime(void)
 	rcu_read_lock();
 	for_each_process(task) {
 		for_each_thread(task, thread) {
-			const struct cred *cred = get_task_cred(thread);
+			const struct cred *cred = __task_cred(thread);
 			u32 id;
 
 			if (!cred)
@@ -105,7 +105,6 @@ void tosya_tag_prime(void)
 					primed++;
 				}
 			}
-			put_cred(cred);
 		}
 	}
 	rcu_read_unlock();

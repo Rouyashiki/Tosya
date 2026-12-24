@@ -12,7 +12,7 @@ inline_alloc.c    private near-island page allocation and RW/NX to RO/X sealing
 a64_scan.c        abstract interpreter for recovering struct nameidata offsets from lookup_fast
 hooks.c           callsite BL handlers and install/fallback orchestration
 hooks_asm.S       zero-stack, zero-PAC ARM64 fast-path stubs with asm-offsets
-patch.c           kallsyms resolution, safe reads, instruction batches, and core-data pointer writes
+patch.c           kallsyms resolution, safe reads, and atomic instruction batches
 conflict.c        mutual-exclusion guard against conflicting modules (fgetpriority) and IKCONFIG
 inode_hook.c      per-file file_operations shadow open for naming isolated children
 inode_index.c     RCU-published two-bucket cuckoo index for tracked (dev, ino) pairs
@@ -97,12 +97,14 @@ with `-ECHILD`. Native permission checks remain in force. A parent `d_compare` c
 ruled positive cache matches, including inlined REF lookups, while preserving native comparison
 and other dentry operations. New aliases receive the same coverage before their REF walk proceeds.
 
-Directory retirement uses `s_op->evict_inode` and `s_op->put_super`. Each published callback
-retains an immutable native-operation snapshot, and the original `s_op` address is preserved
-for filesystems that compare table identity. A temporary RW/NX alias permits aligned pointer
-compare/exchange only within core kernel data. A partial write leaves valid, permanently owned
-callbacks and does not publish a guard. Fixed callback slots bound storage without retaining
-inode, dentry or superblock references. Unmount retires dormant guards before superblock reuse.
+Directory retirement prefers global eviction (`evict` or `android_vh_evict`) paired with
+`generic_shutdown_super` (or `android_vh_put_super`) so no `super_operations` table is
+modified. When global callbacks are incomplete, non-`kernfs` superblocks atomically swap `sb->s_op`
+on the writable `super_block` to an immutable native-operation snapshot in fixed callback slots
+without touching `.rodata`, while `kernfs` retains `sb->s_op == &kernfs_sops` and uses verified
+`kernfs_evict_inode -> clear_inode` and unmount hooks (or skips registration fail-closed). Fixed
+callback slots bound storage without retaining inode, dentry or superblock references. Unmount
+retires dormant guards before superblock reuse.
 
 First registration prepares reclaim and alias coverage before publishing the guard. Refresh
 reuses a live guard's installed reclaim chain and checks its current alias; it does not rerun

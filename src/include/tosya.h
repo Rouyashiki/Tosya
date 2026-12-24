@@ -424,9 +424,6 @@ bool tosya_text_range(unsigned long *start, unsigned long *end);
 // Read kernel text through the nofault copy for caller inspection and diagnostics.
 bool tosya_read(const void *src, void *dst, size_t len);
 int tosya_patch_init(void);
-/* Compare/exchange an aligned pointer in core kernel data through an RW/NX alias. */
-int tosya_patch_data_pointer(unsigned long *addr, unsigned long expected,
-			     unsigned long replacement);
 unsigned long tosya_sym(const char *name);
 
 /*

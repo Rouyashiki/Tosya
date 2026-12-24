@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /* VFS directory callbacks for kernels without complete direct callsite coverage. */
+#include <linux/atomic.h>
 #include <linux/dcache.h>
 #include <linux/fs.h>
+#include <linux/magic.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/namei.h>
 #include <linux/pagemap.h>
 #include <linux/rcupdate.h>
 #include <linux/string.h>
@@ -18,8 +21,14 @@ MODULE_PARM_DESC(dir_compat,
 		 "allow automatic directory VFS fallback (default: true)");
 
 static bool g_compat_ready;
+static bool g_global_evict;
+static bool g_global_put_super;
+static bool g_kernfs_evict;
 static unsigned long g_tasks_sync;
 static unsigned long g_find_alias;
+static unsigned long g_kernfs_sops;
+static unsigned long g_kernfs_evict_fn;
+static unsigned long g_kernfs_evict_raw;
 
 /*
  * An inode may have fetched an operation before publication; asynchronous inode
@@ -196,7 +205,8 @@ bool tosya_dir_compat_ready(void)
 	return READ_ONCE(g_compat_ready);
 }
 
-void tosya_dir_compat_enable(void)
+void tosya_dir_compat_enable(bool global_evict, bool global_put_super,
+			     bool kernfs_evict)
 {
 	g_tasks_sync = tosya_sym("synchronize_rcu_tasks");
 	g_find_alias = tosya_sym("d_find_alias");
@@ -204,9 +214,44 @@ void tosya_dir_compat_enable(void)
 		pr_info("tosya: directory compatibility requires d_find_alias\n");
 		return;
 	}
+	g_kernfs_sops = tosya_lookup_raw("kernfs_sops");
+	g_kernfs_evict_fn = tosya_sym("kernfs_evict_inode");
+	g_kernfs_evict_raw = tosya_lookup_raw("kernfs_evict_inode");
+	if (g_kernfs_sops == 0ul) {
+		struct path sys_path;
+
+		if (kern_path("/sys", LOOKUP_FOLLOW, &sys_path) == 0) {
+			if (sys_path.dentry != NULL &&
+			    sys_path.dentry->d_sb != NULL &&
+			    sys_path.dentry->d_sb->s_magic == SYSFS_MAGIC)
+				g_kernfs_sops = (unsigned long)READ_ONCE(
+					sys_path.dentry->d_sb->s_op);
+			path_put(&sys_path);
+		}
+	}
+	g_global_evict = global_evict;
+	g_global_put_super = global_put_super;
+	g_kernfs_evict = kernfs_evict;
 	WRITE_ONCE(g_compat_ready, true);
 	tosya_status_add_flags(KAUX_F_DIR_COMPAT);
-	pr_info("tosya: directory VFS compatibility enabled (REF walk, per-superblock reclaim)\n");
+	pr_info("tosya: directory VFS compatibility enabled (REF walk, %s reclaim)\n",
+		(global_evict && global_put_super) ? "global" :
+						     "per-superblock");
+}
+
+static bool compat_is_kernfs(const struct super_block *sb,
+			     const struct super_operations *native)
+{
+	const unsigned long evict = (unsigned long)native->evict_inode;
+
+	if (g_kernfs_sops != 0ul && (unsigned long)native == g_kernfs_sops)
+		return true;
+	if (evict != 0ul &&
+	    (evict == g_kernfs_evict_fn || evict == g_kernfs_evict_raw))
+		return true;
+	return sb->s_magic == SYSFS_MAGIC ||
+	       sb->s_magic == CGROUP_SUPER_MAGIC ||
+	       sb->s_magic == CGROUP2_SUPER_MAGIC;
 }
 
 /* Caller owns a live path and serializes parent registration. */
@@ -221,25 +266,32 @@ int tosya_dir_compat_prepare_reclaim(struct inode *inode)
 		return 0;
 	if (inode->i_op->permission == NULL && g_tasks_sync == 0ul)
 		return -EOPNOTSUPP;
+	if (g_global_evict && g_global_put_super)
+		return 0;
+
 	mutex_lock(&g_sops_lock);
 	native = READ_ONCE(sb->s_op);
-	if (native == NULL) {
+	if (native == NULL ||
+	    (g_kernfs_sops == 0ul && g_kernfs_evict_fn == 0ul &&
+	     g_kernfs_evict_raw == 0ul)) {
 		rc = -EOPNOTSUPP;
 		goto out;
 	}
+	/* kernfs compares sb->s_op with &kernfs_sops by address; never replace
+	 * kernfs s_op and never write .rodata, relying on verified code hooks. */
+	if (compat_is_kernfs(sb, native)) {
+		rc = ((g_global_evict || g_kernfs_evict) &&
+		      g_global_put_super) ?
+			     0 :
+			     -EOPNOTSUPP;
+		goto out;
+	}
 	for (i = 0; i < g_sops_used; i++) {
-		struct super_operations partial;
-
-		if (native != g_sops[i].address)
-			continue;
-		if (memcmp(native, &g_sops[i].ops, sizeof(*native)) == 0)
+		if (native == &g_sops[i].ops)
 			goto out;
-		/* A published evict callback owns this immutable slot permanently.
-		 * Resume its missing put_super store without wrapping evict again. */
-		memcpy(&partial, &g_sops[i].ops, sizeof(partial));
-		partial.put_super = g_sops[i].native.put_super;
-		if (memcmp(native, &partial, sizeof(*native)) == 0)
-			goto patch_put_super;
+		if (native == g_sops[i].address &&
+		    memcmp(native, &g_sops[i].native, sizeof(*native)) == 0)
+			break;
 	}
 	if (i == COMPAT_CALLBACK_SLOTS) {
 		rc = -ENOSPC;
@@ -256,25 +308,23 @@ int tosya_dir_compat_prepare_reclaim(struct inode *inode)
 		memcpy(&g_sops[i].native, native, sizeof(*native));
 		memcpy(&g_sops[i].ops, native, sizeof(*native));
 		g_sops[i].address = native;
-		g_sops[i].ops.evict_inode = g_evict[i];
-		g_sops[i].ops.put_super = g_put_super[i];
+		if (!g_global_evict)
+			g_sops[i].ops.evict_inode = g_evict[i];
+		if (!g_global_put_super)
+			g_sops[i].ops.put_super = g_put_super[i];
 	}
-	/* kernfs_root_from_sb() compares s_op with kernfs_sops by address,
-	 * including inlined copies. Keep that identity for every filesystem.
-	 * Each store is atomic. A partial failure leaves only valid, permanently
-	 * owned pass-through callbacks, and no parent guard is published. */
-	rc = tosya_patch_data_pointer(
-		(unsigned long *)&native->evict_inode,
-		(unsigned long)g_sops[i].native.evict_inode,
-		(unsigned long)g_sops[i].ops.evict_inode);
-	if (rc != 0)
+	/* Atomically swap s_op on the writable heap super_block so evict_inode
+	 * and put_super publish together without touching .rodata. */
+	if (cmpxchg(&sb->s_op, native, &g_sops[i].ops) != native) {
+		if (g_sops_used == 0u && g_sops_pinned) {
+			module_put(THIS_MODULE);
+			g_sops_pinned = false;
+		}
+		rc = -EBUSY;
 		goto out;
-	/* A failed first store publishes nothing, so its slot remains available. */
-	g_sops_used++;
-patch_put_super:
-	rc = tosya_patch_data_pointer((unsigned long *)&native->put_super,
-				      (unsigned long)g_sops[i].native.put_super,
-				      (unsigned long)g_sops[i].ops.put_super);
+	}
+	if (i == g_sops_used)
+		g_sops_used++;
 out:
 	mutex_unlock(&g_sops_lock);
 	return rc;

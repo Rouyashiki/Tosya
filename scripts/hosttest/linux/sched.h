@@ -16,6 +16,8 @@ struct task_struct {
 	char comm[16];
 	struct thread_info thread_info;
 	struct cred *real_cred;
+	struct task_struct *next_task;
+	struct task_struct *next_thread;
 };
 
 // host-test shim: no SELinux, so the isolated path resolves nothing.
@@ -45,22 +47,16 @@ struct task_struct fake_current;
 
 // host-test shim: the pre-6.18 shape, which is what the host build selects.
 
-// host-test shim: no task list, so the priming walk iterates nothing.
 struct cred {
 	unsigned int fsuid;
 };
+struct task_struct *fake_tasks;
 #define __kuid_val(k) (k)
-#define for_each_process(p) for ((p) = nullptr; (p) != nullptr; (p) = nullptr)
-#define for_each_thread(p, t) for ((t) = nullptr; (t) != nullptr; (t) = nullptr)
-static inline const struct cred *get_task_cred(const struct task_struct *t)
-{
-	(void)t;
-	return nullptr;
-}
-#define put_cred(c)        \
-	do {               \
-		(void)(c); \
-	} while (0)
+#define __task_cred(t) rcu_dereference((t)->real_cred)
+#define for_each_process(p) \
+	for ((p) = fake_tasks; (p) != nullptr; (p) = (p)->next_task)
+#define for_each_thread(p, t) \
+	for ((t) = (p); (t) != nullptr; (t) = (t)->next_thread)
 
 /* host-test shim: the tag path is exercised through policy_lookup_as(), so this
  * is unused. */

@@ -50,6 +50,8 @@ enum {
 	HOOK_SECURITY_RENAME,
 	HOOK_REF_LOOKUP,
 	HOOK_SPLICE_ALIAS,
+	HOOK_SHUTDOWN_SUPER,
+	HOOK_KERNFS_EVICT,
 	HOOK_COUNT,
 };
 
@@ -88,6 +90,8 @@ static struct dentry *tosya_ref_lookup(const struct dentry *parent,
 				       const struct qstr *name);
 static struct dentry *tosya_splice_alias(struct inode *inode,
 					 struct dentry *dentry);
+static void tosya_shutdown_super(struct super_block *sb);
+static void tosya_kernfs_clear_inode(struct inode *inode);
 struct dentry *tosya_d_alloc_parallel_slow(struct dentry *parent,
 					   const struct qstr *name,
 					   wait_queue_head_t *wq,
@@ -108,6 +112,11 @@ static const char *const g_ref_lookup_callers[] = {
 	"walk_component",
 	"path_lookupat",
 	"path_openat",
+	NULL,
+};
+
+static const char *const g_kernfs_evict_callers[] = {
+	"kernfs_evict_inode",
 	NULL,
 };
 
@@ -156,6 +165,13 @@ struct tosya_callsite_hook tosya_hooks_table[HOOK_COUNT] = {
 	[HOOK_SPLICE_ALIAS] = {
 		.name = "d_splice_alias",
 	},
+	[HOOK_SHUTDOWN_SUPER] = {
+		.name = "generic_shutdown_super",
+	},
+	[HOOK_KERNFS_EVICT] = {
+		.name = "clear_inode",
+		.callers = g_kernfs_evict_callers,
+	},
 };
 
 typedef struct user_struct *(*find_user_fn)(kuid_t);
@@ -192,6 +208,25 @@ static struct dentry *__nocfi tosya_splice_alias(struct inode *inode,
 	if (tosya_dir_compat_ready() && !IS_ERR_OR_NULL(inode))
 		tosya_dir_rebind_inode(inode);
 	return orig(inode, dentry);
+}
+
+static void __nocfi tosya_shutdown_super(struct super_block *sb)
+{
+	void (*orig)(struct super_block *) =
+		(void *)tosya_hooks_table[HOOK_SHUTDOWN_SUPER].orig;
+
+	orig(sb);
+	if (sb != NULL)
+		tosya_dir_forget_super(sb);
+}
+
+static void __nocfi tosya_kernfs_clear_inode(struct inode *inode)
+{
+	void (*orig)(struct inode *) =
+		(void *)tosya_hooks_table[HOOK_KERNFS_EVICT].orig;
+
+	tosya_dir_evict_inode(inode);
+	orig(inode);
 }
 
 noinline __used struct user_struct *__nocfi tosya_find_user_untagged(kuid_t uid)
@@ -359,9 +394,20 @@ typedef void (*tosya_for_each_tp_fn)(void (*)(struct tracepoint *, void *),
 				     void *);
 typedef int (*tosya_tp_probe_fn)(struct tracepoint *, void *, void *);
 
-static struct tracepoint *g_evict_tp;
-static bool g_evict_tp_registered;
-static bool g_evict_tp_pinned;
+struct tosya_tp_hook {
+	struct tracepoint *tp;
+	void *probe;
+	bool registered;
+	bool pinned;
+};
+
+struct tosya_tp_lookup {
+	const char *name;
+	struct tracepoint *tp;
+};
+
+static struct tosya_tp_hook g_evict_tp;
+static struct tosya_tp_hook g_put_super_tp;
 static unsigned long g_tp_unreg_addr;
 
 static void tosya_evict_trace(void *data, struct inode *inode)
@@ -373,13 +419,19 @@ static void tosya_evict_trace(void *data, struct inode *inode)
 	tosya_apk_shadow_reclaim(inode);
 }
 
-static void tosya_find_evict_tp(struct tracepoint *tp, void *data)
+static void tosya_put_super_trace(void *data, struct super_block *sb)
 {
-	struct tracepoint **res = data;
+	(void)data;
+	if (sb != NULL)
+		tosya_dir_forget_super(sb);
+}
 
-	if (tp != NULL && tp->name != NULL &&
-	    strcmp(tp->name, "android_vh_evict") == 0)
-		*res = tp;
+static void tosya_find_tp_cb(struct tracepoint *tp, void *data)
+{
+	struct tosya_tp_lookup *q = data;
+
+	if (tp != NULL && tp->name != NULL && strcmp(tp->name, q->name) == 0)
+		q->tp = tp;
 }
 
 static noinline void __nocfi
@@ -470,6 +522,13 @@ static void tosya_select_d_lookup(bool lookup_fast_usable)
 }
 
 /* Every REF entry must be reachable; a symbol alone does not prove coverage. */
+static bool tosya_caller_has_bl(const char *callee, const char *caller)
+{
+	const char *const callers[] = { caller, NULL };
+
+	return tosya_has_bl_to(callee, callers) == 1;
+}
+
 static bool tosya_probe_dir_path(const char *callee, const char *caller)
 {
 	const char *const callers[] = { caller, NULL };
@@ -508,6 +567,14 @@ static bool tosya_prepare_dir_compat(void)
 		(unsigned long)tosya_ref_lookup;
 	tosya_hooks_table[HOOK_SPLICE_ALIAS].hook =
 		(unsigned long)tosya_splice_alias;
+	if (tosya_caller_has_bl("generic_shutdown_super", "kill_anon_super") &&
+	    tosya_caller_has_bl("generic_shutdown_super", "kill_block_super"))
+		tosya_hooks_table[HOOK_SHUTDOWN_SUPER].hook =
+			(unsigned long)tosya_shutdown_super;
+	if (tosya_hooks_table[HOOK_EVICT].hook == 0ul &&
+	    tosya_caller_has_bl("clear_inode", "kernfs_evict_inode"))
+		tosya_hooks_table[HOOK_KERNFS_EVICT].hook =
+			(unsigned long)tosya_kernfs_clear_inode;
 	return true;
 }
 
@@ -544,8 +611,11 @@ static void tosya_prepare_originals(void)
 	size_t i;
 
 	for (i = 0; i < ARRAY_SIZE(tosya_hooks_table); i++) {
-		const unsigned long sym =
-			tosya_lookup_raw(tosya_hooks_table[i].name);
+		unsigned long sym;
+
+		if (tosya_hooks_table[i].hook == 0ul)
+			continue;
+		sym = tosya_lookup_raw(tosya_hooks_table[i].name);
 
 		if (i < ARRAY_SIZE(tosya_fast.orig))
 			tosya_fast.orig[i] = sym;
@@ -559,31 +629,57 @@ static void tosya_prepare_originals(void)
 	smp_wmb();
 }
 
-static bool tosya_install_evict_tracepoint(void)
+static bool tosya_attach_tp(struct tosya_tp_hook *h, const char *sym_name,
+			    const char *tp_name, void *probe)
 {
-	const unsigned long direct_tp =
-		tosya_lookup_raw("__tracepoint_android_vh_evict");
+	const unsigned long direct_tp = tosya_lookup_raw(sym_name);
 	const unsigned long each_tp = tosya_sym("for_each_kernel_tracepoint");
 	const unsigned long reg_tp = tosya_sym("tracepoint_probe_register");
+	struct tracepoint *tp = NULL;
 
-	g_tp_unreg_addr = tosya_sym("tracepoint_probe_unregister");
-	if (direct_tp != 0ul)
-		g_evict_tp = (struct tracepoint *)direct_tp;
-	else if (each_tp != 0ul)
-		tosya_call_for_each_tp(each_tp, tosya_find_evict_tp,
-				       &g_evict_tp);
-	if (g_evict_tp == NULL || reg_tp == 0ul || g_tp_unreg_addr == 0ul ||
+	if (g_tp_unreg_addr == 0ul)
+		g_tp_unreg_addr = tosya_sym("tracepoint_probe_unregister");
+	if (direct_tp != 0ul) {
+		tp = (struct tracepoint *)direct_tp;
+	} else if (each_tp != 0ul) {
+		struct tosya_tp_lookup q = { .name = tp_name, .tp = NULL };
+
+		tosya_call_for_each_tp(each_tp, tosya_find_tp_cb, &q);
+		tp = q.tp;
+	}
+	if (tp == NULL || reg_tp == 0ul || g_tp_unreg_addr == 0ul ||
 	    !try_module_get(THIS_MODULE))
 		return false;
-	if (tosya_call_tp_probe(reg_tp, g_evict_tp, (void *)tosya_evict_trace,
-				NULL) != 0) {
+	if (tosya_call_tp_probe(reg_tp, tp, probe, NULL) != 0) {
 		module_put(THIS_MODULE);
 		return false;
 	}
-	g_evict_tp_pinned = true;
-	g_evict_tp_registered = true;
-	pr_info("tosya: evict fallback attached via android_vh_evict\n");
+	h->tp = tp;
+	h->probe = probe;
+	h->pinned = true;
+	h->registered = true;
 	return true;
+}
+
+static bool tosya_install_evict_tracepoint(void)
+{
+	if (tosya_attach_tp(&g_evict_tp, "__tracepoint_android_vh_evict",
+			    "android_vh_evict", (void *)tosya_evict_trace)) {
+		pr_info("tosya: evict fallback attached via android_vh_evict\n");
+		return true;
+	}
+	return false;
+}
+
+static bool tosya_install_put_super_tracepoint(void)
+{
+	if (tosya_attach_tp(
+		    &g_put_super_tp, "__tracepoint_android_vh_put_super",
+		    "android_vh_put_super", (void *)tosya_put_super_trace)) {
+		pr_info("tosya: unmount fallback attached via android_vh_put_super\n");
+		return true;
+	}
+	return false;
 }
 
 int hooks_install(void)
@@ -608,8 +704,8 @@ int hooks_install(void)
 
 	lookup_fast_usable = tosya_select_lookup_fast();
 	tosya_select_d_lookup(lookup_fast_usable);
-	compat_selected = tosya_prepare_dir_compat();
 	tosya_select_evict();
+	compat_selected = tosya_prepare_dir_compat();
 	tosya_prepare_originals();
 
 	installed = tosya_callsite_install_all(tosya_hooks_table,
@@ -663,8 +759,19 @@ int hooks_install(void)
 	}
 	if (evict_ok)
 		tosya_status_add_flags(KAUX_F_EVICT);
-	if (compat_selected && tosya_dir_compat_hooks_ready())
-		tosya_dir_compat_enable();
+	if (compat_selected && tosya_dir_compat_hooks_ready()) {
+		bool put_super_ok =
+			tosya_hooks_table[HOOK_SHUTDOWN_SUPER].patched > 0u;
+		const bool kernfs_evict_ok =
+			tosya_hooks_table[HOOK_KERNFS_EVICT].patched > 0u;
+
+		if (!put_super_ok && tosya_install_put_super_tracepoint()) {
+			put_super_ok = true;
+			installed++;
+		}
+		tosya_dir_compat_enable(evict_ok, put_super_ok,
+					kernfs_evict_ok);
+	}
 	tosya_dir_set_evict_ready(evict_ok || tosya_dir_compat_ready());
 	if (!tosya_dir_evict_ready())
 		pr_warn("tosya: inode reclaim unavailable; directory guards disabled\n");
@@ -679,19 +786,36 @@ int hooks_install(void)
 
 void hooks_remove(void)
 {
+	bool need_sync = false;
+
 	tosya_dir_set_evict_ready(false);
-	if (g_evict_tp_registered && g_evict_tp != NULL) {
+	if (g_evict_tp.registered && g_evict_tp.tp != NULL) {
 		if (g_tp_unreg_addr != 0ul)
-			(void)tosya_call_tp_probe(g_tp_unreg_addr, g_evict_tp,
-						  (void *)tosya_evict_trace,
-						  NULL);
+			(void)tosya_call_tp_probe(g_tp_unreg_addr,
+						  g_evict_tp.tp,
+						  g_evict_tp.probe, NULL);
+		g_evict_tp.registered = false;
+		g_evict_tp.tp = NULL;
+		need_sync = true;
+	}
+	if (g_put_super_tp.registered && g_put_super_tp.tp != NULL) {
+		if (g_tp_unreg_addr != 0ul)
+			(void)tosya_call_tp_probe(g_tp_unreg_addr,
+						  g_put_super_tp.tp,
+						  g_put_super_tp.probe, NULL);
+		g_put_super_tp.registered = false;
+		g_put_super_tp.tp = NULL;
+		need_sync = true;
+	}
+	if (need_sync)
 		synchronize_rcu();
-		g_evict_tp_registered = false;
-		g_evict_tp = NULL;
-		if (g_evict_tp_pinned) {
-			g_evict_tp_pinned = false;
-			module_put(THIS_MODULE);
-		}
+	if (g_evict_tp.pinned) {
+		g_evict_tp.pinned = false;
+		module_put(THIS_MODULE);
+	}
+	if (g_put_super_tp.pinned) {
+		g_put_super_tp.pinned = false;
+		module_put(THIS_MODULE);
 	}
 	tosya_apk_remove();
 }

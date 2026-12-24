@@ -15,8 +15,6 @@
 #include <linux/stop_machine.h>
 #include <linux/string.h>
 #include <linux/version.h>
-#include <linux/vmalloc.h>
-#include <asm/pgtable.h>
 
 #include "tosya.h"
 
@@ -422,49 +420,4 @@ int tosya_patch_insns(const struct tosya_insn_patch *patches, size_t count)
 	ret = stop_machine(patch_insns_stopped, &req, cpu_online_mask);
 	mutex_unlock(&g_patch_mutex);
 	return ret ? ret : req.result;
-}
-
-/* Preserve native operations-table identity. A temporary RW/NX alias changes
- * one aligned pointer atomically, without relaxing the original mapping. */
-int __nocfi tosya_patch_data_pointer(unsigned long *addr,
-				     unsigned long expected,
-				     unsigned long replacement)
-{
-	struct page *(*to_page)(const void *);
-	void *(*map)(struct page **, unsigned int, unsigned long, pgprot_t);
-	void (*unmap)(const void *);
-	struct page *page;
-	void *alias;
-	unsigned long start, end, value, va = (unsigned long)addr;
-	int rc = 0;
-
-	if (!IS_ALIGNED(va, sizeof(*addr)))
-		return -EINVAL;
-	start = tosya_lookup_raw("__start_rodata");
-	end = tosya_lookup_raw("_end");
-	if (!start || end <= start || va < start || va >= end ||
-	    end - va < sizeof(*addr))
-		return -EOPNOTSUPP;
-	to_page = (void *)tosya_sym("vmalloc_to_page");
-	map = (void *)tosya_sym("vmap");
-	unmap = (void *)tosya_sym("vunmap");
-	if (!to_page || !map || !unmap)
-		return -EOPNOTSUPP;
-	if (!tosya_read(addr, &value, sizeof(value)))
-		return -EFAULT;
-	if (value != expected)
-		return -EBUSY;
-	page = to_page(addr);
-	if (!page)
-		return -EFAULT;
-	alias = map(&page, 1, VM_MAP, PAGE_KERNEL);
-	if (!alias)
-		return -ENOMEM;
-	mutex_lock(&g_patch_mutex);
-	if (cmpxchg((unsigned long *)((char *)alias + offset_in_page(va)),
-		    expected, replacement) != expected)
-		rc = -EBUSY;
-	mutex_unlock(&g_patch_mutex);
-	unmap(alias);
-	return rc;
 }

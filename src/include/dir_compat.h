@@ -15,7 +15,8 @@ struct qstr;
 /* Select from verified call paths, independently of kernel release or device. */
 bool tosya_dir_compat_allowed(void);
 bool tosya_dir_compat_ready(void);
-void tosya_dir_compat_enable(void);
+void tosya_dir_compat_enable(bool global_evict, bool global_put_super,
+			     bool kernfs_evict);
 
 /* First registration requires reclaim coverage before publishing a guard.
  * Refreshing a live guard retains that coverage and checks only its alias. */
