@@ -110,10 +110,113 @@ static void test_scan(void)
 	      "scan rejects unaligned target_va");
 }
 
+static void test_cfi_jt(void)
+{
+	const unsigned long orig = 0xffff80008052a018UL;
+	const unsigned long jt = 0xffff800081833ee8UL;
+	const unsigned long other = 0xffff80008052a100UL;
+	u32 stub[2];
+
+	stub[0] = 0xd503245fu; // bti c
+	stub[1] = encode_branch(ARM64_B, jt + 4, orig);
+	check(tosya_is_cfi_jt_to(jt, stub, orig), "cfi_jt accepts bti c + b");
+
+	stub[0] = 0xd503201fu; // nop
+	stub[1] = encode_branch(ARM64_B, jt + 4, orig);
+	check(tosya_is_cfi_jt_to(jt, stub, orig), "cfi_jt accepts nop + b");
+
+	stub[0] = encode_branch(ARM64_B, jt, orig);
+	stub[1] = 0;
+	check(tosya_is_cfi_jt_to(jt, stub, orig), "cfi_jt accepts direct b");
+
+	/* Crossing LONG_MIN (0x8000000000000000) must not signed-overflow under UBSan. */
+	{
+		const unsigned long boundary_jt = 0x8000000000000000UL;
+		const unsigned long boundary_orig = 0x7fffffffffffff00UL;
+
+		stub[0] = encode_branch(ARM64_B, boundary_jt, boundary_orig);
+		stub[1] = 0;
+		check(tosya_is_cfi_jt_to(boundary_jt, stub, boundary_orig),
+		      "cfi_jt handles backward branch across LONG_MIN");
+	}
+
+	stub[0] = 0xd503245fu;
+	stub[1] = encode_branch(ARM64_BL, jt + 4, orig);
+	check(!tosya_is_cfi_jt_to(jt, stub, orig), "cfi_jt rejects bl");
+
+	stub[0] = 0xd503245fu;
+	stub[1] = encode_branch(ARM64_B, jt + 4, other);
+	check(!tosya_is_cfi_jt_to(jt, stub, orig),
+	      "cfi_jt rejects wrong target");
+
+	stub[0] = encode_branch(ARM64_B, jt, orig);
+	check(!tosya_is_cfi_jt_to(orig, stub, orig),
+	      "cfi_jt rejects self target");
+	check(!tosya_is_cfi_jt_to(jt + 2, stub, orig),
+	      "cfi_jt rejects unaligned jt");
+	check(!tosya_is_cfi_jt_to(jt, NULL, orig),
+	      "cfi_jt rejects NULL buffer");
+}
+
+static void test_lto_alias(void)
+{
+	check(tosya_is_lto_alias("__lookup_slow.llvm.16620525419468640538",
+				 "__lookup_slow", strlen("__lookup_slow")),
+	      "lto_alias matches .llvm.<dec>");
+	check(tosya_is_lto_alias("filename_create.llvm.12345.cold",
+				 "filename_create.cold",
+				 strlen("filename_create.cold")),
+	      "lto_alias matches .llvm.<dec>.cold");
+	check(tosya_is_lto_alias("f2fs_lookup$4f29e7b45ba54cc232543b4e45f49701",
+				 "f2fs_lookup", strlen("f2fs_lookup")),
+	      "lto_alias matches $<32-hex>");
+	check(tosya_is_lto_alias(
+		      "f2fs_lookup$4f29e7b45ba54cc232543b4e45f49701.cold",
+		      "f2fs_lookup.cold", strlen("f2fs_lookup.cold")),
+	      "lto_alias matches $<32-hex>.cold");
+	check(tosya_is_lto_alias(
+		      "f2fs_lookup$4f29e7b45ba54cc232543b4e45f49701.llvm.99",
+		      "f2fs_lookup", strlen("f2fs_lookup")),
+	      "lto_alias matches $<32-hex>.llvm.<dec>");
+
+	check(!tosya_is_lto_alias(
+		      "f2fs_lookup$4f29e7b45ba54cc232543b4e45f49701.cfi_jt",
+		      "f2fs_lookup", strlen("f2fs_lookup")),
+	      "lto_alias rejects .cfi_jt stub");
+	check(tosya_is_lto_cfi_jt_alias(
+		      "f2fs_lookup$4f29e7b45ba54cc232543b4e45f49701.cfi_jt",
+		      "f2fs_lookup", strlen("f2fs_lookup")),
+	      "lto_cfi_jt_alias matches $<32-hex>.cfi_jt");
+	check(tosya_is_lto_cfi_jt_alias(
+		      "__lookup_slow.llvm.16620525419468640538.cfi_jt",
+		      "__lookup_slow", strlen("__lookup_slow")),
+	      "lto_cfi_jt_alias matches .llvm.<dec>.cfi_jt");
+	check(!tosya_is_lto_cfi_jt_alias("f2fs_lookup.cfi_jt", "f2fs_lookup",
+					 strlen("f2fs_lookup")),
+	      "lto_cfi_jt_alias rejects non-LTO .cfi_jt");
+	check(!tosya_is_lto_cfi_jt_alias(
+		      "f2fs_lookup$4f29e7b45ba54cc232543b4e45f49701",
+		      "f2fs_lookup", strlen("f2fs_lookup")),
+	      "lto_cfi_jt_alias rejects raw LTO body");
+	check(!tosya_is_lto_alias("f2fs_lookup$4f29e7b45ba54cc2", "f2fs_lookup",
+				  strlen("f2fs_lookup")),
+	      "lto_alias rejects short hex hash");
+	check(!tosya_is_lto_alias("f2fs_lookup$4F29E7B45BA54CC232543B4E45F49701",
+				  "f2fs_lookup", strlen("f2fs_lookup")),
+	      "lto_alias rejects uppercase hex");
+	check(!tosya_is_lto_alias("$d.107", "$d", 2),
+	      "lto_alias rejects mapping symbol");
+	check(!tosya_is_lto_alias("f2fs_lookup", "f2fs_lookup",
+				  strlen("f2fs_lookup")),
+	      "lto_alias rejects exact non-suffixed symbol");
+}
+
 int main(void)
 {
 	test_veneer();
 	test_scan();
+	test_cfi_jt();
+	test_lto_alias();
 	if (failures) {
 		fprintf(stderr, "callsite_test: %d failure(s)\n", failures);
 		return 1;

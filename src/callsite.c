@@ -26,6 +26,7 @@
 
 #include "callsite.h"
 
+#define ARM64_B 0x14000000u
 #define ARM64_BL 0x94000000u
 
 static inline bool arm64_is_bl(u32 insn)
@@ -37,12 +38,103 @@ static inline unsigned long arm64_bl_target(unsigned long pc, u32 insn)
 {
 	long off = (long)(insn & 0x03FFFFFFu) << 2;
 
-	return (unsigned long)((long)pc + ((off ^ (1L << 27)) - (1L << 27)));
+	return pc + (unsigned long)((off ^ (1L << 27)) - (1L << 27));
 }
 #endif
 
 #define A64_LDR_X16_LIT8 0x58000050u
 #define A64_BR_X16 0xd61f0200u
+#define A64_HINT_NOP 0xd503201fu
+#define A64_HINT_BTI_C 0xd503245fu
+
+static inline bool arm64_is_b(u32 insn)
+{
+	return (insn & 0xFC000000u) == ARM64_B;
+}
+
+bool tosya_is_cfi_jt_to(unsigned long jt_va, const u32 insns[2],
+			unsigned long orig_va)
+{
+	if (!insns || !jt_va || !orig_va || jt_va == orig_va || (jt_va & 3UL) ||
+	    (orig_va & 3UL))
+		return false;
+	if (arm64_is_b(insns[0]) && arm64_bl_target(jt_va, insns[0]) == orig_va)
+		return true;
+	if ((insns[0] == A64_HINT_BTI_C || insns[0] == A64_HINT_NOP) &&
+	    jt_va <= ~(unsigned long)0 - sizeof(u32) && arm64_is_b(insns[1]) &&
+	    arm64_bl_target(jt_va + sizeof(u32), insns[1]) == orig_va)
+		return true;
+	return false;
+}
+
+static bool is_lto_hash32(const char *p, const char **end)
+{
+	size_t i;
+
+	if (*p != '$')
+		return false;
+	p++;
+	for (i = 0; i < 32u; i++) {
+		const char c = p[i];
+
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+			return false;
+	}
+	*end = p + 32u;
+	return true;
+}
+
+static bool is_llvm_lto_suffix(const char *p, const char *tail)
+{
+	const char *after_hash = NULL;
+	bool matched = false;
+
+	if (is_lto_hash32(p, &after_hash)) {
+		p = after_hash;
+		matched = true;
+	}
+	if (strncmp(p, ".llvm.", 6) == 0) {
+		p += 6;
+		if (*p < '0' || *p > '9')
+			return false;
+		while (*p >= '0' && *p <= '9')
+			p++;
+		matched = true;
+	}
+	if (!matched)
+		return false;
+	return tail ? strcmp(p, tail) == 0 : *p == '\0';
+}
+
+bool tosya_is_lto_alias(const char *sym, const char *base, size_t base_len)
+{
+	static const char cold[] = ".cold";
+	const size_t cold_len = sizeof(cold) - 1u;
+
+	if (!sym || !base || base_len == 0)
+		return false;
+	if (strncmp(sym, base, base_len) == 0 &&
+	    is_llvm_lto_suffix(sym + base_len, NULL))
+		return true;
+	if (base_len > cold_len &&
+	    strcmp(base + base_len - cold_len, cold) == 0) {
+		const size_t stem_len = base_len - cold_len;
+
+		if (strncmp(sym, base, stem_len) == 0 &&
+		    is_llvm_lto_suffix(sym + stem_len, cold))
+			return true;
+	}
+	return false;
+}
+
+bool tosya_is_lto_cfi_jt_alias(const char *sym, const char *base,
+			       size_t base_len)
+{
+	if (!sym || !base || base_len == 0)
+		return false;
+	return strncmp(sym, base, base_len) == 0 &&
+	       is_llvm_lto_suffix(sym + base_len, ".cfi_jt");
+}
 
 int tosya_callsite_veneer(void *out, size_t out_size, unsigned long target)
 {
@@ -103,6 +195,7 @@ struct callsite_scan_state {
 	size_t nhits;
 	size_t cap;
 	u32 *chunk;
+	unsigned long cfi_jt[TOSYA_CALLSITE_MAX_HOOKS];
 	bool need_veneer[TOSYA_CALLSITE_MAX_HOOKS];
 	bool any_veneer;
 	unsigned long veneer_min;
@@ -134,9 +227,21 @@ static int scan_range(unsigned long start, unsigned long end,
 				continue;
 			dst = arm64_bl_target(site, insn);
 			for (k = 0; k < count; k++) {
+				size_t m;
+				bool dup = false;
+
 				if (!(hook_mask & (1u << k)) ||
-				    dst != hooks[k].orig)
+				    (dst != hooks[k].orig &&
+				     (!st->cfi_jt[k] || dst != st->cfi_jt[k])))
 					continue;
+				for (m = 0; m < st->nhits; m++) {
+					if (st->hits[m].site == site) {
+						dup = true;
+						break;
+					}
+				}
+				if (dup)
+					break;
 				if (st->nhits >= TOSYA_CALLSITE_MAX_SITES)
 					return -E2BIG;
 				if (st->nhits == st->cap) {
@@ -189,6 +294,8 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 				hooks[k].name);
 			continue;
 		}
+		st.cfi_jt[k] =
+			tosya_lookup_cfi_jt(hooks[k].name, hooks[k].orig);
 		if (!hooks[k].callers)
 			global_mask |= 1u << k;
 		active_hooks++;
@@ -204,56 +311,60 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 	for (k = 0; k < count; k++) {
 		const char *const *c;
 		const size_t first = st.nhits;
+		int caller_err = 0;
 
 		if (!hooks[k].orig || !hooks[k].callers)
 			continue;
 		for (c = hooks[k].callers; *c; c++) {
 			char cold[128];
 			unsigned long addr = 0, size = 0;
-			int n;
+			int sym_rc, n;
 
-			rc = tosya_symbol_range(*c, &addr, &size);
-			if (rc) {
+			sym_rc = tosya_symbol_range(*c, &addr, &size);
+			if (sym_rc == -ENOENT)
+				continue;
+			if (sym_rc != 0) {
 				pr_warn("tosya: callsite %s: caller %s range unavailable (%d)\n",
-					hooks[k].name, *c, rc);
-				if (rc != -ENOENT)
-					break;
-			} else {
-				if (size > 32768UL) {
-					rc = -E2BIG;
-					break;
-				}
-				rc = scan_range(addr, addr + size, hooks, count,
-						1u << k, &st);
-				if (rc)
-					goto out;
+					hooks[k].name, *c, sym_rc);
+				caller_err = sym_rc;
+				break;
 			}
+			if (size > 32768UL) {
+				caller_err = -E2BIG;
+				break;
+			}
+			rc = scan_range(addr, addr + size, hooks, count,
+					1u << k, &st);
+			if (rc)
+				goto out;
 			if (strstr(*c, ".cold"))
 				continue;
 			n = snprintf(cold, sizeof(cold), "%s.cold", *c);
 			if (n <= 0 || (size_t)n >= sizeof(cold)) {
-				rc = -ENAMETOOLONG;
+				caller_err = -ENAMETOOLONG;
 				break;
 			}
-			rc = tosya_symbol_range(cold, &addr, &size);
-			if (rc == 0) {
+			sym_rc = tosya_symbol_range(cold, &addr, &size);
+			if (sym_rc == 0) {
 				if (size > 32768UL) {
-					rc = -E2BIG;
+					caller_err = -E2BIG;
 					break;
 				}
 				rc = scan_range(addr, addr + size, hooks, count,
 						1u << k, &st);
 				if (rc)
 					goto out;
-			} else if (rc != -ENOENT) {
+			} else if (sym_rc != -ENOENT) {
+				caller_err = sym_rc;
 				break;
 			}
 		}
-		if (rc && rc != -ENOENT) {
+		if (caller_err) {
 			pr_warn("tosya: callsite %s: incomplete caller scan (%d); skipped\n",
-				hooks[k].name, rc);
+				hooks[k].name, caller_err);
 			st.nhits = first;
 			hooks[k].orig = 0;
+			st.cfi_jt[k] = 0;
 			st.need_veneer[k] = false;
 		}
 	}

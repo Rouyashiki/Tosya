@@ -440,6 +440,12 @@ int tosya_symbol_range(const char *name, unsigned long *addr,
 unsigned long tosya_lookup_raw(const char *name);
 
 /*
+ * Verified non-kCFI `.cfi_jt` jump-table stub inside core kernel text that
+ * branches directly to @orig, or zero when absent / not applicable.
+ */
+unsigned long tosya_lookup_cfi_jt(const char *name, unsigned long orig);
+
+/*
  * aarch64 branch helpers, kept inline so the host test can check the encoder: a
  * direct branch is 26 bits of word offset, i.e. +/-128 MB, which is exactly the
  * reach that decides whether a module can call into the kernel image.
@@ -465,7 +471,7 @@ static inline unsigned long arm64_bl_target(unsigned long pc, u32 insn)
 {
 	long off = (long)(insn & 0x03FFFFFFu) << 2;
 
-	return (unsigned long)((long)pc + ((off ^ (1L << 27)) - (1L << 27)));
+	return pc + (unsigned long)((off ^ (1L << 27)) - (1L << 27));
 }
 
 int netlink_init(void);

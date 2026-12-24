@@ -171,7 +171,9 @@ static void record_flag_load(u16 *flags, u32 *nflags, s32 off)
 
 bool tosya_a64_scan_lookup_fast(const u32 *insns, size_t words,
 				unsigned long base_pc, unsigned long dlookup_va,
+				unsigned long dlookup_alt_va,
 				unsigned long dlookup_rcu_va,
+				unsigned long dlookup_rcu_alt_va,
 				struct tosya_nd_layout *out)
 {
 	struct a64_snap snaps[A64_MAX_SNAPS];
@@ -190,7 +192,8 @@ bool tosya_a64_scan_lookup_fast(const u32 *insns, size_t words,
 
 	if (!insns || words == 0u || (base_pc & 3UL) != 0UL || !out)
 		return false;
-	if (!dlookup_va && !dlookup_rcu_va)
+	if (!dlookup_va && !dlookup_alt_va && !dlookup_rcu_va &&
+	    !dlookup_rcu_alt_va)
 		return false;
 	if (words > (~(unsigned long)0 - base_pc) / 4u)
 		return false;
@@ -217,10 +220,19 @@ bool tosya_a64_scan_lookup_fast(const u32 *insns, size_t words,
 				const bool is_bl = (insn & 0x80000000u) != 0u;
 				const unsigned long target =
 					a64_branch_imm26(pc, insn);
+				const bool match_dlookup =
+					target != 0UL &&
+					((dlookup_va && target == dlookup_va) ||
+					 (dlookup_alt_va &&
+					  target == dlookup_alt_va));
+				const bool match_dlookup_rcu =
+					target != 0UL &&
+					((dlookup_rcu_va &&
+					  target == dlookup_rcu_va) ||
+					 (dlookup_rcu_alt_va &&
+					  target == dlookup_rcu_alt_va));
 
-				if (target != 0UL &&
-				    (target == dlookup_va ||
-				     target == dlookup_rcu_va)) {
+				if (match_dlookup || match_dlookup_rcu) {
 					s32 d_off, l_off;
 
 					if (a64_kind(st.reg[0]) !=
@@ -242,9 +254,9 @@ bool tosya_a64_scan_lookup_fast(const u32 *insns, size_t words,
 					found_dentry = (u32)d_off;
 					found_last = (u32)l_off;
 					have_call = true;
-					if (target == dlookup_va)
+					if (match_dlookup)
 						seen_dlookup = true;
-					else
+					if (match_dlookup_rcu)
 						seen_dlookup_rcu = true;
 				}
 				if (is_bl) {

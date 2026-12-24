@@ -34,7 +34,9 @@ struct tosya_nd_layout {
  */
 bool tosya_a64_scan_lookup_fast(const u32 *insns, size_t words,
 				unsigned long base_pc, unsigned long dlookup_va,
+				unsigned long dlookup_alt_va,
 				unsigned long dlookup_rcu_va,
+				unsigned long dlookup_rcu_alt_va,
 				struct tosya_nd_layout *out);
 
 #endif

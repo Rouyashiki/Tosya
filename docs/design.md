@@ -40,7 +40,7 @@ VFS callbacks and the eviction tracepoint provide the fallback paths described b
 | `lookup_fast` / `__d_lookup_rcu` | fast dcache walk masking for hidden package data directories |
 | `d_lookup` / `__d_lookup` | dcache lookup masking on create/unlink/mkdir/O_CREAT paths |
 | `d_alloc_parallel` | in-lookup dentry masking on cold miss paths |
-| `security_inode_rename` | cross-directory rename write guard for protected parents |
+| `security_inode_rename` / `vfs_rename` | cross-directory rename write guard for protected parents |
 | `unlock_new_inode` | shadow newly instantiated APK/lib inodes and rebind dormant directory guards |
 | `evict` | reclaim shadow and directory guard records on inode eviction |
 | `d_splice_alias` | rebind dormant directory guards before alias publication in the VFS fallback |
@@ -48,7 +48,9 @@ VFS callbacks and the eviction tracepoint provide the fallback paths described b
 The original function bodies are never modified or relocated: no displaced-prefix trampoline,
 no PAC/BTI prologue re-signing, no syscall table patching, and no LSM hook list patching.
 Each handler calls the native function directly through a `__nocfi` wrapper using its resolved
-raw symbol address.
+raw symbol address. On non-kCFI kernels (`< 6.1`), verified `<sym>.cfi_jt` jump-table stubs
+that branch directly to the raw entry are matched as equivalent `BL` targets without modifying
+the jump-table entries themselves.
 
 If any call site cannot reach its handler within ARM64's +/-128 MiB `BL` range, a single shared
 near-island page (allocated RW/NX outside the kernel image and sealed RO/X before publication)
@@ -74,7 +76,8 @@ status until module unload.
 
 Fallback selection uses the running kernel's symbols and verified call paths across supported
 KMIs. It does not depend on a device name or kernel release. Symbol ranges come from kallsyms
-size/offset lookup, with symbol walking as a fallback. Bounded caller probes distinguish a
+size/offset lookup, with symbol walking (including `.llvm.<dec>` and `$<32-hex>` promoted LTO
+aliases) as a fallback. Bounded caller probes distinguish a
 confirmed call, a completed negative scan, and an inspection error. Read failures and truncated
 negative scans propagate errors. Caller-restricted installation checks every available caller
 and cold section before publishing the batch.
@@ -83,6 +86,7 @@ and cold section before publishing the batch.
 | --- | --- |
 | Fast walk | Use verified `lookup_fast` calls with a recovered `nameidata` layout, or verified `__d_lookup_rcu` calls. |
 | REF lookup | Select `d_lookup` or `__d_lookup` from their reachable caller paths. |
+| Cross-directory rename | Use `security_inode_rename` when reachable from `vfs_rename` / `do_renameat2`; otherwise fall back to verified `vfs_rename` calls. |
 | General inode reclaim | Use `evict` only when reachable from `iput` / `iput_final`; otherwise try `android_vh_evict`. |
 | Directory VFS fallback | When direct fast-walk coverage is unavailable, verify all supplemental REF/alias paths and required installed hooks before enabling `DIR_COMPAT`. |
 
@@ -170,7 +174,8 @@ consultation so hidden and absent names take the same negative-dentry path.
 An isolated process gets its uid at birth and nothing else says which app it came from:
 
 1. **Birth.** The caller-scoped `commit_creds` callsite hook inside `__sys_setuid`,
-   `__sys_setreuid`, `__sys_setresuid`, and `__sys_setfsuid` stores a one-based app tag in bits
+   `__sys_setreuid`, `__sys_setresuid`, and `__sys_setfsuid` (plus their `__arm64_sys_set*uid*`
+   wrappers when inlined) stores a one-based app tag in bits
    40..53 of `thread_info.flags`. Both `tosya_tag_adopt()` and `tosya_tag_prime()` encode the tag
    as `(uid % 100000) % TOSYA_APP_SPAN + 1`, where `TOSYA_APP_SPAN` is 10000. UID 10000 gets
    tag 1. Zero means untagged. Isolated children (`uid % 100000 >= 90000`) get pending bit 55

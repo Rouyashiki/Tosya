@@ -40,10 +40,32 @@ size_t tosya_callsite_scan(const u32 *buf, unsigned long text_va, size_t words,
 			   unsigned long target_va, unsigned long *sites,
 			   size_t max_sites);
 
+/*
+ * Verify that @insns (up to two 32-bit A64 words read at @jt_va) form a direct
+ * CFI jump-table stub (`b orig` or `bti c / nop; b orig`) targeting @orig_va.
+ */
+bool tosya_is_cfi_jt_to(unsigned long jt_va, const u32 insns[2],
+			unsigned long orig_va);
+
+/*
+ * Match promoted LTO symbol aliases of @base (length @base_len): `.llvm.<dec>`
+ * and Clang CFI/ThinLTO `$<32-hex>` suffixes (plus `.cold` split sections),
+ * while excluding `.cfi_jt` jump-table stubs.
+ */
+bool tosya_is_lto_alias(const char *sym, const char *base, size_t base_len);
+
+/*
+ * Match promoted LTO `.cfi_jt` jump-table symbol aliases of @base
+ * (`<base>$<32-hex>.cfi_jt` and `<base>.llvm.<dec>.cfi_jt`).
+ */
+bool tosya_is_lto_cfi_jt_alias(const char *sym, const char *base,
+			       size_t base_len);
+
 #ifdef __KERNEL__
 /* Caller inspection returns 1 for a match, 0 for a completed negative scan,
  * or a negative errno when coverage cannot be established. */
 int tosya_has_bl_to(const char *callee, const char *const *probes);
+int tosya_has_branch_to(const char *callee, const char *const *probes);
 
 struct tosya_callsite_hook {
 	const char *name;

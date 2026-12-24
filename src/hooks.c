@@ -12,7 +12,7 @@
  *   lookup_fast       fast dcache walk masking for hidden data directories
  *   d_lookup          create/unlink/mkdir/O_CREAT dcache lookup interception
  *   d_alloc_parallel       lookup_open/__lookup_slow in-lookup masking
- *   security_inode_rename  cross-directory rename write guard inside vfs_rename
+ *   security_inode_rename  cross-directory rename write guard (vfs_rename fallback)
  *   unlock_new_inode       shadow newly instantiated APK/lib and dormant dir inodes
  *   evict             reclaim shadow and directory guard records on inode evict
  */
@@ -103,7 +103,18 @@ void tosya_unlock_inode_slow(struct inode *inode);
 void tosya_evict_slow(struct inode *inode);
 
 static const char *const g_commit_creds_callers[] = {
-	"__sys_setuid", "__sys_setreuid", "__sys_setresuid", "__sys_setfsuid",
+	"__sys_setuid",
+	"__sys_setreuid",
+	"__sys_setresuid",
+	"__sys_setfsuid",
+	"__arm64_sys_setuid",
+	"__arm64_sys_setreuid",
+	"__arm64_sys_setresuid",
+	"__arm64_sys_setfsuid",
+	"__arm64_sys_setuid16",
+	"__arm64_sys_setreuid16",
+	"__arm64_sys_setresuid16",
+	"__arm64_sys_setfsuid16",
 	NULL,
 };
 
@@ -187,7 +198,31 @@ typedef struct dentry *(*d_alloc_parallel_fn)(struct dentry *,
 typedef int (*security_rename_fn)(struct inode *, struct dentry *,
 				  struct inode *, struct dentry *,
 				  unsigned int);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+typedef struct mnt_idmap *tosya_ns_t;
+typedef int (*inode_perm_fn)(struct mnt_idmap *, struct inode *, int);
+typedef int (*check_sticky_fn)(struct mnt_idmap *, struct inode *,
+			       struct inode *);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+typedef struct user_namespace *tosya_ns_t;
+typedef int (*inode_perm_fn)(struct user_namespace *, struct inode *, int);
+typedef int (*check_sticky_fn)(struct user_namespace *, struct inode *,
+			       struct inode *);
+#else
+typedef void *tosya_ns_t;
+typedef int (*inode_perm_fn)(struct inode *, int);
+typedef int (*check_sticky_fn)(struct inode *, struct inode *);
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+typedef int (*vfs_rename_fn)(struct renamedata *);
+#else
+typedef int (*vfs_rename_fn)(struct inode *, struct dentry *, struct inode *,
+			     struct dentry *, struct inode **, unsigned int);
+#endif
 typedef void (*inode_fn)(struct inode *);
+
+static unsigned long g_inode_perm_addr;
+static unsigned long g_check_sticky_addr;
 
 static struct dentry *__nocfi tosya_ref_lookup(const struct dentry *parent,
 					       const struct qstr *name)
@@ -279,7 +314,8 @@ static bool tosya_nd_layout_scan(u32 *dentry_off, u32 *last_off, u32 *flags_off)
 {
 	u32 *source;
 	struct tosya_nd_layout layout;
-	unsigned long addr, size, dlookup, dlookup_rcu;
+	unsigned long addr, size, dlookup, dlookup_rcu, dlookup_jt,
+		dlookup_rcu_jt;
 	size_t words;
 	bool ok;
 
@@ -300,9 +336,12 @@ static bool tosya_nd_layout_scan(u32 *dentry_off, u32 *last_off, u32 *flags_off)
 
 	dlookup = tosya_lookup_raw("__d_lookup");
 	dlookup_rcu = tosya_lookup_raw("__d_lookup_rcu");
+	dlookup_jt = tosya_lookup_cfi_jt("__d_lookup", dlookup);
+	dlookup_rcu_jt = tosya_lookup_cfi_jt("__d_lookup_rcu", dlookup_rcu);
 	words = size / sizeof(u32);
 	ok = tosya_a64_scan_lookup_fast(source, words, addr, dlookup,
-					dlookup_rcu, &layout);
+					dlookup_jt, dlookup_rcu, dlookup_rcu_jt,
+					&layout);
 	kfree(source);
 	if (!ok)
 		return false;
@@ -365,6 +404,168 @@ noinline __used int __nocfi tosya_security_rename_slow(
 	return ((security_rename_fn)tosya_hooks_table[HOOK_SECURITY_RENAME]
 			.orig)(old_dir, old_dentry, new_dir, new_dentry, flags);
 }
+
+static noinline int __nocfi tosya_call_inode_perm(tosya_ns_t ns,
+						  struct inode *inode, int mask)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	return ((inode_perm_fn)g_inode_perm_addr)(ns, inode, mask);
+#else
+	(void)ns;
+	return ((inode_perm_fn)g_inode_perm_addr)(inode, mask);
+#endif
+}
+
+static noinline int __nocfi tosya_call_check_sticky(tosya_ns_t ns,
+						    struct inode *dir,
+						    struct inode *inode)
+{
+	if (!(dir->i_mode & S_ISVTX) || g_check_sticky_addr == 0ul)
+		return 0;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	return ((check_sticky_fn)g_check_sticky_addr)(ns, dir, inode);
+#else
+	(void)ns;
+	return ((check_sticky_fn)g_check_sticky_addr)(dir, inode);
+#endif
+}
+
+static bool tosya_vfs_rename_precheck_fails(struct dentry *old_dentry,
+					    struct dentry *new_dentry,
+					    unsigned int flags,
+					    struct inode **old_dir_out,
+					    struct inode **new_dir_out,
+					    struct inode **source_out,
+					    struct inode **target_out)
+{
+	const struct dentry *old_parent, *new_parent;
+	struct inode *source, *target, *old_dir, *new_dir;
+
+	if (old_dentry == NULL || new_dentry == NULL)
+		return true;
+	source = d_backing_inode(old_dentry);
+	target = d_backing_inode(new_dentry);
+	if (source == NULL || source == target)
+		return true;
+	old_parent = READ_ONCE(old_dentry->d_parent);
+	new_parent = READ_ONCE(new_dentry->d_parent);
+	old_dir = old_parent != NULL ? d_backing_inode(old_parent) : NULL;
+	new_dir = new_parent != NULL ? d_backing_inode(new_parent) : NULL;
+	if (old_dir == NULL || new_dir == NULL || old_dir->i_op == NULL ||
+	    old_dir->i_op->rename == NULL)
+		return true;
+	if (!uid_valid(source->i_uid) || !gid_valid(source->i_gid) ||
+	    IS_DEADDIR(old_dir) || IS_DEADDIR(new_dir) || IS_APPEND(old_dir) ||
+	    IS_APPEND(source) || IS_IMMUTABLE(source) || IS_SWAPFILE(source) ||
+	    IS_ROOT(old_dentry) ||
+	    (READ_ONCE(old_dentry->d_flags) & DCACHE_NFSFS_RENAMED))
+		return true;
+	if (target != NULL &&
+	    (!uid_valid(target->i_uid) || !gid_valid(target->i_gid) ||
+	     IS_APPEND(new_dir) || IS_APPEND(target) || IS_IMMUTABLE(target) ||
+	     IS_SWAPFILE(target) || IS_ROOT(new_dentry) ||
+	     (READ_ONCE(new_dentry->d_flags) & DCACHE_NFSFS_RENAMED) ||
+	     (!(flags & RENAME_EXCHANGE) &&
+	      d_is_dir(old_dentry) != d_is_dir(new_dentry))))
+		return true;
+	*old_dir_out = old_dir;
+	*new_dir_out = new_dir;
+	*source_out = source;
+	*target_out = target;
+	return false;
+}
+
+/*
+ * Return a negative errno to short-circuit a forbidden rename once native
+ * structural pre-checks pass, or 0 to delegate straight to native vfs_rename().
+ */
+static int tosya_vfs_rename_guard(tosya_ns_t old_ns, tosya_ns_t new_ns,
+				  struct dentry *old_dentry,
+				  struct dentry *new_dentry, unsigned int flags)
+{
+	struct inode *old_dir = NULL, *new_dir = NULL;
+	struct inode *source = NULL, *target = NULL;
+	int err;
+
+	if (!tosya_dir_rename_forbidden(old_dentry, new_dentry))
+		return 0;
+	if (tosya_vfs_rename_precheck_fails(old_dentry, new_dentry, flags,
+					    &old_dir, &new_dir, &source,
+					    &target))
+		return 0;
+	if (g_inode_perm_addr == 0ul)
+		return -EACCES;
+	err = tosya_call_inode_perm(old_ns, old_dir, MAY_WRITE | MAY_EXEC);
+	if (err != 0)
+		return err;
+	if (tosya_call_check_sticky(old_ns, old_dir, source) != 0)
+		return -EPERM;
+	err = tosya_call_inode_perm(new_ns, new_dir, MAY_WRITE | MAY_EXEC);
+	if (err != 0)
+		return err;
+	if (target != NULL &&
+	    tosya_call_check_sticky(new_ns, new_dir, target) != 0)
+		return -EPERM;
+	if (new_dir != old_dir) {
+		if (d_is_dir(old_dentry)) {
+			err = tosya_call_inode_perm(old_ns, source, MAY_WRITE);
+			if (err != 0)
+				return err;
+		}
+		if ((flags & RENAME_EXCHANGE) && target != NULL &&
+		    d_is_dir(new_dentry)) {
+			err = tosya_call_inode_perm(new_ns, target, MAY_WRITE);
+			if (err != 0)
+				return err;
+		}
+	}
+	return -EACCES;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+static int __nocfi tosya_vfs_rename(struct renamedata *rd)
+{
+	const vfs_rename_fn orig =
+		(vfs_rename_fn)tosya_hooks_table[HOOK_SECURITY_RENAME].orig;
+
+	if (rd != NULL) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+		const int err = tosya_vfs_rename_guard(
+			rd->mnt_idmap, rd->mnt_idmap, rd->old_dentry,
+			rd->new_dentry, rd->flags);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+		const int err = tosya_vfs_rename_guard(
+			rd->old_mnt_idmap, rd->new_mnt_idmap, rd->old_dentry,
+			rd->new_dentry, rd->flags);
+#else
+		const int err = tosya_vfs_rename_guard(
+			rd->old_mnt_userns, rd->new_mnt_userns, rd->old_dentry,
+			rd->new_dentry, rd->flags);
+#endif
+		if (err != 0)
+			return err;
+	}
+	return orig(rd);
+}
+#else
+static int __nocfi tosya_vfs_rename(struct inode *old_dir,
+				    struct dentry *old_dentry,
+				    struct inode *new_dir,
+				    struct dentry *new_dentry,
+				    struct inode **delegated_inode,
+				    unsigned int flags)
+{
+	const vfs_rename_fn orig =
+		(vfs_rename_fn)tosya_hooks_table[HOOK_SECURITY_RENAME].orig;
+	const int err = tosya_vfs_rename_guard(NULL, NULL, old_dentry,
+					       new_dentry, flags);
+
+	if (err != 0)
+		return err;
+	return orig(old_dir, old_dentry, new_dir, new_dentry, delegated_inode,
+		    flags);
+}
+#endif
 
 bool tosya_lookup_fast_partial(void)
 {
@@ -449,15 +650,34 @@ static noinline int __nocfi tosya_call_tp_probe(unsigned long fn_addr,
 }
 
 static const char *const g_d_lookup_probes[] = {
-	"lookup_one_qstr_excl", "__lookup_hash", "lookup_open",
-	"path_openat",		"lookup_dcache", NULL,
-};
-
-static const char *const g_d_lookup_direct_callers[] = {
 	"lookup_one_qstr_excl",
 	"__lookup_hash",
 	"lookup_open",
+	"path_openat",
 	"lookup_dcache",
+	"filename_create",
+	"do_rmdir",
+	"do_unlinkat",
+	"do_renameat2",
+	NULL,
+};
+
+static const char *const g_d_lookup_direct_callers[] = {
+	"lookup_one_qstr_excl", "__lookup_hash",   "lookup_open",
+	"lookup_dcache",	"filename_create", "do_rmdir",
+	"do_unlinkat",		"do_renameat2",	   NULL,
+};
+
+static const char *const g_security_rename_probes[] = {
+	"vfs_rename",		"do_renameat2",	      "__arm64_sys_renameat2",
+	"__arm64_sys_renameat", "__arm64_sys_rename", NULL,
+};
+
+static const char *const g_vfs_rename_probes[] = {
+	"do_renameat2",
+	"__arm64_sys_renameat2",
+	"__arm64_sys_renameat",
+	"__arm64_sys_rename",
 	NULL,
 };
 
@@ -591,6 +811,83 @@ static bool tosya_dir_compat_hooks_ready(void)
 	       tosya_hooks_table[HOOK_COMMIT_CREDS].patched > 0u;
 }
 
+struct tosya_uid_setter_family {
+	const char *sys_fn;
+	const char *arm64_fn;
+	const char *uid16_fn;
+};
+
+static int tosya_uid_wrapper_covered(const char *wrapper, const char *sys_fn,
+				     int sys_cc)
+{
+	const char *const probes[] = { wrapper, NULL };
+	const int direct = tosya_has_bl_to("commit_creds", probes);
+
+	if (direct == 1)
+		return 1;
+	if (direct == -ENOENT)
+		return 0;
+	if (direct < 0)
+		return -1;
+	return (sys_cc == 1 && tosya_has_branch_to(sys_fn, probes) == 1) ? 1 :
+									   -1;
+}
+
+static void tosya_select_commit_creds(void)
+{
+	static const struct tosya_uid_setter_family families[] = {
+		{ "__sys_setuid", "__arm64_sys_setuid",
+		  "__arm64_sys_setuid16" },
+		{ "__sys_setreuid", "__arm64_sys_setreuid",
+		  "__arm64_sys_setreuid16" },
+		{ "__sys_setresuid", "__arm64_sys_setresuid",
+		  "__arm64_sys_setresuid16" },
+		{ "__sys_setfsuid", "__arm64_sys_setfsuid",
+		  "__arm64_sys_setfsuid16" },
+	};
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(families); i++) {
+		const char *const sys_probes[] = { families[i].sys_fn, NULL };
+		const int sys_cc = tosya_has_bl_to("commit_creds", sys_probes);
+		const int arm64_rc = tosya_uid_wrapper_covered(
+			families[i].arm64_fn, families[i].sys_fn, sys_cc);
+		const int uid16_rc = tosya_uid_wrapper_covered(
+			families[i].uid16_fn, families[i].sys_fn, sys_cc);
+
+		if (arm64_rc < 0 || (arm64_rc == 0 && sys_cc != 1) ||
+		    uid16_rc < 0) {
+			pr_warn("tosya: commit_creds coverage incomplete for %s (sys=%d, arm64=%d, uid16=%d)\n",
+				families[i].sys_fn, sys_cc, arm64_rc, uid16_rc);
+			tosya_hooks_table[HOOK_COMMIT_CREDS].hook = 0ul;
+			return;
+		}
+	}
+}
+
+static void tosya_select_security_rename(void)
+{
+	const int sr_probe = tosya_has_bl_to("security_inode_rename",
+					     g_security_rename_probes);
+	int vr_probe;
+
+	if (sr_probe > 0)
+		return;
+	vr_probe = tosya_has_bl_to("vfs_rename", g_vfs_rename_probes);
+	if (vr_probe > 0) {
+		g_inode_perm_addr = tosya_sym("inode_permission");
+		g_check_sticky_addr = tosya_sym("__check_sticky");
+		tosya_hooks_table[HOOK_SECURITY_RENAME].name = "vfs_rename";
+		tosya_hooks_table[HOOK_SECURITY_RENAME].hook =
+			(unsigned long)tosya_vfs_rename;
+		pr_info("tosya: using vfs_rename callsite hook\n");
+		return;
+	}
+	pr_warn("tosya: rename guard unavailable (security_inode_rename=%d, vfs_rename=%d)\n",
+		sr_probe, vr_probe);
+	tosya_hooks_table[HOOK_SECURITY_RENAME].hook = 0ul;
+}
+
 static void tosya_select_evict(void)
 {
 	const int evict_probe = tosya_has_bl_to("evict", g_evict_iput_probes);
@@ -702,8 +999,10 @@ int hooks_install(void)
 
 	tosya_dir_resolve_syms();
 
+	tosya_select_commit_creds();
 	lookup_fast_usable = tosya_select_lookup_fast();
 	tosya_select_d_lookup(lookup_fast_usable);
+	tosya_select_security_rename();
 	tosya_select_evict();
 	compat_selected = tosya_prepare_dir_compat();
 	tosya_prepare_originals();
@@ -740,11 +1039,13 @@ int hooks_install(void)
 		tosya_status_add_flags(KAUX_F_D_LOOKUP);
 	} else {
 		if (tosya_hooks_table[HOOK_D_LOOKUP].patched == 0)
-			pr_warn("tosya: d_lookup callsite hook did not install\n");
+			pr_warn("tosya: %s callsite hook did not install\n",
+				tosya_hooks_table[HOOK_D_LOOKUP].name);
 		if (tosya_hooks_table[HOOK_D_ALLOC_PARALLEL].patched == 0)
 			pr_warn("tosya: d_alloc_parallel callsite hook did not install\n");
 		if (tosya_hooks_table[HOOK_SECURITY_RENAME].patched == 0)
-			pr_warn("tosya: security_inode_rename callsite hook did not install\n");
+			pr_warn("tosya: %s callsite hook did not install\n",
+				tosya_hooks_table[HOOK_SECURITY_RENAME].name);
 	}
 
 	if (tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched > 0) {

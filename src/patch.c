@@ -17,6 +17,7 @@
 #include <linux/version.h>
 
 #include "tosya.h"
+#include "callsite.h"
 
 static int probe_noop(struct kprobe *p, struct pt_regs *r)
 {
@@ -37,12 +38,65 @@ static unsigned long lookup_exported(const char *symbol)
 
 #define TOSYA_USE_KCFI (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
 
-static noinline unsigned long __nocfi lookup_name(const char *name)
+static DEFINE_MUTEX(g_kallsyms_mutex);
+static bool g_kallsyms_ready;
+static unsigned long g_kallsyms_lookup_name_addr;
+static unsigned long g_kallsyms_lookup_size_addr;
+static unsigned long g_kallsyms_walk_addr;
+static int g_has_cold_syms = -1;
+
+static noinline unsigned long __nocfi
+call_kallsyms_lookup_name(unsigned long fn_addr, const char *name)
 {
-	unsigned long (*fn)(const char *) =
-		(void *)lookup_exported("kallsyms_lookup_name");
+	unsigned long (*fn)(const char *) = (void *)fn_addr;
 
 	return fn ? fn(name) : 0;
+}
+
+static noinline int __nocfi call_kallsyms_lookup_size(unsigned long fn_addr,
+						      unsigned long addr,
+						      unsigned long *size,
+						      unsigned long *offset)
+{
+	int (*fn)(unsigned long, unsigned long *, unsigned long *) =
+		(void *)fn_addr;
+
+	return fn ? fn(addr, size, offset) : 0;
+}
+
+static void ensure_kallsyms_resolved(void)
+{
+	unsigned long fn;
+
+	if (likely(smp_load_acquire(&g_kallsyms_ready)))
+		return;
+	mutex_lock(&g_kallsyms_mutex);
+	if (!g_kallsyms_ready) {
+		fn = lookup_exported("kallsyms_lookup_name");
+		g_kallsyms_lookup_name_addr = fn;
+		g_kallsyms_lookup_size_addr =
+			fn ? call_kallsyms_lookup_name(
+				     fn, "kallsyms_lookup_size_offset") :
+			     0;
+		if (!g_kallsyms_lookup_size_addr)
+			g_kallsyms_lookup_size_addr =
+				lookup_exported("kallsyms_lookup_size_offset");
+		g_kallsyms_walk_addr =
+			fn ? call_kallsyms_lookup_name(
+				     fn, "kallsyms_on_each_symbol") :
+			     0;
+		if (!g_kallsyms_walk_addr)
+			g_kallsyms_walk_addr =
+				lookup_exported("kallsyms_on_each_symbol");
+		smp_store_release(&g_kallsyms_ready, true);
+	}
+	mutex_unlock(&g_kallsyms_mutex);
+}
+
+static noinline unsigned long __nocfi lookup_name(const char *name)
+{
+	ensure_kallsyms_resolved();
+	return call_kallsyms_lookup_name(g_kallsyms_lookup_name_addr, name);
 }
 
 struct find_ctx {
@@ -52,48 +106,22 @@ struct find_ctx {
 	unsigned long next;
 	unsigned long lto_addr;
 	unsigned long lto_next;
+	unsigned long lto_cfi_addr;
 	bool prefer_cfi;
 	bool allow_lto;
 	bool lto_ambiguous;
+	bool lto_cfi_ambiguous;
+	bool scan_cold;
+	bool seen_cold;
 };
-
-static bool is_llvm_lto_suffix(const char *p, const char *tail)
-{
-	if (strncmp(p, ".llvm.", 6) != 0)
-		return false;
-	p += 6;
-	if (*p < '0' || *p > '9')
-		return false;
-	while (*p >= '0' && *p <= '9')
-		p++;
-	return tail ? strcmp(p, tail) == 0 : *p == '\0';
-}
-
-static bool is_llvm_lto_alias(const char *sym, const char *base,
-			      size_t base_len)
-{
-	static const char cold[] = ".cold";
-	const size_t cold_len = sizeof(cold) - 1u;
-
-	if (!sym || !base || base_len == 0)
-		return false;
-	if (strncmp(sym, base, base_len) == 0 &&
-	    is_llvm_lto_suffix(sym + base_len, NULL))
-		return true;
-	if (base_len > cold_len &&
-	    strcmp(base + base_len - cold_len, cold) == 0) {
-		const size_t stem_len = base_len - cold_len;
-
-		if (strncmp(sym, base, stem_len) == 0 &&
-		    is_llvm_lto_suffix(sym + stem_len, cold))
-			return true;
-	}
-	return false;
-}
 
 static int find_symbol_cb(void *data, const char *name, unsigned long addr)
 {
 	struct find_ctx *ctx = data;
+
+	if (ctx->scan_cold && !ctx->seen_cold && name &&
+	    strstr(name, ".cold") != NULL)
+		ctx->seen_cold = true;
 
 	if (ctx->addr && addr > ctx->addr && (!ctx->next || addr < ctx->next))
 		ctx->next = addr;
@@ -104,19 +132,25 @@ static int find_symbol_cb(void *data, const char *name, unsigned long addr)
 	if (!ctx->addr && name && strcmp(name, ctx->name) == 0)
 		ctx->addr = addr;
 #if !TOSYA_USE_KCFI
-	if (ctx->prefer_cfi) {
+	if (ctx->prefer_cfi && name && ctx->name_len) {
 		const size_t len = ctx->name_len;
-		const char *suffix = ".cfi_jt";
 
-		if (name && len && strncmp(name, ctx->name, len) == 0 &&
-		    strcmp(name + len, suffix) == 0) {
+		if (strncmp(name, ctx->name, len) == 0 &&
+		    strcmp(name + len, ".cfi_jt") == 0) {
 			ctx->addr = addr;
 			return 1;
+		}
+		if (ctx->allow_lto &&
+		    tosya_is_lto_cfi_jt_alias(name, ctx->name, len)) {
+			if (!ctx->lto_cfi_addr)
+				ctx->lto_cfi_addr = addr;
+			else if (addr != ctx->lto_cfi_addr)
+				ctx->lto_cfi_ambiguous = true;
 		}
 	}
 #endif
 	if (ctx->allow_lto && !ctx->addr &&
-	    is_llvm_lto_alias(name, ctx->name, ctx->name_len)) {
+	    tosya_is_lto_alias(name, ctx->name, ctx->name_len)) {
 		if (!ctx->lto_addr) {
 			ctx->lto_addr = addr;
 			ctx->lto_next = 0;
@@ -140,20 +174,26 @@ static int find_symbol_cb_mod(void *data, const char *name, struct module *mod,
 static noinline int __nocfi find_symbol(const char *name, struct find_ctx *ctx,
 					bool prefer_cfi, bool allow_lto)
 {
+	if (!name || !*name)
+		return -EINVAL;
+	ensure_kallsyms_resolved();
 	ctx->name = name;
-	ctx->name_len = name ? strlen(name) : 0;
+	ctx->name_len = strlen(name);
 	ctx->addr = 0;
 	ctx->next = 0;
 	ctx->lto_addr = 0;
 	ctx->lto_next = 0;
+	ctx->lto_cfi_addr = 0;
 	ctx->prefer_cfi = prefer_cfi;
 	ctx->allow_lto = allow_lto;
 	ctx->lto_ambiguous = false;
+	ctx->lto_cfi_ambiguous = false;
+	ctx->scan_cold = !prefer_cfi && READ_ONCE(g_has_cold_syms) < 0;
+	ctx->seen_cold = false;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
 	{
 		int (*walk)(int (*)(void *, const char *, unsigned long),
-			    void *) =
-			(void *)lookup_exported("kallsyms_on_each_symbol");
+			    void *) = (void *)g_kallsyms_walk_addr;
 
 		if (!walk)
 			return -EOPNOTSUPP;
@@ -163,33 +203,47 @@ static noinline int __nocfi find_symbol(const char *name, struct find_ctx *ctx,
 	{
 		int (*walk)(int (*)(void *, const char *, struct module *,
 				    unsigned long),
-			    void *) =
-			(void *)lookup_exported("kallsyms_on_each_symbol");
+			    void *) = (void *)g_kallsyms_walk_addr;
 
 		if (!walk)
 			return -EOPNOTSUPP;
 		walk(find_symbol_cb_mod, ctx);
 	}
 #endif
-	if (!ctx->addr && ctx->lto_addr && !ctx->lto_ambiguous) {
-		ctx->addr = ctx->lto_addr;
-		ctx->next = ctx->lto_next;
+	if (ctx->scan_cold)
+		WRITE_ONCE(g_has_cold_syms, ctx->seen_cold ? 1 : 0);
+	if (!ctx->addr) {
+		if (ctx->prefer_cfi && ctx->lto_cfi_addr &&
+		    !ctx->lto_cfi_ambiguous && !ctx->lto_ambiguous) {
+			ctx->addr = ctx->lto_cfi_addr;
+		} else if (ctx->lto_addr && !ctx->lto_ambiguous) {
+			ctx->addr = ctx->lto_addr;
+			ctx->next = ctx->lto_next;
+		}
 	}
-	return ctx->lto_ambiguous && !ctx->addr ? -ENOTUNIQ : 0;
+	return (ctx->lto_ambiguous || ctx->lto_cfi_ambiguous) && !ctx->addr ?
+		       -ENOTUNIQ :
+		       0;
 }
 
 unsigned long tosya_sym(const char *name)
 {
 	unsigned long addr;
 
-#if !TOSYA_USE_KCFI
-	char cfi[KSYM_NAME_LEN + 16];
+	if (!name || !*name)
+		return 0;
 
-	if (!strchr(name, '.') &&
-	    snprintf(cfi, sizeof(cfi), "%s.cfi_jt", name) < (int)sizeof(cfi)) {
-		addr = lookup_name(cfi);
-		if (addr)
-			return addr;
+#if !TOSYA_USE_KCFI
+	{
+		char cfi[KSYM_NAME_LEN + 16];
+
+		if (!strchr(name, '.') &&
+		    snprintf(cfi, sizeof(cfi), "%s.cfi_jt", name) <
+			    (int)sizeof(cfi)) {
+			addr = lookup_name(cfi);
+			if (addr)
+				return addr;
+		}
 	}
 #endif
 
@@ -207,8 +261,11 @@ unsigned long tosya_sym(const char *name)
 
 unsigned long tosya_lookup_raw(const char *name)
 {
-	unsigned long addr = lookup_name(name);
+	unsigned long addr;
 
+	if (!name || !*name)
+		return 0;
+	addr = lookup_name(name);
 	if (addr)
 		return addr;
 
@@ -218,6 +275,48 @@ unsigned long tosya_lookup_raw(const char *name)
 		find_symbol(name, &ctx, false, true);
 		return ctx.addr;
 	}
+}
+
+unsigned long tosya_lookup_cfi_jt(const char *name, unsigned long orig)
+{
+#if TOSYA_USE_KCFI
+	(void)name;
+	(void)orig;
+	return 0;
+#else
+	char cfi[KSYM_NAME_LEN + 16];
+	unsigned long jt, start, end;
+	__le32 raw[2];
+	u32 insns[2];
+
+	if (!name || !*name || !orig || (orig & 3UL) || strchr(name, '.') ||
+	    strchr(name, '$'))
+		return 0;
+	if (!tosya_text_range(&start, &end))
+		return 0;
+	if (snprintf(cfi, sizeof(cfi), "%s.cfi_jt", name) >= (int)sizeof(cfi))
+		return 0;
+	jt = lookup_name(cfi);
+	if (!jt && !lookup_name(name)) {
+		struct find_ctx ctx;
+
+		if (find_symbol(name, &ctx, true, true) == 0 &&
+		    ctx.addr != orig)
+			jt = ctx.addr;
+	}
+	if (!jt || jt == orig || (jt & 3UL) || jt < start || jt >= end ||
+	    end - jt < sizeof(raw[0]))
+		return 0;
+	if (!tosya_read((const void *)jt, &raw[0], sizeof(raw[0])))
+		return 0;
+	insns[0] = le32_to_cpu(raw[0]);
+	insns[1] = 0;
+	if (end - jt >= sizeof(raw) &&
+	    tosya_read((const void *)(jt + sizeof(raw[0])), &raw[1],
+		       sizeof(raw[1])))
+		insns[1] = le32_to_cpu(raw[1]);
+	return tosya_is_cfi_jt_to(jt, insns, orig) ? jt : 0;
+#endif
 }
 
 static int symbol_range_check(unsigned long addr, unsigned long size)
@@ -236,9 +335,9 @@ int noinline __nocfi tosya_symbol_range(const char *name, unsigned long *addr,
 					unsigned long *size)
 {
 	struct find_ctx ctx;
-	unsigned long raw, bytes = 0, offset = 0;
-	int rc;
-	int (*lookup_size)(unsigned long, unsigned long *, unsigned long *);
+	unsigned long raw = 0, bytes = 0, offset = 0;
+	bool is_cold;
+	int cold_state, rc;
 
 	if (!addr || !size)
 		return -EINVAL;
@@ -247,36 +346,52 @@ int noinline __nocfi tosya_symbol_range(const char *name, unsigned long *addr,
 	if (!name || !*name)
 		return -EINVAL;
 
+	ensure_kallsyms_resolved();
+	is_cold = strstr(name, ".cold") != NULL;
+	cold_state = is_cold ? READ_ONCE(g_has_cold_syms) : 1;
+	if (cold_state == 0)
+		return -ENOENT;
+
 	/* Some GKI kernels compile the walker only with CONFIG_LIVEPATCH. */
-	raw = lookup_name(name);
-	lookup_size = (void *)lookup_exported("kallsyms_lookup_size_offset");
-	if (raw && lookup_size && lookup_size(raw, &bytes, &offset)) {
-		if (offset)
-			return -ERANGE;
-		rc = symbol_range_check(raw, bytes);
-		if (rc)
-			return rc;
-		*addr = raw;
-		*size = bytes;
-		return 0;
+	if (cold_state > 0 || !g_kallsyms_walk_addr) {
+		raw = call_kallsyms_lookup_name(g_kallsyms_lookup_name_addr,
+						name);
+		if (raw &&
+		    call_kallsyms_lookup_size(g_kallsyms_lookup_size_addr, raw,
+					      &bytes, &offset)) {
+			if (offset)
+				return -ERANGE;
+			rc = symbol_range_check(raw, bytes);
+			if (rc)
+				return rc;
+			*addr = raw;
+			*size = bytes;
+			return 0;
+		}
 	}
 
 	rc = find_symbol(name, &ctx, false, true);
 	if (rc) {
-		if (rc == -EOPNOTSUPP && !raw &&
-		    lookup_exported("kallsyms_lookup_name"))
+		if (rc == -EOPNOTSUPP && !raw && g_kallsyms_lookup_name_addr)
 			return -ENOENT;
 		return rc;
 	}
 	if (!ctx.addr)
 		return -ENOENT;
-	if (ctx.next <= ctx.addr)
-		return -ERANGE;
-	rc = symbol_range_check(ctx.addr, ctx.next - ctx.addr);
+	if (call_kallsyms_lookup_size(g_kallsyms_lookup_size_addr, ctx.addr,
+				      &bytes, &offset)) {
+		if (offset)
+			return -ERANGE;
+	} else {
+		if (ctx.next <= ctx.addr)
+			return -ERANGE;
+		bytes = ctx.next - ctx.addr;
+	}
+	rc = symbol_range_check(ctx.addr, bytes);
 	if (rc)
 		return rc;
 	*addr = ctx.addr;
-	*size = ctx.next - ctx.addr;
+	*size = bytes;
 	return 0;
 }
 
