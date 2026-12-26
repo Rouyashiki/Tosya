@@ -31,8 +31,11 @@ netlink.c         privileged Generic Netlink v11 BEGIN/BATCH/END control plane
 
 ## Unified callsite BL hook
 
-The direct backend rewrites `BL` instructions in core kernel text (`[_stext, _etext)`)
-that target the hooked symbol. Caller inspection selects reachable targets before installation;
+The direct backend rewrites `BL` instructions in host EL1 core kernel text (`[_stext, _etext)`
+excluding page-aligned EL2 `HYPERVISOR_TEXT` — `__hyp_idmap_text` and `__hyp_text` — and
+non-`swapper_pg_dir` transition sections such as `IDMAP_TEXT`, `TRAMP_TEXT`, `HIBERNATE_TEXT`,
+and `KEXEC_TEXT`) that target the hooked symbol, keeping strict fail-closed read checks across
+every remaining host text span. Caller inspection selects reachable targets before installation;
 VFS callbacks and the eviction tracepoint provide the fallback paths described below.
 
 | target | role |

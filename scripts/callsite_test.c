@@ -211,12 +211,314 @@ static void test_lto_alias(void)
 	      "lto_alias rejects exact non-suffixed symbol");
 }
 
+static void test_text_spans(void)
+{
+	struct tosya_text_span spans[TOSYA_TEXT_MAX_SPANS];
+	int n;
+
+	/*
+	 * GKI android14-6.1 layout:
+	 *   _stext               = 0xffffffc008010000
+	 *   __hyp_idmap_text     = 0xffffffc00901f000 .. 0xffffffc00901fba0
+	 *   __hyp_text           = 0xffffffc00901fba0 .. 0xffffffc00903d000
+	 *   __idmap_text         = 0xffffffc00903d000 .. 0xffffffc00903d90c
+	 *   _etext               = 0xffffffc009040000
+	 *   __entry_tramp_text   = 0xffffffc009c31000 .. 0xffffffc009c34000 (outside)
+	 *   __hibernate_exit     = 0xffffffc009c34010 .. 0xffffffc009c340f4 (outside)
+	 *   __relocate_new_kernel = absent (0, 0)
+	 */
+	{
+		const struct tosya_text_exclusion excl61[] = {
+			{ 0xffffffc00901f000UL, 0xffffffc00901fba0UL, true },
+			{ 0xffffffc00901fba0UL, 0xffffffc00903d000UL, true },
+			{ 0xffffffc00903d000UL, 0xffffffc00903d90cUL, false },
+			{ 0xffffffc009c31000UL, 0xffffffc009c34000UL, false },
+			{ 0xffffffc009c34010UL, 0xffffffc009c340f4UL, false },
+			{ 0UL, 0UL, false },
+		};
+
+		n = tosya_build_text_spans(0xffffffc008010000UL,
+					   0xffffffc009040000UL, 4096UL, excl61,
+					   6, spans, TOSYA_TEXT_MAX_SPANS);
+		check(n == 2, "6.1 layout produces 2 disjoint host EL1 spans");
+		check(spans[0].start == 0xffffffc008010000UL &&
+			      spans[0].end == 0xffffffc00901f000UL,
+		      "6.1 span 0 stops right before __hyp_idmap_text_start");
+		check(spans[1].start == 0xffffffc00903d90cUL &&
+			      spans[1].end == 0xffffffc009040000UL,
+		      "6.1 span 1 resumes right after __idmap_text_end");
+
+		check(tosya_text_spans_contain(spans, (size_t)n,
+					       0xffffffc008010000UL, 64),
+		      "contain accepts host function in span 0");
+		check(tosya_text_spans_contain(spans, (size_t)n,
+					       0xffffffc00901effcUL, 4),
+		      "contain accepts last word before __hyp_idmap_text_start");
+		check(!tosya_text_spans_contain(spans, (size_t)n,
+						0xffffffc00901f000UL, 4),
+		      "contain rejects __hyp_idmap_text_start page");
+		check(!tosya_text_spans_contain(spans, (size_t)n,
+						0xffffffc00901effcUL, 8),
+		      "contain rejects range straddling into __hyp_idmap_text");
+		check(!tosya_text_spans_contain(spans, (size_t)n,
+						0xffffffc00903d000UL, 4),
+		      "contain rejects __idmap_text");
+		check(tosya_text_spans_contain(spans, (size_t)n,
+					       0xffffffc00903d90cUL, 4),
+		      "contain accepts word immediately after __idmap_text_end");
+	}
+
+	/*
+	 * Out-of-order multi-hole layout (5.15 style) + 16K page size check:
+	 * non-page-aligned transition sections must not over-trim same-16K-page
+	 * host code, whereas hypervisor sections expand to full 16K pages.
+	 */
+	{
+		const struct tosya_text_exclusion excl16k[] = {
+			{ 0xffff800081041000UL, 0xffff80008104190cUL, false },
+			{ 0xffff800081004ba0UL, 0xffff80008103c100UL, true },
+			{ 0xffff800081040000UL, 0xffff800081040000UL, false },
+			{ 0xffff800081004000UL, 0xffff800081004ba0UL, true },
+		};
+
+		n = tosya_build_text_spans(0xffff800080010000UL,
+					   0xffff800081050000UL, 16384UL,
+					   excl16k, 4, spans,
+					   TOSYA_TEXT_MAX_SPANS);
+		check(n == 3, "16K-page multi-hole layout produces 3 spans");
+		check(spans[0].start == 0xffff800080010000UL &&
+			      spans[0].end == 0xffff800081004000UL,
+		      "16K-page hyp start rounds down to 16K boundary");
+		check(spans[1].start == 0xffff800081040000UL &&
+			      spans[1].end == 0xffff800081041000UL,
+		      "16K-page hyp end rounds up to 16K while preserving 4K idmap gap");
+		check(spans[2].start == 0xffff80008104190cUL &&
+			      spans[2].end == 0xffff800081050000UL,
+		      "16K-page idmap end stays exact 4-byte aligned");
+	}
+
+	/* No exclusions -> single full [_stext, _etext) span. */
+	n = tosya_build_text_spans(0xffff800080010000UL, 0xffff800081000000UL,
+				   4096UL, NULL, 0, spans,
+				   TOSYA_TEXT_MAX_SPANS);
+	check(n == 1 && spans[0].start == 0xffff800080010000UL &&
+		      spans[0].end == 0xffff800081000000UL,
+	      "empty exclusions preserve single full text span");
+
+	/* Nested hole inside a wider hole must not shrink the running union end. */
+	{
+		const struct tosya_text_exclusion nested_excl[] = {
+			{ 0xffff800080100000UL, 0xffff800080500000UL, false },
+			{ 0xffff800080200000UL, 0xffff800080300000UL, false },
+			{ 0xffff800080400000UL, 0xffff800080600000UL, false },
+		};
+
+		n = tosya_build_text_spans(0xffff800080010000UL,
+					   0xffff800081000000UL, 4096UL,
+					   nested_excl, 3, spans,
+					   TOSYA_TEXT_MAX_SPANS);
+		check(n == 2 && spans[0].start == 0xffff800080010000UL &&
+			      spans[0].end == 0xffff800080100000UL &&
+			      spans[1].start == 0xffff800080600000UL &&
+			      spans[1].end == 0xffff800081000000UL,
+		      "nested hole inside wider exclusion merges into full union");
+	}
+
+	/* Boundary clamping, sub-word rounding, and capacity exhaustion. */
+	{
+		const struct tosya_text_exclusion edge_excl[] = {
+			{ 0xffff800080008000UL, 0xffff80008000f000UL, true },
+			{ 0xffff80008000f800UL, 0xffff800080012000UL, true },
+			{ 0xffff800080500002UL, 0xffff80008050000eUL, false },
+			{ 0xffff800080ffe000UL, 0xffff800081004000UL, true },
+		};
+
+		n = tosya_build_text_spans(0xffff800080010000UL,
+					   0xffff800081000000UL, 4096UL,
+					   edge_excl, 4, spans,
+					   TOSYA_TEXT_MAX_SPANS);
+		check(n == 2,
+		      "left/right straddling exclusions clamp cleanly to [_stext, _etext)");
+		check(spans[0].start == 0xffff800080012000UL &&
+			      spans[0].end == 0xffff800080500000UL,
+		      "left clamp and sub-word start rounding");
+		check(spans[1].start == 0xffff800080500010UL &&
+			      spans[1].end == 0xffff800080ffe000UL,
+		      "sub-word end rounding and right clamp");
+
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000000UL, 4096UL,
+					     edge_excl, 4, spans, 1) == -ENOSPC,
+		      "returns -ENOSPC when output span capacity is too small");
+	}
+
+	/*
+	 * Half-missing outer bound strictly outside [_stext, _etext) after
+	 * granularity expansion is harmless and ignored, whereas sharing a
+	 * page-aligned boundary page with unaligned text still fails closed.
+	 */
+	{
+		const struct tosya_text_exclusion outer_half[] = {
+			{ 0UL, 0xffff800080010000UL, false },
+			{ 0UL, 0xffff80008000f000UL, true },
+			{ 0xffff800081000000UL, 0UL, false },
+			{ 0xffff800081001000UL, 0UL, true },
+		};
+		const struct tosya_text_exclusion shared_head_page[] = {
+			{ 0UL, 0xffff800080010800UL, true },
+		};
+		const struct tosya_text_exclusion shared_tail_page[] = {
+			{ 0xffff800080fff800UL, 0UL, true },
+		};
+
+		n = tosya_build_text_spans(0xffff800080010000UL,
+					   0xffff800081000000UL, 4096UL,
+					   outer_half, 4, spans,
+					   TOSYA_TEXT_MAX_SPANS);
+		check(n == 1 && spans[0].start == 0xffff800080010000UL &&
+			      spans[0].end == 0xffff800081000000UL,
+		      "ignores missing outer bound for section strictly outside [_stext, _etext)");
+		check(tosya_build_text_spans(0xffff800080010800UL,
+					     0xffff800081000000UL, 4096UL,
+					     shared_head_page, 1, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects missing start when page-aligned end shares head page with _stext");
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800080fff800UL, 4096UL,
+					     shared_tail_page, 1, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects missing end when page-aligned start shares tail page with _etext");
+	}
+
+	/* Fail-closed validation for malformed symbol pairs and bounds. */
+	{
+		const struct tosya_text_exclusion half_start[] = {
+			{ 0xffff800080500000UL, 0UL, true },
+		};
+		const struct tosya_text_exclusion half_end[] = {
+			{ 0UL, 0xffff800080510000UL, true },
+		};
+		const struct tosya_text_exclusion inverted[] = {
+			{ 0xffff800080510000UL, 0xffff800080500000UL, true },
+		};
+		const struct tosya_text_exclusion full_cover[] = {
+			{ 0xffff800080010000UL, 0xffff800081000000UL, true },
+		};
+		const struct tosya_text_exclusion overflow_end[] = {
+			{ ~(unsigned long)0 - 2047UL, ~(unsigned long)0 - 15UL,
+			  true },
+		};
+
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000000UL, 4096UL,
+					     half_start, 1, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects missing end symbol");
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000000UL, 4096UL,
+					     half_end, 1, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects missing start symbol");
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000000UL, 4096UL,
+					     inverted, 1, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects inverted exclusion range");
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000000UL, 4096UL,
+					     full_cover, 1, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects exclusion wiping entire kernel text");
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000000UL, 4096UL,
+					     overflow_end, 1, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects page alignment wrap-around near ULONG_MAX");
+		check(tosya_build_text_spans(0xffff800080010002UL,
+					     0xffff800081000000UL, 4096UL, NULL,
+					     0, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects unaligned text_start");
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000002UL, 4096UL, NULL,
+					     0, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects unaligned text_end");
+		check(tosya_build_text_spans(0UL, 0xffff800081000000UL, 4096UL,
+					     NULL, 0, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects zero text_start");
+		check(tosya_build_text_spans(0xffff800081000000UL,
+					     0xffff800080010000UL, 4096UL, NULL,
+					     0, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects inverted text bounds");
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000000UL, 4096UL, NULL,
+					     0, NULL,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects NULL output buffer");
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000000UL, 4096UL, NULL,
+					     0, spans, 0) == -EINVAL,
+		      "rejects zero output capacity");
+		check(tosya_build_text_spans(
+			      0xffff800080010000UL, 0xffff800081000000UL, 0UL,
+			      NULL, 0, spans, TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects zero page_size");
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000000UL, 4095UL, NULL,
+					     0, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects non-power-of-two page_size");
+		check(tosya_build_text_spans(0xffff800080010000UL,
+					     0xffff800081000000UL, 4096UL, NULL,
+					     1, spans,
+					     TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects NULL excl with non-zero count");
+		check(tosya_build_text_spans(
+			      0xffff800080010000UL, 0xffff800081000000UL,
+			      4096UL, half_start,
+			      TOSYA_TEXT_MAX_EXCLUSIONS + 1u, spans,
+			      TOSYA_TEXT_MAX_SPANS) == -EINVAL,
+		      "rejects excl_count above TOSYA_TEXT_MAX_EXCLUSIONS");
+
+		spans[0].start = 0xffff800080010000UL;
+		spans[0].end = 0xffff800081000000UL;
+		check(!tosya_text_spans_contain(NULL, 1, 0xffff800080010000UL,
+						4),
+		      "contain rejects NULL spans");
+		check(!tosya_text_spans_contain(spans, 0, 0xffff800080010000UL,
+						4),
+		      "contain rejects zero nspans");
+		check(!tosya_text_spans_contain(spans, 1, 0UL, 4),
+		      "contain rejects zero addr");
+		check(!tosya_text_spans_contain(spans, 1, 0xffff800080010000UL,
+						0),
+		      "contain rejects zero size");
+		check(!tosya_text_spans_contain(spans, 1, 0xffff800080010002UL,
+						4),
+		      "contain rejects unaligned addr");
+		check(!tosya_text_spans_contain(spans, 1, 0xffff800080010000UL,
+						6),
+		      "contain rejects unaligned size");
+		check(!tosya_text_spans_contain(spans, 1, ~(unsigned long)0 - 3,
+						8),
+		      "contain rejects address+size wrap-around");
+		spans[0].end = spans[0].start;
+		check(!tosya_text_spans_contain(spans, 1, 0xffff800080010000UL,
+						4),
+		      "contain rejects empty/inverted span entry");
+	}
+}
+
 int main(void)
 {
 	test_veneer();
 	test_scan();
 	test_cfi_jt();
 	test_lto_alias();
+	test_text_spans();
 	if (failures) {
 		fprintf(stderr, "callsite_test: %d failure(s)\n", failures);
 		return 1;

@@ -3,11 +3,13 @@
  * callsite.c - unified ARM64 callsite BL hook engine.
  *
  * Instead of relocating function prologues or patching syscall/LSM tables,
- * every kernel hook rewrites direct BL instructions in core kernel text
- * ([_stext, _etext)) that target the hooked symbol. The original function body
- * remains untouched, so the hook handler calls the native implementation
- * directly. When a hook handler sits outside +/-128 MiB of a call site, a
- * single shared RO/X near-island page holds 16-byte LDR/BR x16 veneers.
+ * every kernel hook rewrites direct BL instructions in host EL1 core kernel
+ * text spans ([_stext, _etext) minus Stage-2-protected EL2 hypervisor text and
+ * non-runtime transition sections) that target the hooked symbol. The original
+ * function body remains untouched, so the hook handler calls the native
+ * implementation directly. When a hook handler sits outside +/-128 MiB of a
+ * call site, a single shared RO/X near-island page holds 16-byte LDR/BR x16
+ * veneers.
  */
 #ifdef __KERNEL__
 #include <linux/errno.h>
@@ -177,6 +179,119 @@ size_t tosya_callsite_scan(const u32 *buf, unsigned long text_va, size_t words,
 	return found;
 }
 
+int tosya_build_text_spans(unsigned long text_start, unsigned long text_end,
+			   unsigned long page_size,
+			   const struct tosya_text_exclusion *excl,
+			   size_t excl_count, struct tosya_text_span *out,
+			   size_t out_cap)
+{
+	struct tosya_text_span holes[TOSYA_TEXT_MAX_EXCLUSIONS] = { 0 };
+	unsigned long cursor;
+	size_t i, nholes = 0, merged = 0, nspans = 0;
+
+	if (!out || out_cap == 0 || !text_start || text_end <= text_start ||
+	    (text_start & 3UL) || (text_end & 3UL))
+		return -EINVAL;
+	if (page_size < sizeof(u32) || (page_size & (page_size - 1UL)) != 0)
+		return -EINVAL;
+	if (excl_count > TOSYA_TEXT_MAX_EXCLUSIONS || (excl_count && !excl))
+		return -EINVAL;
+
+	for (i = 0; i < excl_count; i++) {
+		const unsigned long s = excl[i].start;
+		const unsigned long e = excl[i].end;
+		const unsigned long gran = excl[i].page_align ? page_size :
+								sizeof(u32);
+		const unsigned long mask = gran - 1UL;
+		unsigned long lo, hi;
+		size_t pos;
+
+		if (s == 0 && e == 0)
+			continue;
+		if (s && !e && (s & ~mask) >= text_end)
+			continue;
+		if (!s && e && e <= ~(unsigned long)0 - mask &&
+		    ((e + mask) & ~mask) <= text_start)
+			continue;
+		if (!s || !e || e < s)
+			return -EINVAL;
+		if (s == e)
+			continue;
+		if (e > ~(unsigned long)0 - mask)
+			return -EINVAL;
+
+		lo = s & ~mask;
+		hi = (e + mask) & ~mask;
+		if (hi <= text_start || lo >= text_end)
+			continue;
+		if (lo < text_start)
+			lo = text_start;
+		if (hi > text_end)
+			hi = text_end;
+
+		pos = nholes;
+		while (pos > 0 && holes[pos - 1].start > lo) {
+			holes[pos] = holes[pos - 1];
+			pos--;
+		}
+		holes[pos].start = lo;
+		holes[pos].end = hi;
+		nholes++;
+	}
+
+	for (i = 0; i < nholes; i++) {
+		if (merged > 0 && holes[i].start <= holes[merged - 1].end) {
+			if (holes[i].end > holes[merged - 1].end)
+				holes[merged - 1].end = holes[i].end;
+		} else {
+			holes[merged] = holes[i];
+			merged++;
+		}
+	}
+
+	cursor = text_start;
+	for (i = 0; i < merged; i++) {
+		if (holes[i].start > cursor) {
+			if (nspans >= out_cap)
+				return -ENOSPC;
+			out[nspans].start = cursor;
+			out[nspans].end = holes[i].start;
+			nspans++;
+		}
+		cursor = holes[i].end;
+	}
+	if (cursor < text_end) {
+		if (nspans >= out_cap)
+			return -ENOSPC;
+		out[nspans].start = cursor;
+		out[nspans].end = text_end;
+		nspans++;
+	}
+	if (nspans == 0)
+		return -EINVAL;
+	return (int)nspans;
+}
+
+bool tosya_text_spans_contain(const struct tosya_text_span *spans,
+			      size_t nspans, unsigned long addr, size_t size)
+{
+	size_t i;
+
+	if (!spans || !nspans || !addr || !size || (addr & 3UL) ||
+	    (size & 3UL) || size > ~(unsigned long)0 - addr)
+		return false;
+
+	for (i = 0; i < nspans; i++) {
+		if (spans[i].end <= spans[i].start || (spans[i].start & 3UL) ||
+		    (spans[i].end & 3UL))
+			return false;
+		if (addr >= spans[i].start && addr < spans[i].end &&
+		    size <= spans[i].end - addr)
+			return true;
+	}
+	return false;
+}
+
 #ifdef __KERNEL__
 
 #define TOSYA_CALLSITE_MAX_SITES 4096u
@@ -209,8 +324,13 @@ static int scan_range(unsigned long start, unsigned long end,
 	unsigned long pc;
 	size_t i, k;
 
-	for (pc = start; pc < end; pc += PAGE_SIZE) {
-		const size_t bytes = min_t(size_t, PAGE_SIZE, end - pc);
+	if ((start & 3UL) || (end & 3UL) || end < start)
+		return -EINVAL;
+
+	for (pc = start; pc < end;) {
+		const size_t page_rem =
+			PAGE_SIZE - (size_t)(pc & (PAGE_SIZE - 1UL));
+		const size_t bytes = min_t(size_t, page_rem, end - pc);
 		const size_t words = bytes / sizeof(u32);
 
 		if (!tosya_read((const void *)pc, st->chunk, bytes)) {
@@ -264,13 +384,15 @@ static int scan_range(unsigned long start, unsigned long end,
 				break;
 			}
 		}
+		pc += bytes;
 	}
 	return 0;
 }
 
 int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 {
-	unsigned long text_start = 0, text_end = 0;
+	const struct tosya_text_span *spans = NULL;
+	size_t span_count = 0;
 	unsigned long veneer_va[TOSYA_CALLSITE_MAX_HOOKS] = { 0 };
 	struct callsite_scan_state st = { 0 };
 	struct tosya_insn_patch *patches = NULL;
@@ -280,7 +402,7 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 
 	if (!hooks || !count || count > TOSYA_CALLSITE_MAX_HOOKS)
 		return -EINVAL;
-	if (!tosya_text_range(&text_start, &text_end))
+	if (!tosya_text_spans(&spans, &span_count))
 		return -ENOENT;
 
 	for (k = 0; k < count; k++) {
@@ -370,10 +492,12 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 	}
 
 	if (global_mask) {
-		rc = scan_range(text_start, text_end, hooks, count, global_mask,
-				&st);
-		if (rc)
-			goto out;
+		for (i = 0; i < span_count; i++) {
+			rc = scan_range(spans[i].start, spans[i].end, hooks,
+					count, global_mask, &st);
+			if (rc)
+				goto out;
+		}
 	}
 
 	kfree(st.chunk);

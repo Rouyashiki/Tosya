@@ -285,14 +285,16 @@ unsigned long tosya_lookup_cfi_jt(const char *name, unsigned long orig)
 	return 0;
 #else
 	char cfi[KSYM_NAME_LEN + 16];
-	unsigned long jt, start, end;
+	const struct tosya_text_span *spans = NULL;
+	size_t span_count = 0;
+	unsigned long jt;
 	__le32 raw[2];
 	u32 insns[2];
 
 	if (!name || !*name || !orig || (orig & 3UL) || strchr(name, '.') ||
 	    strchr(name, '$'))
 		return 0;
-	if (!tosya_text_range(&start, &end))
+	if (!tosya_text_spans(&spans, &span_count))
 		return 0;
 	if (snprintf(cfi, sizeof(cfi), "%s.cfi_jt", name) >= (int)sizeof(cfi))
 		return 0;
@@ -304,14 +306,14 @@ unsigned long tosya_lookup_cfi_jt(const char *name, unsigned long orig)
 		    ctx.addr != orig)
 			jt = ctx.addr;
 	}
-	if (!jt || jt == orig || (jt & 3UL) || jt < start || jt >= end ||
-	    end - jt < sizeof(raw[0]))
+	if (!jt || jt == orig ||
+	    !tosya_text_spans_contain(spans, span_count, jt, sizeof(raw[0])))
 		return 0;
 	if (!tosya_read((const void *)jt, &raw[0], sizeof(raw[0])))
 		return 0;
 	insns[0] = le32_to_cpu(raw[0]);
 	insns[1] = 0;
-	if (end - jt >= sizeof(raw) &&
+	if (tosya_text_spans_contain(spans, span_count, jt, sizeof(raw)) &&
 	    tosya_read((const void *)(jt + sizeof(raw[0])), &raw[1],
 		       sizeof(raw[1])))
 		insns[1] = le32_to_cpu(raw[1]);
@@ -321,12 +323,13 @@ unsigned long tosya_lookup_cfi_jt(const char *name, unsigned long orig)
 
 static int symbol_range_check(unsigned long addr, unsigned long size)
 {
-	unsigned long start, end;
+	const struct tosya_text_span *spans = NULL;
+	size_t span_count = 0;
 
-	if (!tosya_text_range(&start, &end))
+	if (!tosya_text_spans(&spans, &span_count))
 		return -EOPNOTSUPP;
 	if ((addr & 3UL) || (size & 3UL) || size < sizeof(u32) ||
-	    addr < start || addr >= end || size > end - addr)
+	    !tosya_text_spans_contain(spans, span_count, addr, size))
 		return -ERANGE;
 	return 0;
 }
@@ -395,11 +398,83 @@ int noinline __nocfi tosya_symbol_range(const char *name, unsigned long *addr,
 	return 0;
 }
 
-static unsigned long g_text_start;
-static unsigned long g_core_text_end;
+static struct tosya_text_span g_text_spans[TOSYA_TEXT_MAX_SPANS];
+static size_t g_text_span_count;
 static unsigned long g_copy_from_nofault_addr;
 static unsigned long g_patch_insn_addr;
 static DEFINE_MUTEX(g_patch_mutex);
+
+struct text_excl_spec {
+	const char *start_sym;
+	const char *start_alt;
+	const char *end_sym;
+	const char *end_alt;
+	bool page_align;
+};
+
+static const struct text_excl_spec
+	g_text_excl_specs[TOSYA_TEXT_MAX_EXCLUSIONS] = {
+		/*
+		 * EL2 nVHE/pKVM hypervisor text and embedded __kvm_ex_table
+		 * data: unmapped from Host Stage-2 at PAGE_SIZE granularity
+		 * under kvm-arm.mode=protected (injecting a Stage-2 abort /
+		 * -EFAULT when host_inject_abort() is present, or triggering an
+		 * immediate EL2 hyp_panic on android12-5.10), and non-EL1 code
+		 * otherwise.
+		 */
+		{ "__hyp_idmap_text_start", "__kvm_nvhe___hyp_idmap_text_start",
+		  "__hyp_idmap_text_end", "__kvm_nvhe___hyp_idmap_text_end",
+		  true },
+		{ "__hyp_text_start", "__kvm_nvhe___hyp_text_start",
+		  "__hyp_text_end", "__kvm_nvhe___hyp_text_end", true },
+		/*
+		 * Non-swapper_pg_dir transition sections linked inside
+		 * [_stext, _etext) on older arm64 kernels (5.10-6.1); excluded
+		 * at 4-byte instruction granularity so 16K/64K-page builds
+		 * never over-trim adjacent text.
+		 */
+		{ "__idmap_text_start", NULL, "__idmap_text_end", NULL, false },
+		{ "__entry_tramp_text_start", NULL, "__entry_tramp_text_end",
+		  NULL, false },
+		{ "__hibernate_exit_text_start", NULL,
+		  "__hibernate_exit_text_end", NULL, false },
+		{ "__relocate_new_kernel_start", NULL,
+		  "__relocate_new_kernel_end", NULL, false },
+	};
+
+static unsigned long lookup_exact_symbol(const char *name)
+{
+	if (!name || !*name)
+		return 0;
+	ensure_kallsyms_resolved();
+	if (g_kallsyms_lookup_name_addr)
+		return call_kallsyms_lookup_name(g_kallsyms_lookup_name_addr,
+						 name);
+	{
+		struct find_ctx ctx;
+
+		if (find_symbol(name, &ctx, false, false) != 0)
+			return 0;
+		return ctx.addr;
+	}
+}
+
+static unsigned long lookup_section_bound(const char *primary,
+					  const char *fallback,
+					  unsigned long image_start,
+					  unsigned long image_limit)
+{
+	unsigned long addr = lookup_exact_symbol(primary);
+
+	if (addr && (addr < image_start || addr >= image_limit))
+		addr = 0;
+	if (!addr && fallback) {
+		addr = lookup_exact_symbol(fallback);
+		if (addr && (addr < image_start || addr >= image_limit))
+			addr = 0;
+	}
+	return addr;
+}
 
 typedef long (*tosya_copy_from_nofault_t)(void *dst, const void *src,
 					  size_t size);
@@ -424,36 +499,82 @@ bool tosya_read(const void *src, void *dst, size_t len)
 	return patch_copy_from_nofault(dst, src, len) == 0;
 }
 
-bool tosya_text_range(unsigned long *start, unsigned long *end)
+bool tosya_text_spans(const struct tosya_text_span **spans, size_t *count)
 {
-	if (!g_text_start || !g_core_text_end ||
-	    g_core_text_end <= g_text_start)
+	if (!spans || !count || g_text_span_count == 0)
 		return false;
-	*start = g_text_start;
-	*end = g_core_text_end;
+	*spans = g_text_spans;
+	*count = g_text_span_count;
 	return true;
 }
 
 int tosya_patch_init(void)
 {
-	g_text_start = tosya_lookup_raw("_stext");
-	g_core_text_end = tosya_lookup_raw("_etext");
-	g_copy_from_nofault_addr = tosya_sym("copy_from_kernel_nofault");
-	if (!g_copy_from_nofault_addr)
-		g_copy_from_nofault_addr =
-			tosya_sym("__copy_from_kernel_nofault");
-	g_patch_insn_addr = tosya_sym("aarch64_insn_patch_text_nosync");
+	struct tosya_text_exclusion excl[TOSYA_TEXT_MAX_EXCLUSIONS];
+	unsigned long text_start, core_text_end, nofault_addr, patch_addr;
+	unsigned long image_start, image_limit;
+	size_t i;
+	int nspans;
+
+	g_text_span_count = 0;
+	g_copy_from_nofault_addr = 0;
+	g_patch_insn_addr = 0;
+
+	text_start = lookup_exact_symbol("_stext");
+	core_text_end = lookup_exact_symbol("_etext");
+	nofault_addr = tosya_sym("copy_from_kernel_nofault");
+	if (!nofault_addr)
+		nofault_addr = tosya_sym("__copy_from_kernel_nofault");
+	patch_addr = tosya_sym("aarch64_insn_patch_text_nosync");
+
+	if (!text_start || !core_text_end || core_text_end <= text_start ||
+	    !patch_addr || !nofault_addr)
+		return -ENOENT;
+	if ((text_start & 3UL) || (core_text_end & 3UL))
+		return -EINVAL;
+
+	/*
+	 * Constrain section-boundary lookups to the core vmlinux half-open
+	 * footprint [_text, _end) so kallsyms_lookup_name() cannot match
+	 * identically named symbols in an external loaded module (including a
+	 * vmap allocation placed immediately at _end) when an optional vmlinux
+	 * section is absent.
+	 */
+	image_start = lookup_exact_symbol("_text");
+	if (!image_start || image_start > text_start)
+		image_start = text_start;
+	image_limit = lookup_exact_symbol("_end");
+	if (!image_limit || image_limit <= core_text_end)
+		image_limit = core_text_end + 1UL;
+
+	for (i = 0; i < ARRAY_SIZE(g_text_excl_specs); i++) {
+		excl[i].start =
+			lookup_section_bound(g_text_excl_specs[i].start_sym,
+					     g_text_excl_specs[i].start_alt,
+					     image_start, image_limit);
+		excl[i].end = lookup_section_bound(g_text_excl_specs[i].end_sym,
+						   g_text_excl_specs[i].end_alt,
+						   image_start, image_limit);
+		excl[i].page_align = g_text_excl_specs[i].page_align;
+	}
+
+	nspans = tosya_build_text_spans(text_start, core_text_end, PAGE_SIZE,
+					excl, ARRAY_SIZE(excl), g_text_spans,
+					ARRAY_SIZE(g_text_spans));
+	if (nspans < 0) {
+		pr_err("tosya: invalid kernel text section bounds (%d)\n",
+		       nspans);
+		return nspans;
+	}
+	g_copy_from_nofault_addr = nofault_addr;
+	g_patch_insn_addr = patch_addr;
+	g_text_span_count = (size_t)nspans;
 
 	if (TOSYA_DEBUG_ON())
-		pr_info("tosya: text=%#lx-%#lx patch_insn=%px nofault=%px\n",
-			g_text_start, g_core_text_end,
+		pr_info("tosya: text=%#lx-%#lx (%zu span(s)) patch_insn=%px nofault=%px\n",
+			text_start, core_text_end, g_text_span_count,
 			(void *)g_patch_insn_addr,
 			(void *)g_copy_from_nofault_addr);
-
-	if (!g_text_start || !g_core_text_end ||
-	    g_core_text_end <= g_text_start || !g_patch_insn_addr ||
-	    !g_copy_from_nofault_addr)
-		return -ENOENT;
 	return 0;
 }
 
@@ -517,7 +638,7 @@ int tosya_patch_insns(const struct tosya_insn_patch *patches, size_t count)
 
 	if (!patches || count == 0)
 		return -EINVAL;
-	if (!g_text_start || !g_core_text_end || !g_patch_insn_addr ||
+	if (!g_text_span_count || !g_patch_insn_addr ||
 	    !g_copy_from_nofault_addr)
 		return -EOPNOTSUPP;
 
@@ -526,8 +647,8 @@ int tosya_patch_insns(const struct tosya_insn_patch *patches, size_t count)
 
 		if (addr & 3UL)
 			return -EINVAL;
-		if (addr < g_text_start || addr >= g_core_text_end ||
-		    g_core_text_end - addr < sizeof(u32))
+		if (!tosya_text_spans_contain(g_text_spans, g_text_span_count,
+					      addr, sizeof(u32)))
 			return -EPERM;
 	}
 

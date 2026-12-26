@@ -27,9 +27,41 @@ typedef uint64_t u64;
  * BTYPE=01, matching the compiler's BTI c / PAC*SP function entry landing pad.
  */
 #define TOSYA_CALLSITE_VENEER_SIZE 16u
+#define TOSYA_TEXT_MAX_EXCLUSIONS 6u
+#define TOSYA_TEXT_MAX_SPANS (TOSYA_TEXT_MAX_EXCLUSIONS + 1u)
+
+struct tosya_text_span {
+	unsigned long start;
+	unsigned long end;
+};
+
+struct tosya_text_exclusion {
+	unsigned long start;
+	unsigned long end;
+	bool page_align;
+};
 
 /* Write one 16-byte veneer into an 8-byte-aligned buffer. */
 int tosya_callsite_veneer(void *out, size_t out_size, unsigned long target);
+
+/*
+ * Carve @excl[0..@excl_count) out of 4-byte-aligned [@text_start, @text_end),
+ * expanding page_align entries to @page_size boundaries and 4-byte-aligning the
+ * rest. Writes non-empty, sorted, disjoint spans to @out and returns the span
+ * count (>= 1), or a negative errno on malformed bounds or exclusions.
+ */
+int tosya_build_text_spans(unsigned long text_start, unsigned long text_end,
+			   unsigned long page_size,
+			   const struct tosya_text_exclusion *excl,
+			   size_t excl_count, struct tosya_text_span *out,
+			   size_t out_cap);
+
+/*
+ * Return true iff the non-empty, 4-byte-aligned range [@addr, @addr + @size)
+ * lies completely within a single span in @spans[0..@nspans).
+ */
+bool tosya_text_spans_contain(const struct tosya_text_span *spans,
+			      size_t nspans, unsigned long addr, size_t size);
 
 /*
  * Scan @words A64 instructions at @buf (virtual base @text_va) for direct BL

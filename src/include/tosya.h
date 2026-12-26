@@ -418,8 +418,9 @@ struct tosya_insn_patch {
 
 /* Compare and publish aligned kernel instructions atomically while CPUs are
  * stopped. A nonzero return means no instruction was modified. */
+struct tosya_text_span;
 int tosya_patch_insns(const struct tosya_insn_patch *patches, size_t count);
-bool tosya_text_range(unsigned long *start, unsigned long *end);
+bool tosya_text_spans(const struct tosya_text_span **spans, size_t *count);
 
 // Read kernel text through the nofault copy for caller inspection and diagnostics.
 bool tosya_read(const void *src, void *dst, size_t len);

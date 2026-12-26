@@ -994,8 +994,11 @@ int hooks_install(void)
 	BUILD_BUG_ON(TOSYA_APP_MIN != 10000u || TOSYA_APP_SPAN != 10000u);
 	BUILD_BUG_ON(TOSYA_SHADOW_DEV_MAX != 4u);
 
-	if (tosya_patch_init())
+	installed = tosya_patch_init();
+	if (installed < 0) {
+		tosya_status_note(installed);
 		return 0;
+	}
 
 	tosya_dir_resolve_syms();
 
