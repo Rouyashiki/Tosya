@@ -2,6 +2,7 @@
 # Exercise verified installer extraction, KernelSU's directory swap and the hot callback on Linux.
 # Set TOSYA_SYNC_BIN to reuse a native host build of tosya-sync.
 set -eu
+umask 022
 cd "$(dirname "$0")/.."
 root=$(mktemp -d)
 live=$root/live
@@ -628,3 +629,84 @@ fi
 grep -q 'conflict❌' "$live/module.prop" || abort 'built-in conflict did not update module.prop'
 grep -q 'CONFIG_FGETPRIORITY=y' "$live/state/sync.log"
 echo 'PASS load.sh refuses to load on active or built-in fgetpriority without arming crash-guard'
+
+# Exercise /data/adb/modules permission prompt (Volume Up repairs, Volume Down aborts).
+rm -rf "$live" "$hook" "$fgp_dir"
+mkdir -p "$TOSYA_ADB_DIR/modules"
+chmod 0777 "$TOSYA_ADB_DIR/modules"
+cat > "$root/getevent" <<'EOF'
+#!/bin/sh
+[ "$*" = "-qlc 1" ] || exit 2
+cat "$TOSYA_FAKE_EVENT"
+EOF
+chmod +x "$root/getevent"
+
+printf '/dev/input/event1: EV_KEY KEY_VOLUMEDOWN DOWN\n' > "$root/fake.event"
+if (
+  unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
+  SYSTEM_LANG=zh-CN
+  MODPATH=$root/perm-abort
+  KSU_HAS_HOT_INSTALL=true
+  TOSYA_FAKE_EVENT=$root/fake.event
+  export SYSTEM_LANG MODPATH KSU_HAS_HOT_INSTALL TOSYA_FAKE_EVENT
+  fresh_modpath "$MODPATH"
+  # shellcheck source=/dev/null
+  . "$root/customize.sh"
+) > "$root/perm-abort.log" 2>&1; then
+  abort 'customize.sh continued after Volume Down on 0777 modules directory'
+fi
+grep -q '权限异常' "$root/perm-abort.log" || abort 'missing Chinese permission warning for zh-CN'
+grep -q '已取消刷入' "$root/perm-abort.log" || abort 'missing Chinese abort notice for zh-CN'
+if grep -q 'Installation aborted' "$root/perm-abort.log"; then
+  abort 'English abort string leaked under zh-CN locale'
+fi
+[ "$(stat -c '%a' "$TOSYA_ADB_DIR/modules")" = "777" ] || abort 'Volume Down mutated modules permissions'
+[ ! -e "$hook" ] || abort 'customize.sh installed cleanup hook before permission abort'
+
+printf '/dev/input/event1: EV_KEY KEY_VOLUMEUP DOWN\n' > "$root/fake.event"
+(
+  unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
+  SYSTEM_LANG=en-US,zh-CN
+  MODPATH=$root/perm-fix-ksu
+  KSU_HAS_HOT_INSTALL=true
+  TOSYA_FAKE_EVENT=$root/fake.event
+  export SYSTEM_LANG MODPATH KSU_HAS_HOT_INSTALL TOSYA_FAKE_EVENT
+  fresh_modpath "$MODPATH"
+  # shellcheck source=/dev/null
+  . "$root/customize.sh"
+  [ "${MODULE_HOT_INSTALL_REQUEST:-}" = true ] || abort 'repair did not preserve first hot install'
+) > "$root/perm-fix-ksu.log" 2>&1
+grep -q 'Repaired .* permissions: 0777 -> 0755' "$root/perm-fix-ksu.log" ||
+  abort 'missing English repair confirmation for en-US,zh-CN'
+if grep -q '已将' "$root/perm-fix-ksu.log"; then
+  abort 'Chinese repair string leaked under en-US primary locale'
+fi
+[ "$(stat -c '%a' "$TOSYA_ADB_DIR/modules")" = "755" ] || abort 'Volume Up did not repair modules to 0755 on KernelSU'
+
+chmod 0777 "$TOSYA_ADB_DIR/modules"
+cat > "$root/getprop" <<'EOF'
+#!/bin/sh
+case "$1" in
+  persist.sys.locale) echo zh-Hans-CN ;;
+  *) echo 1 ;;
+esac
+EOF
+chmod +x "$root/getprop"
+(
+  unset KSU SYSTEM_LANG MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
+  APATCH=true
+  MODPATH=$root/perm-fix-apatch
+  TOSYA_FAKE_EVENT=$root/fake.event
+  export APATCH MODPATH TOSYA_FAKE_EVENT
+  fresh_modpath "$MODPATH"
+  # shellcheck source=/dev/null
+  . "$root/customize.sh"
+) > "$root/perm-fix-apatch.log" 2>&1
+grep -q '已将 .* 权限从 0777 修复为 0700' "$root/perm-fix-apatch.log" ||
+  abort 'getprop persist.sys.locale=zh-Hans-CN did not select Chinese message'
+[ "$(stat -c '%a' "$TOSYA_ADB_DIR/modules")" = "700" ] || abort 'Volume Up did not repair modules to 0700 on APatch'
+printf '#!/bin/sh\necho 1\n' > "$root/getprop"
+chmod +x "$root/getprop"
+rm -f "$root/getevent" "$root/fake.event"
+chmod 0755 "$TOSYA_ADB_DIR/modules"
+echo 'PASS customize.sh detects system locale and repairs /data/adb/modules to 0755 (0700 on APatch) or aborts on Volume Down'
