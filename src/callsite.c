@@ -204,20 +204,29 @@ struct callsite_scan_state {
 
 static int scan_range(unsigned long start, unsigned long end,
 		      const struct tosya_callsite_hook *hooks, size_t count,
-		      u32 hook_mask, struct callsite_scan_state *st)
+		      u32 hook_mask, bool skip_unreadable,
+		      struct callsite_scan_state *st)
 {
 	unsigned long pc;
 	size_t i, k;
+	size_t scanned = 0, skipped = 0;
 
-	for (pc = start; pc < end; pc += PAGE_SIZE) {
-		const size_t bytes = min_t(size_t, PAGE_SIZE, end - pc);
+	for (pc = start; pc < end;) {
+		const size_t page_rem = PAGE_SIZE - (pc & (PAGE_SIZE - 1));
+		const size_t bytes = min_t(size_t, page_rem, end - pc);
 		const size_t words = bytes / sizeof(u32);
 
 		if (!tosya_read((const void *)pc, st->chunk, bytes)) {
+			if (skip_unreadable) {
+				skipped++;
+				pc += bytes;
+				continue;
+			}
 			pr_err("tosya: callsite text read failed at %#lx\n",
 			       pc);
 			return -EFAULT;
 		}
+		scanned++;
 		for (i = 0; i < words; i++) {
 			const u32 insn = st->chunk[i];
 			const unsigned long site = pc + i * sizeof(u32);
@@ -264,6 +273,15 @@ static int scan_range(unsigned long start, unsigned long end,
 				break;
 			}
 		}
+		pc += bytes;
+	}
+	if (skip_unreadable && skipped > 0) {
+		if (scanned == 0) {
+			pr_err("tosya: callsite text read failed across entire range\n");
+			return -EFAULT;
+		}
+		pr_info("tosya: callsite scan skipped %zu unreadable text page(s)\n",
+			skipped);
 	}
 	return 0;
 }
@@ -334,7 +352,7 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 				break;
 			}
 			rc = scan_range(addr, addr + size, hooks, count,
-					1u << k, &st);
+					1u << k, false, &st);
 			if (rc)
 				goto out;
 			if (strstr(*c, ".cold"))
@@ -351,7 +369,7 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 					break;
 				}
 				rc = scan_range(addr, addr + size, hooks, count,
-						1u << k, &st);
+						1u << k, false, &st);
 				if (rc)
 					goto out;
 			} else if (sym_rc != -ENOENT) {
@@ -371,7 +389,7 @@ int tosya_callsite_install_all(struct tosya_callsite_hook *hooks, size_t count)
 
 	if (global_mask) {
 		rc = scan_range(text_start, text_end, hooks, count, global_mask,
-				&st);
+				true, &st);
 		if (rc)
 			goto out;
 	}
