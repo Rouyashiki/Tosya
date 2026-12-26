@@ -178,6 +178,13 @@ static tosya_filp_open_t dir_filp_open(void)
 	return fn;
 }
 
+static noinline struct file *__nocfi dir_filp_open_call(tosya_filp_open_t fn,
+							const char *filename,
+							int flags, umode_t mode)
+{
+	return fn(filename, flags, mode);
+}
+
 static int dir_scan_users(const char *root, struct dir_parent *parents, u32 *n,
 			  u32 cap, u32 scope)
 {
@@ -194,7 +201,7 @@ static int dir_scan_users(const char *root, struct dir_parent *parents, u32 *n,
 			"tosya: filp_open unavailable; user directories not scanned\n");
 		return 0;
 	}
-	f = open(root, O_RDONLY | O_DIRECTORY, 0);
+	f = dir_filp_open_call(open, root, O_RDONLY | O_DIRECTORY, 0);
 	if (IS_ERR(f))
 		return PTR_ERR(f) == -ENOMEM ? -ENOMEM : 0;
 	s = kvzalloc(sizeof(*s), GFP_KERNEL);
