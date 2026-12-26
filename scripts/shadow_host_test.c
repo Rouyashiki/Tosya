@@ -215,13 +215,17 @@ static void path_put(struct path *p)
 }
 
 static struct super_block *host_user_get_super(dev_t dev, bool rw);
+static void drop_super(struct super_block *sb);
+static bool host_missing_drop_super;
 
 static unsigned long tosya_sym(const char *name)
 {
-	/* The block resolves the super block helper through this name, so the host hands it its own:
-	 * that is what lets the sweep put a file back and the unload path hand every record away. */
+	/* The block resolves the super block helpers through these names, so the host hands it its
+	 * own: that is what lets the sweep put a file back and the unload path hand every record away. */
 	if (strcmp(name, "user_get_super") == 0)
 		return (unsigned long)&host_user_get_super;
+	if (strcmp(name, "drop_super") == 0)
+		return host_missing_drop_super ? 0 : (unsigned long)&drop_super;
 	return (unsigned long)fake_kern_path;
 }
 
@@ -418,6 +422,28 @@ static void scenario_remove(void)
 	tosya_index_rebuild_locked();
 	tosya_apk_shadow_apply(g_a);
 	assert(g_a->i_fop == &g_shadow[0]->fops);
+	tosya_apk_remove();
+	assert(g_shadow_n == 0);
+	assert(g_a->i_fop == &ops_a);
+}
+
+/* Without drop_super the sweep leaves records alone; once both helpers resolve,
+ * unmounting the module restores and releases them. */
+static void scenario_missing_super(void)
+{
+	const u32 dev = tosya_encode_dev(g_sb.s_dev);
+
+	host_missing_drop_super = true;
+	setup_a(1);
+	assert(shadow_arm(dev, 100, 10123) == 0);
+	tosya_index_rebuild_locked();
+	tosya_apk_shadow_apply(g_a);
+	assert(g_shadow_n == 1);
+	assert(g_a->i_fop == &g_shadow[0]->fops);
+	tosya_apk_shadow_sweep();
+	assert(g_shadow_n == 1);
+	assert(g_a->i_fop == &g_shadow[0]->fops);
+	host_missing_drop_super = false;
 	tosya_apk_remove();
 	assert(g_shadow_n == 0);
 	assert(g_a->i_fop == &ops_a);
@@ -663,7 +689,7 @@ int main(int argc, char **argv)
 {
 	if (argc != 2) {
 		fprintf(stderr,
-			"usage: %s <early-put|no-reuse|readd|remove|reads|reclaim|sweep-cached|timing|contend>\n",
+			"usage: %s <early-put|no-reuse|readd|remove|missing-super|reads|reclaim|sweep-cached|timing|contend>\n",
 			argv[0]);
 		return 2;
 	}
@@ -675,6 +701,8 @@ int main(int argc, char **argv)
 		scenario_readd();
 	else if (!strcmp(argv[1], "remove"))
 		scenario_remove();
+	else if (!strcmp(argv[1], "missing-super"))
+		scenario_missing_super();
 	else if (!strcmp(argv[1], "reads"))
 		scenario_reads();
 	else if (!strcmp(argv[1], "reclaim"))

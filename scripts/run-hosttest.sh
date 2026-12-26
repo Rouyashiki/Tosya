@@ -74,7 +74,7 @@ clang -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -std=c2x -O1
   scripts/shadow_host_test.c
 # A timeout is part of the harness: a lock taken twice used to hang here instead of failing, and a
 # hang is the one result nobody reads.
-for mode in early-put no-reuse readd remove reads reclaim sweep-cached timing contend; do
+for mode in early-put no-reuse readd remove missing-super reads reclaim sweep-cached timing contend; do
   timeout 120 "$shadow" "$mode"
 done
 

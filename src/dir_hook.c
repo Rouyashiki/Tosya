@@ -162,16 +162,39 @@ static int dir_collect_path(const char *name, struct dir_parent *parents,
 	return 0;
 }
 
+typedef struct file *(*tosya_filp_open_t)(const char *filename, int flags,
+					  umode_t mode);
+static tosya_filp_open_t g_filp_open;
+
+static tosya_filp_open_t dir_filp_open(void)
+{
+	tosya_filp_open_t fn = READ_ONCE(g_filp_open);
+
+	if (fn == NULL) {
+		fn = (tosya_filp_open_t)tosya_sym("filp_open");
+		if (fn != NULL)
+			WRITE_ONCE(g_filp_open, fn);
+	}
+	return fn;
+}
+
 static int dir_scan_users(const char *root, struct dir_parent *parents, u32 *n,
 			  u32 cap, u32 scope)
 {
 	struct dir_scan *s;
 	struct file *f;
+	tosya_filp_open_t open;
 	char path[DIR_PATH_MAX];
 	u32 i;
 	int rc;
 
-	f = filp_open(root, O_RDONLY | O_DIRECTORY, 0);
+	open = dir_filp_open();
+	if (open == NULL) {
+		pr_warn_once(
+			"tosya: filp_open unavailable; user directories not scanned\n");
+		return 0;
+	}
+	f = open(root, O_RDONLY | O_DIRECTORY, 0);
 	if (IS_ERR(f))
 		return PTR_ERR(f) == -ENOMEM ? -ENOMEM : 0;
 	s = kvzalloc(sizeof(*s), GFP_KERNEL);

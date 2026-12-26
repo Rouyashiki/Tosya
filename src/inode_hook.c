@@ -247,7 +247,18 @@ bool tosya_apk_shadow_apply(struct inode *inode)
 }
 
 typedef struct super_block *(*tosya_user_get_super_t)(dev_t, bool);
+typedef void (*tosya_drop_super_t)(struct super_block *);
 static tosya_user_get_super_t g_user_get_super;
+static tosya_drop_super_t g_drop_super;
+
+static bool shadow_super_symbols_ready(void)
+{
+	if (g_user_get_super == NULL)
+		g_user_get_super = (void *)tosya_sym("user_get_super");
+	if (g_drop_super == NULL)
+		g_drop_super = (void *)tosya_sym("drop_super");
+	return g_user_get_super != NULL && g_drop_super != NULL;
+}
 
 struct tosya_shadow_key {
 	u32 dev;
@@ -298,7 +309,7 @@ static void __nocfi shadow_sweep_one(const struct tosya_shadow_key *key,
 		}
 		iput(inode);
 	}
-	drop_super(sb);
+	g_drop_super(sb);
 }
 
 void tosya_apk_shadow_sweep(void)
@@ -306,9 +317,7 @@ void tosya_apk_shadow_sweep(void)
 	struct tosya_shadow_key *keys;
 	u32 i, n;
 
-	if (g_user_get_super == NULL)
-		g_user_get_super = (void *)tosya_sym("user_get_super");
-	if (g_user_get_super == NULL)
+	if (!shadow_super_symbols_ready())
 		return;
 	mutex_lock(&g_shadow_lock);
 	if (g_shadow_n == 0) {
@@ -439,10 +448,9 @@ u32 tosya_apk_stream_finish(void)
 /* Restore cached inodes' original i_fop and release all records on module unload. */
 void __nocfi tosya_apk_remove(void)
 {
+	bool have_super = shadow_super_symbols_ready();
 	u32 i, unresolved = 0;
 
-	if (g_user_get_super == NULL)
-		g_user_get_super = (void *)tosya_sym("user_get_super");
 	mutex_lock(&g_shadow_lock);
 	for (i = 0; i < g_shadow_n; i++) {
 		const struct file_operations *orig;
@@ -451,7 +459,7 @@ void __nocfi tosya_apk_remove(void)
 		struct inode *inode;
 
 		orig = READ_ONCE(s->orig_fops);
-		if (orig == NULL || g_user_get_super == NULL) {
+		if (orig == NULL || !have_super) {
 			unresolved++;
 			continue;
 		}
@@ -466,7 +474,7 @@ void __nocfi tosya_apk_remove(void)
 				WRITE_ONCE(inode->i_fop, orig);
 			iput(inode);
 		}
-		drop_super(sb);
+		g_drop_super(sb);
 	}
 	if (unresolved != 0)
 		pr_info("tosya: %u apk record(s) had no inode to put back at unload\n",

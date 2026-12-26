@@ -193,21 +193,29 @@ static DECLARE_WORK(g_auth_cleanup_work, tosya_auth_cleanup_work_fn);
 
 static struct file *tosya_get_current_exe_file(void)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-	return g_get_task_exe_file ? g_get_task_exe_file(current) : NULL;
-#else
 	struct mm_struct *mm = current->mm;
 	struct file *exe;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+	if (g_get_task_exe_file)
+		return g_get_task_exe_file(current);
+#endif
+	/*
+	 * LTO can internalize get_task_exe_file when nothing exports it.
+	 * Mirror get_mm_exe_file() for current, whose mm cannot go away.
+	 */
 	if (!mm)
 		return NULL;
 	rcu_read_lock();
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+	exe = get_file_rcu(&mm->exe_file);
+#else
 	exe = rcu_dereference(mm->exe_file);
 	if (exe && !get_file_rcu(exe))
 		exe = NULL;
+#endif
 	rcu_read_unlock();
 	return exe;
-#endif
 }
 
 static bool tosya_auth_same_image(const struct file *a, const struct file *b)
@@ -1143,8 +1151,8 @@ int tosya_auth_init(void)
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
 	g_path_get = (typeof(&path_get))tosya_sym("path_get");
 #endif
-	if (!g_get_task_exe_file || !g_is_subdir || !g_vfs_path_lookup ||
-	    !g_dentry_open || !g_kernel_read || !g_dget_parent
+	if (!g_is_subdir || !g_vfs_path_lookup || !g_dentry_open ||
+	    !g_kernel_read || !g_dget_parent
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
 	    || !g_path_get
 #endif
