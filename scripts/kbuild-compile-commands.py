@@ -16,7 +16,7 @@ import pathlib
 import re
 import sys
 
-EXCLUDED_SOURCES = {"asm_offsets.c"}
+EXCLUDED_SOURCES = {"asm_offsets.c", "viola_libecc.c"}
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 

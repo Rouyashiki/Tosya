@@ -476,5 +476,6 @@ static inline unsigned long arm64_bl_target(unsigned long pc, u32 insn)
 
 int netlink_init(void);
 void netlink_exit(void);
+void tosya_netlink_clear_rules(void);
 
 #endif

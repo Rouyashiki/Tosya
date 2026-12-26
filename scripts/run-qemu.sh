@@ -35,8 +35,12 @@ mkdir -p build/qemu
 export TMPDIR="$PWD/build/qemu"
 root=$(mktemp -d "$TMPDIR/run.XXXXXXXX")
 trap 'rm -rf "$root"' EXIT
-ko=build/ko/${kmi}_arm64_tosya.ko
+ko=${TOSYA_QEMU_KO:-build/ko/${kmi}_arm64_tosya.ko}
 [ -f "$ko" ] || { echo "no $ko -- build the module first" >&2; exit 1; }
+if ! grep -aq 'description=tosya (QEMU-TEST-ONLY)' "$ko"; then
+  echo "$ko requires Viola loader authentication; rebuild with TOSYA_QEMU_UNAUTH_TEST=1 for QEMU initramfs" >&2
+  exit 1
+fi
 
 mkdir -p "$root/root"
 "$cc" -static -O1 -g -std=gnu2x -o "$root/root/init" scripts/qemu/init.c

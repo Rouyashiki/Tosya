@@ -6,8 +6,6 @@ on:
       - main
       - dev
       - "feat/**"
-    tags:
-      - "v*"
   pull_request:
     branches:
       - main
@@ -19,10 +17,93 @@ permissions:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   ANDROID_NDK_VERSION: "30.0.16248370"
+  DDK_RELEASE: "20261202"
 
 jobs:
+  prepare-viola:
+    name: Prepare Viola context and ARM64 tools
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements-viola.txt
+
+      - name: Install certificate verification dependencies
+        run: python3 -m pip install -r scripts/requirements-viola.txt
+
+      - name: Setup Android SDK and pinned NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ndk;30.0.16248370
+
+      - name: Prepare Viola build context and build ARM64 tools
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          test -n "$sdk_root"
+          ndk_root="$sdk_root/ndk/$ANDROID_NDK_VERSION"
+          toolchain="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64"
+          test -x "$toolchain/bin/clang"
+          test -x "$toolchain/bin/llvm-strip"
+          ndk_rev="$(sed -n 's/^Pkg.Revision *= *//p' "$ndk_root/source.properties" | tr -d '\r')"
+          test "$ndk_rev" = "$ANDROID_NDK_VERSION"
+
+          python3 scripts/viola.py prepare \
+            --out build/viola \
+            --profile official \
+            --build-config "api=31;ndk=${ndk_rev};strip=1;ddk=${DDK_RELEASE}"
+
+          cmake -S src/tools -B build/tools -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ndk_root/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-31 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTOSYA_ENABLE_CLANG_TIDY=OFF \
+            -DTOSYA_REQUIRE_VIOLA=ON \
+            -DVIOLA_BUILD_DIR="$PWD/build/viola"
+          cmake --build build/tools --target viola tosya-sync --parallel "$(nproc)"
+
+          mkdir -p build/dist
+          cp build/tools/viola build/tools/tosya-sync build/dist/
+          "$toolchain/bin/llvm-strip" --strip-all \
+            build/dist/viola build/dist/tosya-sync
+          chmod 0755 build/dist/viola build/dist/tosya-sync
+          python3 scripts/viola.py loader \
+            --context build/viola \
+            --image build/dist/viola
+          ls -lh build/dist/ build/viola/
+
+      - name: Upload public Viola build context
+        uses: actions/upload-artifact@v7
+        with:
+          name: tosya-viola-context
+          path: |
+            build/viola/context.json
+            build/viola/publisher.pgp
+            build/viola/viola_build.h
+            build/viola/viola_loader.h
+          if-no-files-found: error
+
+      - name: Upload ARM64 userspace tools
+        uses: actions/upload-artifact@v7
+        with:
+          name: tosya-tools-arm64
+          path: |
+            build/dist/viola
+            build/dist/tosya-sync
+          if-no-files-found: error
+
   build-ko:
     name: tosya.ko (${{ matrix.kmi }})
+    needs: prepare-viola
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20261202
@@ -44,12 +125,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download public Viola build context
+        uses: actions/download-artifact@v8
+        with:
+          name: tosya-viola-context
+          path: build/viola
 
       - name: Build kernel module
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          TOSYA_KBUILD_JOBS="$(nproc)" bash scripts/build-kmi.sh \
+          test -s build/viola/viola_build.h
+          test -s build/viola/viola_loader.h
+          TOSYA_KBUILD_JOBS="$(nproc)" VIOLA_BUILD_DIR="$PWD/build/viola" \
+            bash scripts/build-kmi.sh \
             "${{ matrix.kmi }}" "${{ matrix.clang }}" \
             "$RUNNER_TEMP/stage/${{ matrix.kmi }}" \
             "out/${{ matrix.kmi }}_arm64_tosya.ko"
@@ -63,55 +154,49 @@ jobs:
           path: out/${{ matrix.kmi }}_arm64_tosya.ko
           if-no-files-found: error
 
-  build-tools:
-    name: Build ARM64 userspace tools
+  test-host:
+    name: Validate module integrity, Viola, and host suites
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-
-      - name: Setup Android SDK and pinned NDK
-        uses: android-actions/setup-android@v4
         with:
-          packages: ndk;30.0.16248370
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Build and strip tosya-sync and uidbench
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements-viola.txt
+
+      - name: Install host test dependencies
+        run: |
+          python3 -m pip install -r scripts/requirements-viola.txt
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends busybox dash util-linux
+
+      - name: Run Viola, package integrity, and host regressions
         run: |
           set -euo pipefail
-          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          test -n "$sdk_root"
-          ndk_root="$sdk_root/ndk/$ANDROID_NDK_VERSION"
-          toolchain="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64"
-          test -x "$toolchain/bin/clang"
-          test -x "$toolchain/bin/llvm-strip"
-
-          cmake -S src/tools -B build/tools -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$ndk_root/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-31 \
-            -DANDROID_STL=c++_static \
+          python3 scripts/test-module-integrity.py
+          python3 scripts/test-viola.py
+          python3 scripts/test-netlink-flow.py
+          cmake -S src/tools -B build/tools-host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DTOSYA_ENABLE_CLANG_TIDY=OFF
-          cmake --build build/tools --target tosya-sync uidbench --parallel "$(nproc)"
-
-          mkdir -p build/dist
-          cp build/tools/tosya-sync build/tools/uidbench build/dist/
-          "$toolchain/bin/llvm-strip" --strip-all build/dist/tosya-sync build/dist/uidbench
-          test -s build/dist/tosya-sync
-          test -s build/dist/uidbench
-          ls -lh build/dist/
-
-      - name: Upload userspace tools
-        uses: actions/upload-artifact@v7
-        with:
-          name: tosya-tools-arm64
-          path: |
-            build/dist/tosya-sync
-            build/dist/uidbench
-          if-no-files-found: error
+          cmake --build build/tools-host \
+            --target tosya-sync rules_test netlink_test syncer_test \
+            --parallel "$(nproc)"
+          build/tools-host/rules_test
+          build/tools-host/netlink_test
+          build/tools-host/syncer_test "$RUNNER_TEMP/syncer"
+          bash scripts/test-kmi-map.sh
+          TOSYA_SYNC_BIN="$PWD/build/tools-host/tosya-sync" bash scripts/test-hot-update.sh
 
   package:
-    name: Package all-KMI module
-    needs: [build-ko, build-tools]
+    name: Sign and package all-KMI module
+    if: github.event_name != 'pull_request'
+    needs: [prepare-viola, build-ko, test-host]
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.pack.outputs.version }}
@@ -121,6 +206,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements-viola.txt
+
+      - name: Install certificate verification dependencies
+        run: python3 -m pip install -r scripts/requirements-viola.txt
+
+      - name: Download public Viola build context
+        uses: actions/download-artifact@v8
+        with:
+          name: tosya-viola-context
+          path: build/viola
 
       - name: Download kernel modules
         uses: actions/download-artifact@v8
@@ -129,7 +230,7 @@ jobs:
           path: build/ko
           merge-multiple: true
 
-      - name: Download userspace tools
+      - name: Download ARM64 userspace tools
         uses: actions/download-artifact@v8
         with:
           name: tosya-tools-arm64
@@ -138,14 +239,39 @@ jobs:
       - name: Test KMI mapping
         run: bash scripts/test-kmi-map.sh
 
-      - name: Pack and verify module ZIP
+      - name: Sign, checksum, and verify module ZIP
         id: pack
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          VIOLA_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "Official packaging requires GPG_PRIVATE_KEY." >&2
+            exit 1
+          fi
+          VIOLA_SIGNING_HOME="$(mktemp -d)"
+          export GNUPGHOME="$VIOLA_SIGNING_HOME"
+          chmod 0700 "$VIOLA_SIGNING_HOME"
+          cleanup_signing() {
+            gpgconf --homedir "$VIOLA_SIGNING_HOME" --kill all >/dev/null 2>&1 || true
+            rm -rf -- "$VIOLA_SIGNING_HOME"
+          }
+          trap cleanup_signing EXIT
+          gpg --batch --yes --import build/viola/publisher.pgp
+          if [ -n "${VIOLA_GPG_PASSPHRASE:-}" ]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --yes \
+              --pinentry-mode loopback --passphrase "$VIOLA_GPG_PASSPHRASE" --import
+          else
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --yes --import
+          fi
+          unset GPG_PRIVATE_KEY
+
           python3 scripts/pack-module.py \
             --ko-dir build/ko \
+            --viola-bin build/dist/viola \
+            --viola-context build/viola \
             --sync-bin build/dist/tosya-sync \
-            --uidbench build/dist/uidbench \
             --out-dir dist
 
           shopt -s nullglob
@@ -182,7 +308,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: package
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -200,6 +326,8 @@ jobs:
       - name: Prepare release metadata and checksum
         id: meta
         working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -217,8 +345,31 @@ jobs:
           [[ "$version" == *-"$version_code" ]]
           [[ "${packages[0]}" == "Tosya-${version}-all-kmi-arm64.zip" ]]
 
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            tag_name="$GITHUB_REF_NAME"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          semver_tag="$(
+            git -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_header}" \
+              ls-remote --tags "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
+              | awk -v sha="$GITHUB_SHA" '
+                  $1 == sha {
+                    ref = $2
+                    sub(/\^\{\}$/, "", ref)
+                    if (ref ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/) {
+                      sub(/^refs\/tags\//, "", ref)
+                      print ref
+                    }
+                  }
+                ' \
+              | sort -V \
+              | tail -n 1
+          )"
+
+          if [[ -n "$semver_tag" ]]; then
+            base_version="${version%-*}"
+            if [[ "$base_version" != "$semver_tag" ]]; then
+              echo "Packaged base version ($base_version) differs from commit tag ($semver_tag); push the tag together with main." >&2
+              exit 1
+            fi
+            tag_name="$semver_tag"
             release_name="Tosya ${version}"
           else
             tag_name="ci-${GITHUB_RUN_ID}"

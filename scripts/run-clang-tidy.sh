@@ -52,15 +52,25 @@ if [ "$run_userspace" = yes ] || { [ "$run_userspace" = auto ] && [ -n "$ndk" ] 
     exit 1
   fi
   echo "== userspace (src/tools via CMake + clang-tidy)"
-  cmake -S "$root/src/tools" -B "$root/build/tidy/userspace" -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
-    -DANDROID_ABI=arm64-v8a \
-    -DANDROID_PLATFORM=android-31 \
-    -DANDROID_STL=c++_static \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DTOSYA_ENABLE_CLANG_TIDY=ON || urc=1
+  if [ ! -f "$root/build/viola/viola_build.h" ]; then
+    python3 "$root/scripts/viola.py" prepare \
+      --out "$root/build/viola" \
+      --profile official \
+      --build-config "api=31;strip=1;tidy=1" || urc=1
+  fi
   if [ "$urc" -eq 0 ]; then
-    cmake --build "$root/build/tidy/userspace" --target uidbench tosya-sync --parallel "$jobs" || urc=1
+    cmake -S "$root/src/tools" -B "$root/build/tidy/userspace" -G Ninja \
+      -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+      -DANDROID_ABI=arm64-v8a \
+      -DANDROID_PLATFORM=android-31 \
+      -DANDROID_STL=c++_static \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DTOSYA_REQUIRE_VIOLA=ON \
+      -DVIOLA_BUILD_DIR="$root/build/viola" \
+      -DTOSYA_ENABLE_CLANG_TIDY=ON || urc=1
+  fi
+  if [ "$urc" -eq 0 ]; then
+    cmake --build "$root/build/tidy/userspace" --target viola uidbench tosya-sync --parallel "$jobs" || urc=1
   fi
   if [ "$urc" -ne 0 ]; then
     rc=1

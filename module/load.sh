@@ -1,8 +1,7 @@
 #!/system/bin/sh
-# Guarded kernel-module loader used by post-fs-data.sh.
-# Supports KernelSU (ksud insmod), APatch (apd insmod), and fallback insmod.
+# Viola-authenticated kernel-module loader used by post-fs-data.sh.
 # tosya.ko unlinks itself from /proc/modules after init, so active state is
-# probed via Generic Netlink v11 ('tosya-sync ping') rather than lsmod.
+# verified through Viola and Generic Netlink v11.
 tosya_set_desc() {
   _dir="$1"
   _msg="$2"
@@ -42,29 +41,39 @@ tosya_detect_conflict() {
 
 tosya_load() {
   _moddir="$1"
-  _ko="$_moddir/ko/tosya.ko"
-  _ctl="$_moddir/bin/tosya-sync"
+  _viola="$_moddir/bin/viola"
   _guard="$_moddir/state/booting"
-  _apd=""
-  _ksud=""
-  _loader=""
-  _rc=1
+  _kmi=""
+  _ko=""
+  _rc=0
   _prc=0
-  "$_ctl" ping >/dev/null 2>&1 || _prc=$?
+
+  if [ ! -x "$_viola" ] || [ -L "$_viola" ]; then
+    echo "[load] missing executable Viola verifier, full reboot required"
+    tosya_set_desc "$_moddir" \
+      "viola❌ sync❌ | 缺少 Viola 验签器，请重新刷入官方原版包 / missing Viola verifier"
+    return 1
+  fi
+
+  unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_CONFIG_FILE LD_DEBUG LD_DEBUG_OUTPUT
+  /system/bin/env -i PATH=/system/bin:/system/xbin "$_viola" ping --module-dir "$_moddir" >/dev/null 2>&1 || _prc=$?
   case "$_prc" in
-    0) return 0 ;;
-    1) ;; # No compatible module responded.
+    0)
+      return 0
+      ;;
+    1) ;;
     3)
-      echo "[load] active tosya.ko in RAM has mismatched netlink ABI, full reboot required"
+      echo "[load] active tosya.ko in RAM differs from this build or ABI, full reboot required"
       tosya_set_desc "$_moddir" \
-        "kernel⚠️ sync❌ | 内核模块已更新，请完整重启设备 / ABI mismatch, full reboot required"
+        "kernel⚠️ sync❌ | 内核模块已更新，请完整重启设备 / kernel build mismatch, full reboot required"
       rm -f "$_guard"
       return 1
       ;;
     *)
-      echo "[load] cannot run tosya-sync ping, full reboot required"
+      echo "[load] Viola verification failed, full reboot required"
       tosya_set_desc "$_moddir" \
-        "kernel❌ sync❌ | 同步组件无法运行，请重新刷入并完整重启 / cannot run tosya-sync, full reboot required"
+        "viola❌ sync❌ | 模块文件或签名校验失败，请刷入官方原版包 / Viola verification failed"
+      rm -f "$_guard"
       return 1
       ;;
   esac
@@ -89,10 +98,11 @@ tosya_load() {
     return 1
   fi
 
-  date '+%Y-%m-%d %H:%M:%S' > "$_guard" || return 1
-  sync
-
-  if [ ! -f "$_ko" ]; then
+  if [ -f "$_moddir/state/selected_kmi" ] && [ ! -L "$_moddir/state/selected_kmi" ]; then
+    read -r _kmi < "$_moddir/state/selected_kmi" || _kmi=""
+  fi
+  _ko="$_moddir/ko/${_kmi}_arm64_tosya.ko"
+  if [ -z "$_kmi" ] || [ ! -f "$_ko" ] || [ -L "$_ko" ]; then
     echo "[load] missing $_ko (unsupported KMI on $(uname -r)), full reboot required"
     tosya_set_desc "$_moddir" \
       "kernel❌ sync❌ | 缺少匹配的内核模块，请重新刷入并完整重启 / missing tosya.ko, full reboot required"
@@ -100,54 +110,31 @@ tosya_load() {
     return 1
   fi
 
-  if [ -x /data/adb/apd ]; then
-    _apd="/data/adb/apd"
-  elif [ -x /data/adb/ap/bin/apd ]; then
-    _apd="/data/adb/ap/bin/apd"
-  fi
-  if [ -x /data/adb/ksud ]; then
-    _ksud="/data/adb/ksud"
-  elif [ -x /data/adb/ksu/bin/ksud ]; then
-    _ksud="/data/adb/ksu/bin/ksud"
-  fi
+  date '+%Y-%m-%d %H:%M:%S' > "$_guard" || return 1
+  sync
 
-  if [ "${APATCH:-}" = "true" ]; then
-    _mgr="APatch"
-  elif [ "${KSU:-}" = "true" ]; then
-    _mgr="KernelSU"
-  elif [ -n "$_ksud" ]; then
-    _mgr="KernelSU"
-  elif [ -n "$_apd" ]; then
-    _mgr="APatch"
-  else
-    _mgr="Magisk"
-  fi
-
-  if [ "$_mgr" = "APatch" ]; then
-    if [ -n "$_apd" ] && "$_apd" insmod --help >/dev/null 2>&1; then
-      _loader="apd"
-      "$_apd" insmod "$_ko"
-      _rc=$?
-    else
-      echo "[load] APatch apd lacks 'insmod'; upgrade APatch"
-      tosya_set_desc "$_moddir" \
-        "kernel❌ sync❌ | 当前 APatch 不支持加载内核模块，请升级 APatch / upgrade APatch for insmod support"
-      rm -f "$_guard"
-      return 1
-    fi
-  elif [ "$_mgr" = "KernelSU" ] && [ -n "$_ksud" ]; then
-    _loader="ksud"
-    "$_ksud" insmod "$_ko"
-    _rc=$?
-  else
-    _loader="insmod"
-    insmod "$_ko"
-    _rc=$?
-  fi
-
-  echo "[load] $_loader exit=$_rc at $(date '+%m-%d %H:%M:%S')"
-  if "$_ctl" ping >/dev/null 2>&1; then
+  _rc=0
+  /system/bin/env -i PATH=/system/bin:/system/xbin "$_viola" load --module-dir "$_moddir" || _rc=$?
+  echo "[load] viola exit=$_rc at $(date '+%m-%d %H:%M:%S')"
+  if [ "$_rc" -eq 0 ] &&
+    /system/bin/env -i PATH=/system/bin:/system/xbin "$_viola" ping --module-dir "$_moddir" >/dev/null 2>&1; then
     return 0
+  fi
+
+  if [ "$_rc" -eq 3 ]; then
+    echo "[load] active tosya.ko in RAM belongs to a different build, full reboot required"
+    tosya_set_desc "$_moddir" \
+      "kernel⚠️ sync❌ | 内核模块已更新，请完整重启设备 / kernel build mismatch, full reboot required"
+    rm -f "$_guard"
+    return 1
+  fi
+
+  if [ "$_rc" -eq 4 ]; then
+    echo "[load] Viola verification failed, full reboot required"
+    tosya_set_desc "$_moddir" \
+      "viola❌ sync❌ | 模块文件或签名校验失败，请刷入官方原版包 / Viola verification failed"
+    rm -f "$_guard"
+    return 1
   fi
 
   if _conflict="$(tosya_detect_conflict)"; then
@@ -158,9 +145,9 @@ tosya_load() {
     return 1
   fi
 
-  echo "[load] tosya netlink v11 did not come up, full reboot required"
+  echo "[load] kernel module load failed, full reboot required"
   tosya_set_desc "$_moddir" \
-    "kernel❌ sync❌ | 内核模块加载失败，请查看 Action 日志或完整重启 / kernel module load failed"
+    "kernel❌ sync❌ | 内核模块加载失败，请查看日志并完整重启设备 / kernel load failed, full reboot required"
   rm -f "$_guard"
   return 1
 }

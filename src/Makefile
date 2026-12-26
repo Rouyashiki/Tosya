@@ -13,6 +13,9 @@ KDIR ?= /lib/modules/$(shell uname -r)/build
 # realpath would resolve it back to the real source directory, writing objects there.
 MDIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 ODIR := $(MDIR)
+REPO_ROOT := $(patsubst %/,%,$(dir $(realpath $(lastword $(MAKEFILE_LIST)))))/..
+VIOLA_SHARED_DIR ?= $(REPO_ROOT)/shared/viola
+VIOLA_BUILD_DIR ?= $(REPO_ROOT)/build/viola
 
 # Kernel tree: srctree is the reliable one for a direct make, KDIR for the DDK flow.
 KSRC  ?= $(or $(srctree),$(KDIR))
@@ -40,9 +43,9 @@ KBUILD_ARGS := M=$(MDIR)
 endif
 
 obj-m += tosya.o
-tosya-objs := main.o patch.o conflict.o callsite.o probe.o a64_scan.o inline_alloc.o status.o \
-	tag.o hooks.o hooks_asm.o inode_index.o inode_hook.o dir_mask.o \
-	dir_index.o dir_guard.o dir_hook.o dir_compat.o policy.o policy_build.o netlink.o
+tosya-objs := main.o auth.o viola_shared.o viola_libecc.o patch.o conflict.o callsite.o probe.o \
+	a64_scan.o inline_alloc.o status.o tag.o hooks.o hooks_asm.o inode_index.o inode_hook.o \
+	dir_mask.o dir_index.o dir_guard.o dir_hook.o dir_compat.o policy.o policy_build.o netlink.o
 
 $(obj)/hooks_asm.o: $(obj)/kmi_offsets.h
 
@@ -64,7 +67,16 @@ endif
 ifneq ($(KGDB_BRK),)
 ccflags-y += -DTOSYA_KGDB_BRK
 endif
+ifneq ($(shell grep -A3 'sched_process_exit,' $(KSRC)/include/trace/events/sched.h 2>/dev/null | grep -c 'bool group_dead'),0)
+ccflags-y += -DTOSYA_EXIT_HAS_GROUP_DEAD
+endif
+ifneq ($(strip $(VIOLA_KMI_ID)),)
+ccflags-y += -DVIOLA_KMI_ID=$(VIOLA_KMI_ID) -DVIOLA_BUILD_KMI=$(VIOLA_KMI_ID)
+endif
 ccflags-y += -I$(MDIR)/include
+ccflags-y += -I$(VIOLA_SHARED_DIR) -I$(VIOLA_BUILD_DIR)
 ccflags-y += -I$(MDIR)
+CFLAGS_viola_shared.o += -std=gnu11
+CFLAGS_viola_libecc.o += -std=gnu11 -Oz -I$(VIOLA_SHARED_DIR)/vendor/libecc/include -Wframe-larger-than=4800
 ccflags-y += -gz=none
 asflags-y += -I$(obj) -I$(MDIR)/include -I$(MDIR)

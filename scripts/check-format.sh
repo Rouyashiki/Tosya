@@ -20,7 +20,8 @@ cxx=() text=() sh=()
 for f in "${tracked[@]}"; do
   [[ -f $f ]] || continue # Skip gitlinks and files removed from the working tree.
   case "$f" in
-  *.png | *.jpg | *.gif | *.zip | *.ko | *.apk | *.jar | *.so) continue ;;
+  shared/viola/vendor/* | module/LICENSE-ModuleTemplate) continue ;;
+  *.png | *.jpg | *.gif | *.zip | *.ko | *.apk | *.jar | *.so | *.pgp) continue ;;
   *.c | *.cc | *.cpp | *.cxx | *.h | *.hh | *.hpp | *.hxx) cxx+=("./$f") ;;
   *.sh) sh+=("./$f") ;;
   esac

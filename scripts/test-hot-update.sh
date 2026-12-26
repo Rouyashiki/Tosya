@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise installer staging, KernelSU's directory swap and the hot callback on Linux.
+# Exercise verified installer extraction, KernelSU's directory swap and the hot callback on Linux.
 # Set TOSYA_SYNC_BIN to reuse a native host build of tosya-sync.
 set -eu
 cd "$(dirname "$0")/.."
@@ -7,6 +7,7 @@ root=$(mktemp -d)
 live=$root/live
 staged=$root/staged
 export KSU=true
+export TMPDIR=$root
 export TOSYA_ADB_DIR=$root/adb
 export TOSYA_MODULE_DIR=$live
 export TOSYA_UPDATE_DIR=$root/adb/modules_update/tosya
@@ -16,7 +17,7 @@ pid=
 stop_daemon() {
   local daemon
   if [ -s "$STARTED" ] && read -r daemon < "$STARTED" &&
-     [ "/proc/$daemon/exe" -ef "$TOSYA_SYNC_BIN" ]; then
+    [ "/proc/$daemon/exe" -ef "$TOSYA_SYNC_BIN" ]; then
     kill -TERM "$daemon" 2>/dev/null || true
     flock -w 5 "$live/state/sync.lock" true
   fi
@@ -38,7 +39,6 @@ if [ -z "${TOSYA_SYNC_BIN:-}" ]; then
   cmake -S src/tools -B "$root/tools" -DTOSYA_ENABLE_CLANG_TIDY=OFF
   cmake --build "$root/tools" --target tosya-sync syncer_test --parallel 4
   TOSYA_SYNC_BIN=$root/tools/tosya-sync
-  # Watcher blocks TERM for signalfd, even if a later lock wait gets stuck.
   timeout -k 2 15 "$root/tools/syncer_test" "$root/syncer"
 fi
 export TOSYA_SYNC_BIN
@@ -47,8 +47,8 @@ wait_for_start() {
   local daemon owner
   for _ in {1..250}; do
     if [ -s "$STARTED" ] && read -r daemon < "$STARTED" &&
-       read -r owner _ < "$live/state/sync.lock" && [ "$owner" = "$daemon" ] &&
-       [ "/proc/$daemon/exe" -ef "$TOSYA_SYNC_BIN" ] && [ ! -e "$live/state/previous-sync" ]; then
+      read -r owner _ < "$live/state/sync.lock" && [ "$owner" = "$daemon" ] &&
+      [ "/proc/$daemon/exe" -ef "$TOSYA_SYNC_BIN" ] && [ ! -e "$live/state/previous-sync" ]; then
       return 0
     fi
     sleep 0.02
@@ -64,32 +64,88 @@ wait_for_launch() {
   abort 'daemon launcher did not run'
 }
 
+env_bin="$(command -v env)"
 mkdir -p "$staged"/{ko,bin}
-cp module/{action,cleanup,first-install,load,post-fs-data,service,start-sync,uninstall}.sh "$staged/"
+for s in action cleanup first-install load post-fs-data service start-sync uninstall verify; do
+  sed "s|/system/bin/env -i PATH=/system/bin:/system/xbin|$env_bin|g" "module/$s.sh" > "$staged/$s.sh"
+  chmod +x "$staged/$s.sh"
+done
 cp module/module.prop "$staged/"
-sed "s|/data/adb/modules/tosya|$live|g" module/customize.sh > "$root/customize.sh"
-touch "$staged/ko/android14-6.1_arm64_tosya.ko"
+sed -e "s|/data/adb/modules/tosya|$live|g" \
+    -e "s|/system/bin/env -i PATH=/system/bin:/system/xbin|$env_bin|g" \
+    module/customize.sh > "$root/customize.sh"
+cp "$root/customize.sh" "$staged/customize.sh"
+echo "android14-6.1-fixture" > "$staged/ko/android14-6.1_arm64_tosya.ko"
+
+cat > "$staged/bin/viola" <<'EOF'
+#!/bin/sh
+cmd="$1"
+shift
+moddir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --module-dir)
+      moddir="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+case "$cmd" in
+  verify) exit 0 ;;
+  ping)
+    [ ! -f "$STARTED.fail-ping" ]
+    exit $?
+    ;;
+  load)
+    touch "$STARTED.insmod"
+    rm -f "$STARTED.fail-ping"
+    exit 0
+    ;;
+  exec-sync)
+    if [ -x "$moddir/bin/launch" ]; then
+      exec "$moddir/bin/launch" "$@"
+    fi
+    exec "$moddir/bin/tosya-sync" "$@"
+    ;;
+  *) exit 2 ;;
+esac
+EOF
 cat > "$staged/bin/tosya-sync" <<'EOF'
 #!/bin/sh
 if [ "$1" = ping ]; then
   [ ! -f "$STARTED.fail-ping" ]
   exit $?
 fi
-# Only the daemon needs to run for real in the Action regression.
 if [ "$1" = --once ] || [ "$1" = status ]; then exit 0; fi
 echo "$$" > "$STARTED"
 while [ -e "$STARTED.pause" ]; do sleep 0.02; done
 [ -e "$STARTED" ] || exit 0
 exec "$TOSYA_SYNC_BIN" "$@"
 EOF
+chmod +x "$staged/bin/viola" "$staged/bin/tosya-sync"
+
+cp -R "$staged" "$root/conflict-template"
+python3 scripts/module_checksums.py "$staged" >/dev/null
+export ZIPFILE="$root/staged.zip"
+python3 - "$staged" "$ZIPFILE" <<'PY'
+import pathlib, sys, zipfile
+base = pathlib.Path(sys.argv[1])
+with zipfile.ZipFile(sys.argv[2], "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for p in sorted(base.rglob("*")):
+        if p.is_file():
+            zf.writestr(p.relative_to(base).as_posix(), p.read_bytes())
+PY
+
 echo '#!/bin/sh
 echo 1' > "$root/getprop"
-cat > "$root/insmod" <<'EOF'
-#!/bin/sh
-touch "$STARTED.insmod"
-rm -f "$STARTED.fail-ping"
-EOF
-chmod +x "$root/getprop" "$root/insmod"
+chmod +x "$root/getprop"
 export PATH="$root:$PATH"
 
 uname() { if [ "$1" = -m ]; then echo aarch64; else echo 6.1.138-android14-11; fi; }
@@ -97,9 +153,14 @@ ui_print() { echo "$*"; }
 abort() { echo "$*" >&2; exit 1; }
 set_perm_recursive() { :; }
 
+fresh_modpath() {
+  rm -rf "$1"
+  mkdir -p "$1"
+}
+
 # Start with the same directory activation and callback as a first KernelSU install.
 export MODPATH=$root/fresh KSU_HAS_HOT_INSTALL=true
-cp -R "$staged" "$MODPATH"
+fresh_modpath "$MODPATH"
 touch "$STARTED.fail-ping"
 # shellcheck source=/dev/null
 . "$root/customize.sh"
@@ -132,6 +193,7 @@ echo 'PASS a busy --once forwards and reports the daemon failure'
 
 expect_reboot_update() (
   unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
+  fresh_modpath "$MODPATH"
   # shellcheck source=/dev/null
   . "$root/customize.sh"
   [ "${MODULE_HOT_INSTALL_REQUEST:-}" != true ] || abort 'unsafe hot install requested'
@@ -143,7 +205,7 @@ expect_reboot_update() (
 # Older installers stage the update but never invoke a hot-install callback.
 unset KSU_HAS_HOT_INSTALL MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
 export MODPATH=$root/legacy
-cp -R "$staged" "$MODPATH"
+fresh_modpath "$MODPATH"
 # shellcheck source=/dev/null
 . "$root/customize.sh"
 [ "${MODULE_HOT_INSTALL_REQUEST:-}" != true ]
@@ -151,36 +213,31 @@ kill -0 "$pid"
 
 # Simulate an installer and boot shell with no flock command.
 mkdir "$root/no-flock"
-for tool in grep head tail mkdir cat cp rm chmod cmp ln mv stat sleep sh sync date touch insmod getprop; do
-  ln -s "$(command -v "$tool")" "$root/no-flock/$tool"
+for tool in grep head tail mkdir mktemp unzip sha256sum printf tr sed awk find cat cp rm chmod cmp ln mv stat sleep sh sync date touch env getprop; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    ln -s "$(command -v "$tool")" "$root/no-flock/$tool"
+  fi
 done
-cp -R "$staged" "$root/no-probe"
 : > "$live/state/sync.lock"
 PATH="$root/no-flock" MODPATH=$root/no-probe KSU_HAS_HOT_INSTALL=true expect_reboot_update
 [ ! -e "$root/no-probe/state/sync.lock" ]
-# A failed ping must not treat an update without flock as a fresh installation.
-cp -R "$staged" "$root/no-probe-no-ping"
 touch "$STARTED.fail-ping"
 PATH="$root/no-flock" MODPATH=$root/no-probe-no-ping KSU_HAS_HOT_INSTALL=true expect_reboot_update
 rm "$STARTED.fail-ping"
 echo 'PASS missing flock defers activation to reboot'
 
-cp -R "$staged" "$root/legacy-lock"
 echo "$pid 0" > "$live/state/sync.lock"
 MODPATH=$root/legacy-lock KSU_HAS_HOT_INSTALL=true expect_reboot_update
 [ ! -e "$root/legacy-lock/state/sync.lock" ]
 echo "$pid 0 apks-v1" > "$live/state/sync.lock"
 echo 'PASS daemon without APK transfer support defers activation to reboot'
 
-cp -R "$staged" "$root/third"
-cp -R "$staged" "$root/third-no-ping"
-cp -R "$staged" "$root/idle-install"
-cp -R "$staged" "$root/conflict-template"
-export MODPATH=$staged KSU_HAS_HOT_INSTALL=true
+export MODPATH=$root/staged-active KSU_HAS_HOT_INSTALL=true
+fresh_modpath "$MODPATH"
 # shellcheck source=/dev/null
 . "$root/customize.sh"
 [ "$MODULE_HOT_INSTALL_REQUEST" = true ]
-[ -x "$staged/$MODULE_HOT_RUN_SCRIPT" ]
+[ -x "$MODPATH/$MODULE_HOT_RUN_SCRIPT" ]
 sleep 0.1
 kill -0 "$pid" || abort 'staging terminated the live daemon before activation'
 [ "$live/state/sync.lock" -ef "$MODPATH/state/sync.lock" ]
@@ -190,7 +247,6 @@ cmp /proc/sys/kernel/random/boot_id "$MODPATH/state/boot-id"
 kill -STOP "$pid"
 mv "$live" "$root/old"
 mv "$MODPATH" "$live"
-# Interrupt A -> B before its callback. Installing C must leave A's identity intact.
 MODPATH=$root/third expect_reboot_update
 touch "$STARTED.fail-ping"
 MODPATH=$root/third-no-ping expect_reboot_update
@@ -198,7 +254,6 @@ MODPATH=$root/third-no-ping expect_reboot_update
 echo 'PASS overlapping update preserves the running executable and defers activation'
 
 : > "$live/state/sync.lock"
-# The callback's PATH can differ from the installer's after the directory swap.
 PATH="$root/no-flock" sh "$live/$MODULE_HOT_RUN_SCRIPT"
 for _ in {1..100}; do
   grep -q 'reboot required' "$live/state/sync.log" 2>/dev/null && break
@@ -210,7 +265,6 @@ grep -q 'reboot required' "$live/state/sync.log" || abort 'missing callback fall
 kill -0 "$pid"
 echo 'PASS callback without flock preserves the old daemon and avoids a blocked replacement'
 
-# Action reports an ongoing handoff without launching a daemon.
 rm "$STARTED.fail-ping"
 sh "$live/action.sh" > "$root/action.log" && abort 'Action reported a successful sync during handoff'
 grep -q 'handoff in progress' "$root/action.log"
@@ -224,7 +278,6 @@ echo 'PASS Action reports a pending handoff without loading or starting a daemon
 # can check its identity against the live module after the directory swap.
 mv "$live/bin/tosya-sync" "$live/bin/launch"
 ln -s "$(realpath "$TOSYA_SYNC_BIN")" "$live/bin/tosya-sync"
-sed -i '/^[[:space:]]*exec /s|/bin/tosya-sync|/bin/launch|' "$live/$MODULE_HOT_RUN_SCRIPT"
 
 expect_deferred_callback() {
   local reason=$1 callback_path=${2:-$PATH}
@@ -244,7 +297,7 @@ echo "$pid 0" > "$live/state/sync.lock"
 expect_deferred_callback 'cannot transfer APK records'
 echo "$pid 1 apks-v1" > "$live/state/sync.lock"
 mkdir "$root/no-stat"
-for tool in flock sleep sh; do
+for tool in flock sleep sh env; do
   ln -s "$(command -v "$tool")" "$root/no-stat/$tool"
 done
 expect_deferred_callback 'cannot verify previous daemon' "$root/no-stat"
@@ -257,7 +310,6 @@ sleep 0.2
 [ -f "$live/state/previous-sync" ] || abort 'lost handoff while sync.lock was empty'
 [ ! -e "$STARTED" ]
 echo "$pid 1 apks-v1" > "$live/state/sync.lock"
-# Let the callback send SIGTERM while the old process still owns its lock.
 sleep 1
 [ -f "$live/state/previous-sync" ] || abort 'discarded handoff before lock release'
 [ ! -e "$STARTED" ]
@@ -266,7 +318,6 @@ kill -CONT "$pid"
 wait "$pid"
 pid=
 wait_for_launch
-# An Action already executing the previous binary can acquire the lock now.
 cp "$live/state/previous-sync" "$root/expected.marker"
 cp "$live/state/sync.lock" "$root/expected.lock"
 timeout -k 1 2 "$root/old/bin/tosya-sync" --quiet --state-dir "$live/state" ||
@@ -279,21 +330,25 @@ wait_for_start
 [ ! -e "$live/state/previous-sync" ] || abort 'handoff marker survived retirement'
 echo 'PASS hot update waits for a readable lock and shutdown without reloading the module'
 
-# A duplicate callback can see the installed PID just before its owner
-# removes the marker. Only the daemon decides whether publication succeeded.
 cp "$root/expected.marker" "$live/state/previous-sync"
 sh -c '. "$0"; wait' "$live/$MODULE_HOT_RUN_SCRIPT"
 cmp "$root/expected.marker" "$live/state/previous-sync"
 rm "$live/state/previous-sync"
 echo 'PASS a duplicate callback leaves marker cleanup to the installed daemon'
 
-# Keep this process separate so a pending TERM cannot affect the normal handoff.
 stop_daemon
-cp "$(command -v sleep)" "$root/old/bin/tosya-sync"
+cat > "$root/sleeper.c" <<'EOF'
+#include <unistd.h>
+int main(void) {
+  (void)sleep(60);
+  return 0;
+}
+EOF
+"${CC:-cc}" -O2 "$root/sleeper.c" -o "$root/old/bin/tosya-sync"
 stat -c '%d:%i idle' "$root/old/bin/tosya-sync" > "$live/state/previous-sync"
 exec 8> "$live/state/sync.lock"
 flock -x 8
-"$root/old/bin/tosya-sync" 60 &
+"$root/old/bin/tosya-sync" &
 pid=$!
 exec 8>&-
 for _ in {1..100}; do
@@ -303,7 +358,6 @@ done
 [ "/proc/$pid/exe" -ef "$root/old/bin/tosya-sync" ]
 kill -STOP "$pid"
 echo "$pid 0 apks-v1" > "$live/state/sync.lock"
-# BusyBox can provide sleep as a builtin. Skip the delay in this copy only.
 sed 's/^    sleep 1$/    :/' "$live/$MODULE_HOT_RUN_SCRIPT" > "$live/fast.sh"
 MODULE_HOT_RUN_SCRIPT=fast.sh expect_deferred_callback 'timed out waiting for sync.lock'
 kill -CONT "$pid"
@@ -312,8 +366,6 @@ wait "$pid" || [ "$?" -eq 143 ]
 pid=
 echo 'PASS a daemon that does not release its lock cannot strand the callback'
 
-# The fake owner exits without a snapshot. Neither Action nor the replacement
-# may consume the PID line or mistake a truncated lock for an idle installation.
 expect_missing_snapshot() {
   local rc=0
   cp "$live/state/sync.lock" "$root/expected.lock"
@@ -332,11 +384,11 @@ expect_missing_snapshot
 expect_missing_snapshot --wait-for-handoff
 echo 'PASS missing daemon snapshot preserves the marker and requires reboot'
 
-# Only a free, empty lock allows the replacement to check kernel status.
 rm "$live/state/previous-sync" "$STARTED.fail-ping"
 (
   unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
   MODPATH=$root/idle-install
+  fresh_modpath "$MODPATH"
   # shellcheck source=/dev/null
   . "$root/customize.sh"
   [ "$MODULE_HOT_INSTALL_REQUEST" = true ]
@@ -345,12 +397,10 @@ rm "$live/state/previous-sync" "$STARTED.fail-ping"
 )
 touch "$STARTED.fail-ping"
 
-# This host has no Tosya family. An idle marker alone cannot authorize startup.
 expect_missing_snapshot --wait-for-handoff
 expect_missing_snapshot --once
 echo 'PASS idle handoff requires a readable kernel APK count'
 
-# A standalone --once holds the lock without publishing a daemon PID.
 exec 8> "$live/state/sync.lock"
 flock -x 8
 sh "$live/$MODULE_HOT_RUN_SCRIPT" 8>&-
@@ -363,7 +413,6 @@ wait_for_start
 [ ! -e "$live/state/previous-sync" ] || abort 'handoff marker survived single sync'
 echo 'PASS hot update starts the daemon after a long single sync without a PID'
 
-# Force --once to acquire the lock after the probe but before the real daemon runs.
 stop_daemon
 stat -c '%d:%i idle' "$root/old/bin/tosya-sync" > "$live/state/previous-sync"
 touch "$STARTED.pause"
@@ -389,7 +438,6 @@ exec 8>&-
 wait_for_start
 echo 'PASS daemon retries when a single sync wins the race after the lock probe'
 
-# A reboot must recover from an interrupted handoff even without shell flock.
 stop_daemon
 stat -c '%d:%i' "$root/old/bin/tosya-sync" > "$live/state/previous-sync"
 printf 'apks-v1\ntruncated' > "$live/state/sync.lock"
@@ -399,9 +447,7 @@ timeout 3 "$TOSYA_SYNC_BIN" --state-dir "$live/state" --log "$live/state/sync.lo
 grep -q 'cannot read pending APK records' "$live/state/sync.log"
 [ -f "$live/state/previous-sync" ] || abort 'lost a damaged handoff before reboot'
 echo 'PASS truncated APK state defers a hot restart to reboot'
-# The boot service must see a different kernel generation for this cold boot.
 echo 00000000-0000-4000-8000-000000000000 > "$live/state/boot-id"
-sed -i 's|/bin/tosya-sync|/bin/launch|' "$live/load.sh"
 PATH="$root/no-flock" sh "$live/post-fs-data.sh"
 [ -f "$STARTED.insmod" ] || abort 'boot stage skipped the loader'
 rm "$STARTED.insmod"
@@ -410,19 +456,15 @@ PATH="$root/no-flock" sh "$live/service.sh"
 wait_for_start
 echo 'PASS full boot recovers from a damaged handoff without shell flock'
 
-# A killed daemon must be relaunched by action.sh when no handoff is pending.
-# Only stub the kernel ping probe since this host has no loaded tosya.ko.
 read -r dead_pid < "$STARTED"
 kill -KILL "$dead_pid"
 wait "$dead_pid" 2>/dev/null || true
 rm -f "$STARTED" "$STARTED.fail-ping"
-sed 's|"\$CTL" ping|true|' "$live/action.sh" > "$live/action-recover.sh"
-sh "$live/action-recover.sh" > "$root/action-recover.log" 2>&1 || true
+sh "$live/action.sh" > "$root/action-recover.log" 2>&1 || true
 wait_for_start
 grep -q '^daemon-v1 ' "$live/state/sync.lock"
 echo 'PASS Action restarts a dead background daemon when module is active'
 
-# Exercise cleanup hook installation, soft/full reboot handling, crash-guard alert, and uninstall.
 stop_daemon
 hook=$TOSYA_ADB_DIR/service.d/.tosyacleanup.sh
 [ -f "$live/module.prop.orig" ] || abort 'missing module.prop.orig after install'
@@ -501,7 +543,7 @@ if (
   unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
   export MODPATH=$root/conflict-enabled KSU_HAS_HOT_INSTALL=true
   export TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$root/missing_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys
-  cp -R "$root/conflict-template" "$MODPATH"
+  fresh_modpath "$MODPATH"
   # shellcheck source=/dev/null
   . "$root/customize.sh"
 ) > "$root/conflict-enabled.log" 2>&1; then
@@ -517,7 +559,7 @@ if (
   unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
   export MODPATH=$root/conflict-staged KSU_HAS_HOT_INSTALL=true
   export TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$root/missing_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys
-  cp -R "$root/conflict-template" "$MODPATH"
+  fresh_modpath "$MODPATH"
   # shellcheck source=/dev/null
   . "$root/customize.sh"
 ) > "$root/conflict-staged.log" 2>&1; then
@@ -531,7 +573,7 @@ if (
   unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
   export MODPATH=$root/conflict-builtin KSU_HAS_HOT_INSTALL=true
   export TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$fgp_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys
-  cp -R "$root/conflict-template" "$MODPATH"
+  fresh_modpath "$MODPATH"
   # shellcheck source=/dev/null
   . "$root/customize.sh"
 ) > "$root/conflict-builtin.log" 2>&1; then
@@ -546,7 +588,7 @@ printf 'fgetpriority 16384 0 - Live 0x0000000000000000 (OE)\n' > "$fgp_mods"
   unset MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT
   export MODPATH=$root/conflict-live KSU_HAS_HOT_INSTALL=true
   export TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$root/missing_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys
-  cp -R "$root/conflict-template" "$MODPATH"
+  fresh_modpath "$MODPATH"
   rm -rf "$live"
   touch "$STARTED.fail-ping"
   # shellcheck source=/dev/null
@@ -561,7 +603,8 @@ cp -R "$root/conflict-template"/. "$live/"
 chmod 0755 "$live"/*.sh "$live/bin"/*
 cp "$live/module.prop" "$live/module.prop.orig"
 mkdir -p "$live/state"
-touch "$live/ko/tosya.ko" "$STARTED.fail-ping"
+echo android14-6.1 > "$live/state/selected_kmi"
+touch "$live/ko/android14-6.1_arm64_tosya.ko" "$STARTED.fail-ping"
 rm -f "$STARTED.insmod" "$live/state/booting" "$live/state/previous-sync.pending"
 echo 00000000-0000-4000-8000-000000000003 > "$live/state/boot-id"
 if TOSYA_PROC_MODULES=$fgp_mods TOSYA_PROC_CONFIG=$root/missing_cfg TOSYA_SYS_MODULE_DIR=$fgp_sys \

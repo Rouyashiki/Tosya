@@ -41,6 +41,8 @@ enum {
 	KAUX_ATTR_RECORDS,
 	KAUX_ATTR_STATUS,
 	KAUX_ATTR_SECTION, /* KAUX_SECTION_*, RULES BATCH only */
+	KAUX_ATTR_VIOLA_MANIFEST, /* signed viola.manifest bytes */
+	KAUX_ATTR_VIOLA_SIGNATURE, /* OpenPGP P-521 detached viola.sig bytes */
 	__KAUX_ATTR_MAX
 };
 #define KAUX_ATTR_MAX (__KAUX_ATTR_MAX - 1)
@@ -53,6 +55,7 @@ enum {
 	KAUX_CMD_END,
 	KAUX_CMD_STATUS,
 	KAUX_CMD_REFRESH, /* resolve protected directories again (e.g. user added) */
+	KAUX_CMD_VIOLA, /* verify and latch signed Viola manifest in kernel */
 	__KAUX_CMD_MAX
 };
 #define KAUX_CMD_MAX (__KAUX_CMD_MAX - 1)
@@ -156,6 +159,8 @@ struct kaux_status {
 #define KAUX_F_DIR_COMPAT 0x200u
 /* At least one conflicting kernel module load was blocked after activation. */
 #define KAUX_F_CONFLICT_BLOCKED 0x400u
+/* Signed Viola manifest verified in kernel and caller admission active. */
+#define KAUX_F_VIOLA_VERIFIED 0x800u
 
 KAUX_STATIC_ASSERT(sizeof(struct kaux_apk_rec) == 24,
 		   "kaux_apk_rec is the wire image");

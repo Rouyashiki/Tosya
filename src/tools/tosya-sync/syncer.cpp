@@ -2,7 +2,11 @@
 #include "syncer.hpp"
 
 #include "paths.hpp"
+#include "viola_guard.hpp"
 #include "watcher.hpp"
+#ifdef TOSYA_HAS_VIOLA_BUILD
+#include <viola_build.h>
+#endif
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -62,6 +66,10 @@ constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uin
         result += " [directory compatibility]";
     if (st.flags & KAUX_F_CONFLICT_BLOCKED)
         result += " [conflicting module blocked]";
+#ifdef TOSYA_HAS_VIOLA_BUILD
+    if ((st.flags & KAUX_F_VIOLA_VERIFIED) == 0u)
+        result += " [unverified kernel]";
+#endif
     return result;
 }
 
@@ -101,6 +109,88 @@ constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uin
             return true;
     }
     return false;
+}
+
+[[nodiscard]] bool prop_metadata_tampered(std::string_view content, bool strict_all) {
+#ifdef TOSYA_HAS_VIOLA_BUILD
+    struct ExpectedField {
+        std::string_view key;
+        std::string_view value;
+    };
+    constexpr std::array<ExpectedField, 7> kFields{{
+        {"id=", VIOLA_MODULE_ID},
+        {"name=", VIOLA_MODULE_NAME},
+        {"version=", VIOLA_VERSION_NAME},
+        {"versionCode=", VIOLA_VERSION_CODE_STR},
+        {"author=", VIOLA_MODULE_AUTHOR},
+        {"actionIcon=", VIOLA_MODULE_ACTION_ICON},
+        {"updateJson=", VIOLA_MODULE_UPDATE_JSON},
+    }};
+    unsigned seen = 0;
+    bool seen_desc = false;
+    std::size_t pos = 0;
+    if (content.find('\0') != std::string_view::npos)
+        return true;
+    while (pos < content.size()) {
+        const std::size_t nl = content.find('\n', pos);
+        std::string_view line =
+            nl == std::string_view::npos ? content.substr(pos) : content.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            if (strict_all)
+                return true;
+            line.remove_suffix(1);
+        }
+        if (line.empty()) {
+            if (nl == std::string_view::npos)
+                break;
+            if (strict_all)
+                return true;
+            pos = nl + 1;
+            continue;
+        }
+        if (line.starts_with("description=")) {
+            if (seen_desc || line.size() == 12u)
+                return true;
+            seen_desc = true;
+        } else {
+            bool matched = false;
+            for (std::size_t i = 0; i < kFields.size(); ++i) {
+                if (line.starts_with(kFields[i].key)) {
+                    if ((seen & (1u << i)) != 0u ||
+                        line.substr(kFields[i].key.size()) != kFields[i].value)
+                        return true;
+                    seen |= (1u << i);
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched && strict_all)
+                return true;
+        }
+        if (nl == std::string_view::npos)
+            break;
+        pos = nl + 1;
+    }
+    return strict_all && (seen != ((1u << kFields.size()) - 1u) || !seen_desc);
+#else
+    (void)strict_all;
+    std::size_t pos = 0;
+    while (pos < content.size()) {
+        const std::size_t nl = content.find('\n', pos);
+        std::string_view line =
+            nl == std::string_view::npos ? content.substr(pos) : content.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        if (line.starts_with("id=") && line != "id=tosya")
+            return true;
+        if (line.starts_with("author=") && line != "author=Rouyashiki Developers")
+            return true;
+        if (nl == std::string_view::npos)
+            break;
+        pos = nl + 1;
+    }
+    return false;
+#endif
 }
 
 [[nodiscard]] bool is_not_supported(int err) {
@@ -730,18 +820,25 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh) {
 
 void Syncer::report_status_failure() {
     const int error = transport_.last_errno();
-    retry_blocked_ = error == EPROTONOSUPPORT;
-    const auto state = error == EPROTONOSUPPORT ? Connection::AbiMismatch : Connection::Unreachable;
+    const bool mismatch = (error == EPROTONOSUPPORT || error == EKEYREJECTED);
+    retry_blocked_ = mismatch;
+    const auto state = mismatch ? Connection::AbiMismatch : Connection::Unreachable;
     if (connection_ != state) {
         connection_ = state;
-        if (state == Connection::AbiMismatch) {
+        if (error == EKEYREJECTED) {
+            log_.warn("tosya.ko Viola build signature mismatch; reboot required");
+        } else if (state == Connection::AbiMismatch) {
             log_.warn("tosya.ko netlink ABI mismatch (expected v" +
                       std::to_string(KAUX_FAMILY_VERSION) + "); reboot required");
         } else {
             log_.warn("tosya netlink family unreachable (errno=" + std::to_string(error) + ")");
         }
     }
-    if (state == Connection::AbiMismatch) {
+    if (error == EKEYREJECTED) {
+        update_status_prop(
+            "kernel⚠️ sync❌ | 内核模块构建签名不匹配，请完整重启设备 / Viola build mismatch, full "
+            "reboot required");
+    } else if (state == Connection::AbiMismatch) {
         update_status_prop(
             "kernel⚠️ sync❌ | 内核模块已更新，请完整重启设备 / ABI mismatch, full reboot "
             "required");
@@ -830,12 +927,89 @@ bool Syncer::sync_now(std::string_view reason, bool force_refresh,
     return ok;
 }
 
+bool Syncer::check_viola_guard(bool clear_kernel_on_fail) {
+#if defined(__ANDROID__) && defined(TOSYA_HAS_VIOLA_BUILD)
+    constexpr bool kEnforceAndroid = true;
+    const std::filesystem::path target_dir = opts_.viola_module_dir.empty()
+                                                 ? std::filesystem::path{"/data/adb/modules/tosya"}
+                                                 : opts_.viola_module_dir;
+#else
+    constexpr bool kEnforceAndroid = false;
+    if (opts_.viola_module_dir.empty())
+        return true;
+    const std::filesystem::path& target_dir = opts_.viola_module_dir;
+#endif
+    std::string reason;
+    if (verify_module_viola(target_dir, kEnforceAndroid, reason))
+        return true;
+
+    log_.warn("[viola rejected] " + reason);
+    if (clear_kernel_on_fail) {
+        (void)transport_.push_rules(ExpandedPolicy{});
+        if (!published_apks_.empty()) {
+            std::vector<ApkEntry> drops;
+            drops.reserve(published_apks_.size());
+            for (const auto& [_, pub] : published_apks_) {
+                ApkEntry del = pub.entry;
+                del.op = KAUX_OP_DEL;
+                drops.push_back(del);
+            }
+            (void)transport_.push_apks(drops);
+            published_apks_.clear();
+        }
+        apk_target_.clear();
+        pushed_rules_ = {};
+        rules_pushed_ = false;
+        committed_generation_ = 0;
+        active_callers_ = 0;
+        retry_blocked_ = true;
+        update_status_prop(
+            "viola❌ sync❌ | 模块文件或签名校验失败，请重新刷入官方原版包 / Viola verification "
+            "failed");
+    }
+    return false;
+}
+
 bool Syncer::sync_rules_and_apks(std::string_view reason, bool force_refresh,
                                  const std::optional<kaux_status>& st_before) {
+    if (!check_viola_guard(true))
+        return false;
     if (!st_before) {
         report_status_failure();
         return false;
     }
+#ifdef TOSYA_HAS_VIOLA_BUILD
+#ifdef __ANDROID__
+    constexpr bool kRequireKernelViolaFlag = true;
+#else
+    const bool kRequireKernelViolaFlag = !opts_.viola_module_dir.empty();
+#endif
+    if (kRequireKernelViolaFlag && (st_before->flags & KAUX_F_VIOLA_VERIFIED) == 0u) {
+        log_.warn("[viola rejected] kernel module lacks KAUX_F_VIOLA_VERIFIED; clearing rules");
+        (void)transport_.push_rules(ExpandedPolicy{});
+        if (!published_apks_.empty()) {
+            std::vector<ApkEntry> drops;
+            drops.reserve(published_apks_.size());
+            for (const auto& [_, pub] : published_apks_) {
+                ApkEntry del = pub.entry;
+                del.op = KAUX_OP_DEL;
+                drops.push_back(del);
+            }
+            (void)transport_.push_apks(drops);
+            published_apks_.clear();
+        }
+        apk_target_.clear();
+        pushed_rules_ = {};
+        rules_pushed_ = false;
+        committed_generation_ = 0;
+        active_callers_ = 0;
+        retry_blocked_ = true;
+        update_status_prop(
+            "viola❌ sync❌ | 内核模块未通过 Viola 校验，请刷入官方原版包并完整重启 / unverified "
+            "kernel module");
+        return false;
+    }
+#endif
     if (rules_pushed_ && committed_generation_ != st_before->rules_generation)
         rules_pushed_ = false;
     if (connection_ != Connection::Reachable) {
@@ -1252,6 +1426,17 @@ void Syncer::update_status_prop(const std::string& desc) const {
         off += static_cast<std::size_t>(n);
     }
     content.resize(off);
+#if defined(__ANDROID__) && defined(TOSYA_HAS_VIOLA_BUILD)
+    constexpr bool kStrictProp = true;
+    if (opts_.status_prop_path != "/data/adb/modules/tosya/module.prop")
+        return;
+#else
+    constexpr bool kStrictProp = false;
+#endif
+    if (prop_metadata_tampered(content, kStrictProp)) {
+        log_.warn("refusing to update tampered module.prop metadata");
+        return;
+    }
 
     std::array<char, 256> selinux_ctx{};
     bool has_selinux = false;
@@ -1332,6 +1517,8 @@ void Syncer::update_status_prop(const std::string& desc) const {
 }
 
 int Syncer::run_once() {
+    if (!check_viola_guard(true))
+        return 1;
     const auto lock = acquire_instance_lock(LockMode::Once);
     if (lock == LockResult::Failed)
         return 1;
@@ -1417,6 +1604,8 @@ int Syncer::run_once() {
 }
 
 int Syncer::run_daemon() {
+    if (!check_viola_guard(true))
+        return 1;
     const auto lock = acquire_instance_lock(LockMode::Daemon);
     if (lock == LockResult::Duplicate) {
         release_instance_lock();
@@ -1518,13 +1707,15 @@ int Syncer::run_daemon() {
 }
 
 int Syncer::cmd_status() {
+    if (!check_viola_guard(false))
+        return 1;
     const auto st = transport_.status();
     if (!st) {
-        if (transport_.last_errno() == EPROTONOSUPPORT) {
+        if (transport_.last_errno() == EPROTONOSUPPORT || transport_.last_errno() == EKEYREJECTED) {
             (void)std::fprintf(
                 stderr,
-                "tosya-sync: status failed: active tosya.ko ABI mismatch (expected v%u; reboot "
-                "required)\n",
+                "tosya-sync: status failed: active tosya.ko ABI or Viola build mismatch (expected "
+                "v%u; reboot required)\n",
                 KAUX_FAMILY_VERSION);
         } else {
             (void)std::fprintf(stderr, "tosya-sync: status failed (errno=%d: %s)\n",
@@ -1533,7 +1724,7 @@ int Syncer::cmd_status() {
         return 1;
     }
     std::printf("tosya status (abi=v%u):\n", st->version);
-    std::printf("  flags:       0x%02x [%s%s%s%s%s%s%s%s%s%s%s]\n", st->flags,
+    std::printf("  flags:       0x%03x [%s%s%s%s%s%s%s%s%s%s%s%s]\n", st->flags,
                 (st->flags & KAUX_F_FIND_USER) ? "FIND_USER " : "",
                 (st->flags & KAUX_F_COMMIT_CREDS) ? "COMMIT_CREDS " : "",
                 (st->flags & KAUX_F_LOOKUP_FAST) ? "LOOKUP_FAST " : "",
@@ -1544,7 +1735,8 @@ int Syncer::cmd_status() {
                 (st->flags & KAUX_F_APKS_PENDING) ? "APKS_PENDING " : "",
                 (st->flags & KAUX_F_HIDDEN) ? "HIDDEN " : "",
                 (st->flags & KAUX_F_DIR_COMPAT) ? "DIR_COMPAT " : "",
-                (st->flags & KAUX_F_CONFLICT_BLOCKED) ? "CONFLICT_BLOCKED" : "");
+                (st->flags & KAUX_F_CONFLICT_BLOCKED) ? "CONFLICT_BLOCKED " : "",
+                (st->flags & KAUX_F_VIOLA_VERIFIED) ? "VIOLA_VERIFIED" : "");
     std::printf("  directory:   guards=%u names=%u package_names=%u package_pairs=%u "
                 "uid_pairs=%u dir_pairs=%u index_bytes=%u\n",
                 st->hidden_guards, st->hidden_names, st->package_names, st->package_pairs,
@@ -1566,6 +1758,8 @@ int Syncer::cmd_status() {
 }
 
 int Syncer::cmd_explain(std::string_view caller, std::string_view target) {
+    if (!check_viola_guard(false))
+        return 1;
     const auto disc = discover_active_config(opts_.config_override);
     if (!disc) {
         (void)std::fprintf(stderr, "tosya-sync: no readable HMA config found\n");
@@ -1595,6 +1789,8 @@ int Syncer::cmd_explain(std::string_view caller, std::string_view target) {
 }
 
 int Syncer::cmd_list(std::string_view caller) {
+    if (!check_viola_guard(false))
+        return 1;
     const auto disc = discover_active_config(opts_.config_override);
     if (!disc) {
         (void)std::fprintf(stderr, "tosya-sync: no readable HMA config found\n");

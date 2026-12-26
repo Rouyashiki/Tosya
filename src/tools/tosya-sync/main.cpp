@@ -2,8 +2,16 @@
 #include "log.hpp"
 #include "netlink.hpp"
 #include "syncer.hpp"
+#include "viola_guard.hpp"
 
+#include <fcntl.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/prctl.h>
+#endif
 #include <sys/stat.h>
+#include <unistd.h>
+#include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -38,10 +46,65 @@ void print_usage(const char* prog) {
                        prog);
 }
 
+[[nodiscard]] bool has_ld_environment() {
+    for (char* const* env = ::environ; env && *env; ++env) {
+        if (std::strncmp(*env, "LD_", 3) == 0)
+            return true;
+    }
+#if defined(__linux__) || defined(__ANDROID__)
+    const int fd = ::open("/proc/self/environ", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    std::array<char, 4096> buf{};
+    bool at_start = true;
+    unsigned matched = 0;
+    for (;;) {
+        const ssize_t n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0)
+            break;
+        for (ssize_t i = 0; i < n; ++i) {
+            const char c = buf[static_cast<std::size_t>(i)];
+            if (c == '\0') {
+                at_start = true;
+                matched = 0;
+                continue;
+            }
+            if (!at_start)
+                continue;
+            if ((matched == 0u && c == 'L') || (matched == 1u && c == 'D')) {
+                ++matched;
+            } else if (matched == 2u && c == '_') {
+                ::close(fd);
+                return true;
+            } else {
+                at_start = false;
+                matched = 0;
+            }
+        }
+    }
+    ::close(fd);
+#endif
+    return false;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     ::umask(022);
+#if defined(__linux__) || defined(__ANDROID__)
+    if (::geteuid() == 0)
+        (void)::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+    if (has_ld_environment()) {
+        (void)std::fprintf(stderr, "tosya-sync: untrusted LD_* environment rejected\n");
+        return 1;
+    }
 
     tosya_sync::SyncOptions opts;
     bool mirror_stderr = true;
@@ -137,11 +200,38 @@ int main(int argc, char** argv) {
 
     tosya_sync::NetlinkClient nl;
     if (cmd == "ping") {
-        if (nl.ping())
+#if defined(__ANDROID__) && defined(TOSYA_HAS_VIOLA_BUILD)
+        std::string reason;
+        if (!tosya_sync::verify_module_viola("/data/adb/modules/tosya", true, reason)) {
+            (void)std::fprintf(stderr, "tosya-sync: Viola verification failed: %s\n",
+                               reason.c_str());
+            return 1;
+        }
+#endif
+        if (nl.ping()) {
+#if defined(__ANDROID__) && defined(TOSYA_HAS_VIOLA_BUILD)
+            const auto st = nl.status();
+            if (!st || (st->flags & KAUX_F_VIOLA_VERIFIED) == 0u) {
+                (void)std::fprintf(
+                    stderr,
+                    "tosya-sync: active tosya.ko lacks Viola verification; full reboot required\n");
+                return 3;
+            }
+#endif
             return 0;
-        return nl.last_errno() == EPROTONOSUPPORT ? 3 : 1;
+        }
+        const int err = nl.last_errno();
+        return (err == EPROTONOSUPPORT || err == EKEYREJECTED) ? 3 : 1;
     }
     if (cmd == "refresh") {
+#if defined(__ANDROID__) && defined(TOSYA_HAS_VIOLA_BUILD)
+        std::string reason;
+        if (!tosya_sync::verify_module_viola("/data/adb/modules/tosya", true, reason)) {
+            (void)std::fprintf(stderr, "tosya-sync: Viola verification failed: %s\n",
+                               reason.c_str());
+            return 1;
+        }
+#endif
         if (!nl.refresh()) {
             (void)std::fprintf(stderr, "tosya-sync: refresh failed (errno=%d: %s)\n",
                                nl.last_errno(), std::strerror(nl.last_errno()));

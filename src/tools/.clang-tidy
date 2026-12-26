@@ -1,7 +1,7 @@
-# Strict clang-tidy configuration for Tosya userspace tools (tosya-sync + uidbench).
+# Strict clang-tidy configuration for Tosya userspace tools (viola + tosya-sync + uidbench).
 ---
 FormatStyle: none
-HeaderFilterRegex: '(^|[/\\])src[/\\]tools[/\\](tosya-sync[/\\]|uidbench\.c$)'
+HeaderFilterRegex: '(^|[/\\])src[/\\]tools[/\\](tosya-sync[/\\]|viola[/\\]|uidbench\.c$)'
 WarningsAsErrors: '*'
 
 CheckOptions:

@@ -37,7 +37,9 @@ if [ "$last_boot" = "$boot_id" ]; then
   fi
   echo unavailable > "$pending"
   echo "[load] same kernel boot without a confirmed sync handoff, full reboot required"
-  if [ -x ./bin/tosya-sync ] && ./bin/tosya-sync ping >/dev/null 2>&1; then
+  unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_CONFIG_FILE LD_DEBUG LD_DEBUG_OUTPUT
+  if [ -x ./bin/viola ] &&
+    /system/bin/env -i PATH=/system/bin:/system/xbin ./bin/viola ping --module-dir "$PWD" >/dev/null 2>&1; then
     set_desc "kernel✅ sync❌ | 软重启交接未完成，请完整重启设备 / handoff unconfirmed, full reboot required"
   else
     set_desc "kernel❌ sync❌ | 启动或交接未完成，请完整重启设备 / startup unconfirmed, full reboot required"

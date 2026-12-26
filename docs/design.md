@@ -5,6 +5,8 @@
 One file per mechanism, so that what can be swapped is a swap of a file and not of an `if`:
 
 ```
+auth.c            Viola kernel-side loader admission, OpenPGP P-521 manifest verifier,
+                  canonical PID-1 path/module.prop verification, and Netlink caller admission
 callsite.c        unified ARM64 callsite BL hook engine: single-pass .text scan,
                   shared RO/X near-island veneers, and batch stop_machine publication
 probe.c           bounded caller inspection with distinct absent/unreadable results
@@ -267,9 +269,12 @@ publishing callsite hooks, so an active module stays loaded until reboot.
 ## Diagnostics
 
 Diagnostics sit behind a static key (jump label): with the key off the branch is a NOP.
+Kernel loading is authenticated by `viola` (with embedded `lkmloader`); pass `--debug 1` to
+enable diagnostics for 60 seconds after load:
 
 ```sh
-/data/adb/ksud insmod /data/local/tmp/tosya.ko debug=1
+/system/bin/env -i PATH=/system/bin:/system/xbin \
+  /data/adb/modules/tosya/bin/viola load --module-dir /data/adb/modules/tosya --debug 1
 ```
 
 Runtime state is queried via `KAUX_CMD_STATUS` (`tosya-sync status`), which reports hook and
@@ -278,6 +283,18 @@ counts, update counters, and `last_error`.
 
 ## Trust
 
+- Release packages verify `files.list` and per-file `.sha256` sidecars via `verify.sh` (`SKIPUNZIP=1`)
+  before executing any packaged binary, rejecting corrupted, missing, extra, or duplicate ZIP entries.
+- `viola` (`shared/viola/`, `src/tools/viola/`, and `src/auth.c`) authenticates the detached OpenPGP v4
+  NIST P-521 ECDSA-SHA512 signature (`viola.sig`) over `viola.manifest`, ELF `.note.viola` /
+  `.note.viola.loader` build identities, `viola.pgp`, `customize.sh` / `verify.sh`, and canonical
+  `module.prop` metadata across install, `lkmloader`-bound kernel insertion, daemon launch, and every
+  `tosya-sync` synchronization pass.
+- Kernel admission (`src/auth.c`) pins `finit_module`/`init_module` and `KAUX_CMD_VIOLA` to the exact
+  `bin/viola` executable (`svc #0` from `viola`'s `.text` VMA with read-only system/Bionic executable
+  VMAs), verifies canonical `/data/adb/modules/tosya` dentry ancestry and `module.prop` in both the
+  caller's and PID 1's global mount namespaces (`LOOKUP_NO_SYMLINKS`), and clears active hiding rules
+  automatically if an authenticated `tosya-sync` session loses canonical module integrity.
 - The Generic Netlink family `tosya` sets `GENL_ADMIN_PERM` on every command. For `BATCH`, the
   handler checks the sender before enforcing the 4-byte `COUNT` and 32 KiB `RECORDS` limit.
   If either length is invalid, the owner's stream closes and `END` cannot publish a partial set.

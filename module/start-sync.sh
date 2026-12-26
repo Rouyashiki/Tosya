@@ -79,7 +79,7 @@ retire_previous_sync() {
 
 [ -f "$MODDIR/cleanup.sh" ] && sh "$MODDIR/cleanup.sh" --ensure-hook >/dev/null 2>&1 || true
 
-if [ -x "$MODDIR/bin/tosya-sync" ]; then
+if [ -x "$MODDIR/bin/viola" ] && [ -x "$MODDIR/bin/tosya-sync" ]; then
   (
     trap '' HUP
     # The boot stage has already discarded records from a different kernel.
@@ -89,7 +89,9 @@ if [ -x "$MODDIR/bin/tosya-sync" ]; then
       _mode=--wait-for-handoff
       retire_previous_sync || exit 0
     fi
-    exec "$MODDIR/bin/tosya-sync" \
+    unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_CONFIG_FILE LD_DEBUG LD_DEBUG_OUTPUT
+    exec /system/bin/env -i PATH=/system/bin:/system/xbin "$MODDIR/bin/viola" \
+      exec-sync --module-dir "$MODDIR" -- \
       --quiet \
       "$_mode" \
       --state-dir "$MODDIR/state" \

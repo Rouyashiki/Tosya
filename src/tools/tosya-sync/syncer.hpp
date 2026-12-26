@@ -28,6 +28,11 @@ struct SyncOptions {
     std::filesystem::path state_dir = "/data/adb/modules/tosya/state";
     std::filesystem::path log_path;
     std::filesystem::path status_prop_path;
+#if defined(__ANDROID__) && defined(TOSYA_HAS_VIOLA_BUILD)
+    std::filesystem::path viola_module_dir = "/data/adb/modules/tosya";
+#else
+    std::filesystem::path viola_module_dir;
+#endif
     bool once = false;
     StartMode start_mode = StartMode::Normal;
     std::chrono::milliseconds handoff_timeout = std::chrono::seconds{30};
@@ -77,6 +82,7 @@ private:
 
     [[nodiscard]] LockResult acquire_instance_lock(LockMode mode);
     void release_instance_lock();
+    [[nodiscard]] bool check_viola_guard(bool clear_kernel_on_fail);
     [[nodiscard]] bool refresh_packages(bool& changed_out);
     [[nodiscard]] std::optional<RuleSet> load_rules_if_changed(
         const std::filesystem::path& cfg_path, Tool hint, bool& changed_out, bool& failed_out);

@@ -1,20 +1,47 @@
 # Build
 
 Use Linux with CMake 3.22+, GNU make, Ninja, Python 3, the matching DDK kernel tree and compiler
-for each KMI, and an Android NDK (`r30` / `30.0.16248370` in CI) for cross-compiling `tosya-sync`
-and `uidbench`.
+for each KMI, and an Android NDK (`r30` / `30.0.16248370` in CI) for cross-compiling `viola`
+and `tosya-sync`.
 
 Each KMI builds with its DDK compiler so that Clang CFI and shadow call stack instrumentation
 match. Kbuild links the module and writes its objects into `build/kmi/<KMI>`, a directory holding
 symlinks to `src/`. Host tests use the system compiler and linker from `getconf PATH`. Set
 `CLANG_FORMAT` to select a specific formatter.
 
-## Kernel module build
+## Viola build context and ARM64 userspace tools
 
-With all default DDKs under `/opt/ddk`:
+Install the certificate verification dependency (`python3 -m pip install -r scripts/requirements-viola.txt`),
+prepare the Viola public build context (`official` profile uses the pinned Tosya signing subkey; local unsigned/test
+packaging uses `--profile dev --key <DEV_P521_SUBKEY_FPR>`), cross-compile `viola` and `tosya-sync`
+with the Android NDK, and freeze the `viola` loader digest before compiling kernel modules:
 
 ```sh
-cmake -S . -B build -DDDK_ROOT=/opt/ddk
+python3 scripts/viola.py prepare --out build/viola --profile official
+
+cmake -S src/tools -B build/tools -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a \
+  -DANDROID_PLATFORM=android-31 \
+  -DANDROID_STL=c++_static \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DTOSYA_REQUIRE_VIOLA=ON \
+  -DVIOLA_BUILD_DIR="$PWD/build/viola"
+cmake --build build/tools --target viola tosya-sync --parallel "$(nproc)"
+
+mkdir -p build/dist
+cp build/tools/viola build/tools/tosya-sync build/dist/
+"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-all \
+  build/dist/viola build/dist/tosya-sync
+python3 scripts/viola.py loader --context build/viola --image build/dist/viola
+```
+
+## Kernel module build
+
+With `build/viola` prepared and all default DDKs under `/opt/ddk`:
+
+```sh
+cmake -S . -B build -DDDK_ROOT=/opt/ddk -DVIOLA_BUILD_DIR="$PWD/build/viola"
 cmake --build build --target ko -j8
 ```
 
@@ -51,28 +78,18 @@ to `scripts/build-kmi.sh`. For CMake builds, pass `-DTOSYA_DEBUG=ON` when config
 Normal builds leave diagnostics off. The `debug=1` module parameter enables them for 60 seconds
 after load.
 
-## Userspace tools and module packaging
+## Module signing and packaging
 
-Cross-compile `tosya-sync` and `uidbench` with the Android NDK:
-
-```sh
-cmake -S src/tools -B build/tools -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a \
-  -DANDROID_PLATFORM=android-31 \
-  -DANDROID_STL=c++_static \
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build build/tools --target tosya-sync uidbench --parallel "$(nproc)"
-```
-
-Package all 9 KMI `.ko` files, `tosya-sync`, `uidbench`, and `module/` scripts into a flashable
-ZIP (`Tosya-vX.X.X-YYYYY-all-kmi-arm64.zip`):
+Sign the Viola manifest, verify all payloads with `viola-host`, generate SHA-256 package integrity
+checksums (`files.list` and `.sha256` sidecars), and assemble the flashable ZIP
+(`Tosya-vX.X.X-YYYYY-all-kmi-arm64.zip`):
 
 ```sh
 python3 scripts/pack-module.py \
   --ko-dir build/ko \
-  --sync-bin build/tools/tosya-sync \
-  --uidbench build/tools/uidbench \
+  --viola-bin build/dist/viola \
+  --viola-context build/viola \
+  --sync-bin build/dist/tosya-sync \
   --out-dir dist
 ```
 
@@ -85,10 +102,13 @@ A soft reboot resumes from a confirmed daemon handoff. If loading or the handoff
 perform a full device reboot. Logs are written to
 `/data/adb/modules/tosya/state/sync.log`.
 
-For standalone testing on a fresh boot without an installed Tosya module, run this in a root shell.
+Kernel module loading is bound to `/data/adb/modules/tosya/bin/viola` and its embedded
+`lkmloader` (`ksud insmod`, `apd insmod`, and direct `insmod` are rejected by kernel loader
+admission). To load an installed module manually with diagnostics enabled for 60 seconds:
 
 ```sh
-/data/adb/ksud insmod /data/local/tmp/tosya.ko
+/system/bin/env -i PATH=/system/bin:/system/xbin \
+  /data/adb/modules/tosya/bin/viola load --module-dir /data/adb/modules/tosya --debug 1
 ```
 
 Replacing the running `tosya.ko` requires a full device reboot. KernelSU can activate a
@@ -96,7 +116,8 @@ userspace-only update when the installed `.ko` is unchanged and the handoff succ
 
 ## uidbench
 
-`uidbench` is packaged alongside `tosya-sync` under `bin/uidbench`. Run it as an app uid with
+`uidbench` is an optional standalone timing-benchmark target (`cmake --build build/tools --target uidbench`,
+not packaged in the release module ZIP). Push it to a test device and run it as an app uid with
 hiding rules to compare hidden, absent, and unhooked lookup latency:
 
 ```sh

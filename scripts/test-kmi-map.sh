@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
 # Check that a device's uname -r maps to the KMI the module was built for.
-#
-# The branch is what matters: a 5.15 kernel from the android14 branches reports "android14-...",
-# and mapping it to android13-5.15 loads a module whose vermagic the kernel refuses. Run this
-# after a build: it uses the KMI names that are actually in build/ko.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -19,10 +15,16 @@ fi
 stage=$(mktemp -d "$TMPDIR/kmi-map.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/ko"
-for module in "$ko_dir"/*_arm64_tosya.ko; do
-  [ -f "$module" ] || { echo 'FAIL: build the modules first' >&2; exit 1; }
-  : >"$stage/ko/${module##*/}"
-done
+if compgen -G "$ko_dir/*_arm64_tosya.ko" >/dev/null; then
+  for module in "$ko_dir"/*_arm64_tosya.ko; do
+    : >"$stage/ko/${module##*/}"
+  done
+else
+  for kmi in android12-5.10 android13-5.10 android13-5.15 android14-5.15 \
+    android14-6.1 android15-6.6 android16-6.12 android17-6.18-kg5 android17-6.18-kg6; do
+    : >"$stage/ko/${kmi}_arm64_tosya.ko"
+  done
+fi
 
 # Exercise the automatic mapping with the modules available in this build.
 export MODPATH="$stage"
@@ -57,14 +59,36 @@ check "6.18.65-android17-10"                                android17-6.18-kg6
 check "6.18.65-android17"                                   android17-6.18-kg6
 check "6.18.65-android17-custom"                            android17-6.18-kg6
 check "6.18.65-android17-4k-gabcdef"                        android17-6.18-kg6
-check "6.18.65-android17-5rc1"                              android17-6.18-kg6
+check "6.18.32-android17-5rc1"                              android17-6.18-kg6
 check "6.18.32-android17-4-4k"                              android17-6.18-kg5
 check "5.10.198-android12-9-g1-ab"                         android12-5.10
-check "4.19.191-g1234ab"                                   ""
-check "custom-android14"                                   ""
+check "4.19.191-g1234ab"                                    ""
+check "custom-android14"                                    ""
 
-# Source the full installer with a small package and one getevent record per line.
-# Each .ko contains its own KMI so we can check which file survived installation.
+env_bin="$(command -v env)"
+sed "s|/system/bin/env -i PATH=/system/bin:/system/xbin|$env_bin|g" "$installer" >"$stage/customize.sh"
+
+# Build one verified test ZIP with three KMI modules and stub Viola/sync binaries.
+pkg="$stage/pkg"
+mkdir -p "$pkg/ko" "$pkg/bin"
+cp "$stage/customize.sh" "$pkg/customize.sh"
+cp module/verify.sh module/cleanup.sh module/module.prop "$pkg/"
+printf '#!/bin/sh\nexit 0\n' >"$pkg/bin/viola"
+printf '#!/bin/sh\nexit 1\n' >"$pkg/bin/tosya-sync"
+for kmi in android13-5.15 android14-5.15 android14-6.1; do
+  echo "$kmi" >"$pkg/ko/${kmi}_arm64_tosya.ko"
+done
+python3 scripts/module_checksums.py "$pkg" >/dev/null
+test_zip="$stage/test-module.zip"
+python3 - "$pkg" "$test_zip" <<'PY'
+import pathlib, sys, zipfile
+root = pathlib.Path(sys.argv[1])
+with zipfile.ZipFile(sys.argv[2], "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            zf.writestr(p.relative_to(root).as_posix(), p.read_bytes())
+PY
+
 cat >"$stage/install.sh" <<'EOF'
 uname() { if [ "$1" = -m ]; then echo aarch64; else echo "$RELEASE"; fi; }
 ui_print() { echo "$*"; }
@@ -84,24 +108,28 @@ getevent() {
 EOF
 
 install_case() {
-  local release=$1 expected=$2 rc=0 kmi
+  local release=$1 expected=$2 rc=0
   shift 2
   MODPATH=$(mktemp -d "$stage/install.XXXXXXXX")
-  mkdir "$MODPATH/ko"
-  for kmi in android13-5.15 android14-5.15 android14-6.1; do
-    echo "$kmi" >"$MODPATH/ko/${kmi}_arm64_tosya.ko"
-  done
-  printf '%s\n' "$@" | RELEASE="$release" sh -eu "$stage/install.sh" "$installer" >"$MODPATH/log" || rc=$?
+  TOSYA_ADB_DIR="$stage/adb"
+  mkdir -p "$TOSYA_ADB_DIR"
+  printf '%s\n' "$@" | \
+    RELEASE="$release" MODPATH="$MODPATH" ZIPFILE="$test_zip" TMPDIR="$stage" \
+    TOSYA_ADB_DIR="$TOSYA_ADB_DIR" \
+    sh -eu "$stage/install.sh" "$stage/customize.sh" >"$MODPATH/log" 2>&1 || rc=$?
   if [ -z "$expected" ]; then
-    if [ "$rc" -ne 42 ] || [ -e "$MODPATH/ko/tosya.ko" ] || [ -e "$MODPATH/state/selected_kmi" ] ||
-       [ ! -f "$MODPATH/ko/android13-5.15_arm64_tosya.ko" ]; then
+    if [ "$rc" -ne 42 ] || [ -e "$MODPATH/state/selected_kmi" ]; then
       cat "$MODPATH/log"; echo "FAIL $release: expected abort before installation"; exit 1
     fi
-  elif [ "$rc" -ne 0 ] || [ "$(cat "$MODPATH/state/selected_kmi")" != "$expected" ] ||
-       [ "$(cat "$MODPATH/ko/tosya.ko")" != "$expected" ] || compgen -G "$MODPATH/ko/*_arm64_tosya.ko" >/dev/null; then
-    cat "$MODPATH/log"; echo "FAIL $release: expected only $expected"; exit 1
-  elif [ "$#" -gt 0 ] && ! grep -Fxq -- "- KMI: $expected" "$MODPATH/log"; then
-    cat "$MODPATH/log"; echo "FAIL $release: selected KMI was never shown"; exit 1
+  else
+    local surviving
+    surviving=$(find "$MODPATH/ko" -maxdepth 1 -type f -name '*_arm64_tosya.ko' | wc -l)
+    if [ "$rc" -ne 0 ] || [ "$(cat "$MODPATH/state/selected_kmi")" != "$expected" ] ||
+       [ "$surviving" -ne 1 ] || [ "$(cat "$MODPATH/ko/${expected}_arm64_tosya.ko")" != "$expected" ]; then
+      cat "$MODPATH/log"; echo "FAIL $release: expected only $expected"; exit 1
+    elif [ "$#" -gt 0 ] && ! grep -Fxq -- "- KMI: $expected" "$MODPATH/log"; then
+      cat "$MODPATH/log"; echo "FAIL $release: selected KMI was never shown"; exit 1
+    fi
   fi
   echo "ok   install $release -> ${expected:-aborted}"
 }

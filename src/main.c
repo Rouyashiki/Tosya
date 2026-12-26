@@ -10,7 +10,15 @@
 #include <linux/workqueue.h>
 
 #include "tosya.h"
+#include "auth.h"
 #include "conflict.h"
+
+#ifndef TOSYA_QEMU_UNAUTH_TEST
+#include <viola.h>
+#include <viola_identity.h>
+
+VIOLA_EMBED_IDENTITY(VIOLA_ROLE_KO, VIOLA_ABI_ARM64, VIOLA_BUILD_KMI);
+#endif
 
 struct static_key_false tosya_debug_key;
 
@@ -72,23 +80,32 @@ static int __init tosya_init(void)
 	int installed;
 	int rc;
 
-	rc = tosya_conflict_check_builtin();
+	rc = tosya_auth_init();
 	if (rc)
 		return rc;
+
+	rc = tosya_conflict_check_builtin();
+	if (rc) {
+		tosya_auth_exit();
+		return rc;
+	}
 	rc = tosya_conflict_guard_init();
 	if (rc) {
 		pr_err("tosya: module conflict guard unavailable (%d)\n", rc);
+		tosya_auth_exit();
 		return rc;
 	}
 	rc = tosya_conflict_guard_acquire();
 	if (rc) {
 		tosya_conflict_guard_exit();
+		tosya_auth_exit();
 		return rc;
 	}
 
 	if (policy_init()) {
 		tosya_conflict_guard_release();
 		tosya_conflict_guard_exit();
+		tosya_auth_exit();
 		return -ENOMEM;
 	}
 
@@ -131,6 +148,7 @@ static void __exit tosya_exit(void)
 	policy_free();
 	tosya_conflict_guard_release();
 	tosya_conflict_guard_exit();
+	tosya_auth_exit();
 	pr_info("tosya: unloaded\n");
 }
 
@@ -139,7 +157,11 @@ module_exit(tosya_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("KodateMitsuru");
+#ifdef TOSYA_QEMU_UNAUTH_TEST
+MODULE_DESCRIPTION("tosya (QEMU-TEST-ONLY)");
+#else
 MODULE_DESCRIPTION("Тося. She answers as if she were never installed.");
+#endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 MODULE_IMPORT_NS(
 	"ANDROID_GKI_VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");

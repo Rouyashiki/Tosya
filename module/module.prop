@@ -1,6 +1,6 @@
 id=tosya
 name=Tosya
-version=v0.7.0
+version=v0.8.0
 versionCode=10000
 author=Rouyashiki Developers
 description=Kernel-level app hiding companion for Hide My Applist (HMA / HMA-OSS)

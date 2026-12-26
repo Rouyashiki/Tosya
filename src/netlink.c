@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Generic Netlink v11. RULES candidates are private until END succeeds. */
 #include "tosya.h"
+#include "auth.h"
 #include <linux/kernel.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
@@ -88,6 +89,9 @@ static int kaux_begin(struct sk_buff *skb, struct genl_info *info)
 	int rc = kaux_version(info);
 	struct kaux_rule_counts counts = {};
 	(void)skb;
+	if (rc)
+		return rc;
+	rc = tosya_auth_admit_caller(false);
 	if (rc)
 		return rc;
 	if (!info->attrs[KAUX_ATTR_KIND] ||
@@ -302,6 +306,9 @@ static int kaux_batch(struct sk_buff *skb, struct genl_info *info)
 	(void)skb;
 	if (rc)
 		return rc;
+	rc = tosya_auth_admit_caller(false);
+	if (rc)
+		return rc;
 	mutex_lock(&g_apply_lock);
 	if (g_owner != info->snd_portid || !g_open) {
 		rc = -EPERM;
@@ -331,6 +338,9 @@ static int kaux_end(struct sk_buff *skb, struct genl_info *info)
 	u32 package_names, package_pairs, uid_pairs, dir_pairs, index_bytes;
 	int rc = kaux_version(info);
 	(void)skb;
+	if (rc)
+		return rc;
+	rc = tosya_auth_admit_caller(false);
 	if (rc)
 		return rc;
 	mutex_lock(&g_apply_lock);
@@ -384,23 +394,89 @@ out:
 
 static int kaux_refresh(struct sk_buff *skb, struct genl_info *info)
 {
+	int rc;
+
 	(void)skb;
 	if (kaux_version(info))
 		return -EPROTONOSUPPORT;
+	rc = tosya_auth_admit_caller(false);
+	if (rc)
+		return rc;
 	mutex_lock(&g_apply_lock);
 	tosya_dir_refresh();
 	mutex_unlock(&g_apply_lock);
 	return 0;
 }
 
+void tosya_netlink_clear_rules(void)
+{
+	struct policy *policy = NULL;
+	struct dir_transaction *dir = NULL;
+	struct kaux_status st;
+	u32 package_names, package_pairs, uid_pairs, dir_pairs, index_bytes;
+
+	mutex_lock(&g_apply_lock);
+	tosya_status_get(&st);
+	if (!st.uid_pairs && !st.package_names && !st.package_pairs &&
+	    !st.dir_pairs) {
+		kaux_discard();
+		mutex_unlock(&g_apply_lock);
+		return;
+	}
+	kaux_discard();
+	tosya_dir_names_reset();
+	if (policy_prepare(NULL, 0, &policy)) {
+		mutex_unlock(&g_apply_lock);
+		return;
+	}
+	if (tosya_dir_rules_prepare(NULL, 0, &dir)) {
+		policy_abort(policy);
+		mutex_unlock(&g_apply_lock);
+		return;
+	}
+	tosya_dir_rules_counts(dir, &package_names, &package_pairs, &uid_pairs,
+			       &dir_pairs, &index_bytes);
+	policy_commit(policy);
+	tosya_dir_rules_commit(dir);
+	tosya_status_rules_commit(package_names, package_pairs, uid_pairs,
+				  dir_pairs, index_bytes);
+	mutex_unlock(&g_apply_lock);
+	pr_warn("tosya: cleared active rules after Viola module integrity failure\n");
+}
+
 static int kaux_ping(struct sk_buff *skb, struct genl_info *info)
 {
+	int rc;
+
 	(void)skb;
 	if (kaux_version(info))
 		return -EPROTONOSUPPORT;
+	rc = tosya_auth_admit_caller(true);
+	if (rc)
+		return rc;
 
 	pr_info("tosya: netlink ping\n");
 	return 0;
+}
+
+static int kaux_viola(struct sk_buff *skb, struct genl_info *info)
+{
+	const void *manifest, *signature;
+	size_t manifest_size, signature_size;
+
+	(void)skb;
+	if (kaux_version(info))
+		return -EPROTONOSUPPORT;
+	if (!info->attrs[KAUX_ATTR_VIOLA_MANIFEST] ||
+	    !info->attrs[KAUX_ATTR_VIOLA_SIGNATURE])
+		return -EINVAL;
+	manifest = nla_data(info->attrs[KAUX_ATTR_VIOLA_MANIFEST]);
+	manifest_size = (size_t)nla_len(info->attrs[KAUX_ATTR_VIOLA_MANIFEST]);
+	signature = nla_data(info->attrs[KAUX_ATTR_VIOLA_SIGNATURE]);
+	signature_size =
+		(size_t)nla_len(info->attrs[KAUX_ATTR_VIOLA_SIGNATURE]);
+	return tosya_auth_install_catalog(manifest, manifest_size, signature,
+					  signature_size);
 }
 
 /*
@@ -412,10 +488,14 @@ static int kaux_status(struct sk_buff *skb, struct genl_info *info)
 	struct kaux_status st;
 	struct sk_buff *out;
 	void *hdr;
+	int rc;
 
 	(void)skb;
 	if (kaux_version(info))
 		return -EPROTONOSUPPORT;
+	rc = tosya_auth_admit_caller(true);
+	if (rc)
+		return rc;
 
 	out = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
 	if (!out)
@@ -439,6 +519,8 @@ static const struct nla_policy kaux_policy[KAUX_ATTR_MAX + 1] = {
 	[KAUX_ATTR_COUNT] = { .type = NLA_U32 },
 	[KAUX_ATTR_RECORDS] = { .type = NLA_BINARY, .len = KAUX_BATCH_BYTES },
 	[KAUX_ATTR_STATUS] = { .type = NLA_REJECT },
+	[KAUX_ATTR_VIOLA_MANIFEST] = { .type = NLA_BINARY, .len = 8192u },
+	[KAUX_ATTR_VIOLA_SIGNATURE] = { .type = NLA_BINARY, .len = 4096u },
 };
 
 /*
@@ -453,6 +535,8 @@ static const struct nla_policy kaux_batch_attrs[KAUX_ATTR_MAX + 1] = {
 	[KAUX_ATTR_COUNT] = { .type = NLA_BINARY },
 	[KAUX_ATTR_RECORDS] = { .type = NLA_BINARY },
 	[KAUX_ATTR_STATUS] = { .type = NLA_REJECT },
+	[KAUX_ATTR_VIOLA_MANIFEST] = { .type = NLA_REJECT },
+	[KAUX_ATTR_VIOLA_SIGNATURE] = { .type = NLA_REJECT },
 };
 
 static const struct genl_ops kaux_ops[] = {
@@ -469,6 +553,7 @@ static const struct genl_ops kaux_ops[] = {
 	  .policy = kaux_batch_attrs,
 	  .doit = kaux_batch },
 	{ .cmd = KAUX_CMD_END, .flags = GENL_ADMIN_PERM, .doit = kaux_end },
+	{ .cmd = KAUX_CMD_VIOLA, .flags = GENL_ADMIN_PERM, .doit = kaux_viola },
 };
 
 static struct genl_family kaux_family = {

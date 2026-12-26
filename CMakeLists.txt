@@ -2,12 +2,14 @@ cmake_minimum_required(VERSION 3.20)
 project(tosya LANGUAGES NONE)
 
 # Usage:
-#   cmake -S . -B build -DDDK_ROOT=/opt/ddk
+#   cmake -S . -B build -DDDK_ROOT=/opt/ddk -DVIOLA_BUILD_DIR=$PWD/build/viola
 #   cmake --build build --target ko -j8            # Build every KMI module
 #   cmake --build build --target ko-android14-6.1  # Build one KMI module
 # Kbuild writes objects to build/kmi/ and the build script copies modules to build/ko/.
 
 set(DDK_ROOT "/opt/ddk" CACHE PATH "DDK root (provides kdir/ and clang/)")
+set(VIOLA_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/viola" CACHE PATH
+    "Prepared Viola public build context")
 option(TOSYA_USE_PREBUILT_KO "Package existing kernel modules from build/ko" OFF)
 option(TOSYA_DEBUG "Build a module whose diagnostics are on from boot" OFF)
 
@@ -32,9 +34,17 @@ file(GLOB SRC_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.S"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/include/*.h")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/include/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shared/viola/*.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shared/viola/*.h")
 list(APPEND SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/Makefile")
 list(APPEND SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build-kmi.sh")
+if(EXISTS "${VIOLA_BUILD_DIR}/viola_build.h")
+  list(APPEND SRC_FILES "${VIOLA_BUILD_DIR}/viola_build.h")
+endif()
+if(EXISTS "${VIOLA_BUILD_DIR}/viola_loader.h")
+  list(APPEND SRC_FILES "${VIOLA_BUILD_DIR}/viola_loader.h")
+endif()
 
 # Kernel modules must be linked by kbuild (modpost, vermagic, symbol CRCs). kbuild
 # writes its objects into the M= directory, so every KMI builds inside
@@ -64,7 +74,10 @@ else()
     endif()
 
     add_custom_command(OUTPUT "${_out}"
-      COMMAND ${CMAKE_COMMAND} -E env "DDK_ROOT=${DDK_ROOT}" "TOSYA_KBUILD_MAKE=${TOSYA_KBUILD_MAKE}"
+      COMMAND ${CMAKE_COMMAND} -E env
+              "DDK_ROOT=${DDK_ROOT}"
+              "VIOLA_BUILD_DIR=${VIOLA_BUILD_DIR}"
+              "TOSYA_KBUILD_MAKE=${TOSYA_KBUILD_MAKE}"
               "${TOSYA_BASH}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build-kmi.sh"
               "${_kmi}" "${_clang}" "${_stage}" "${_out}" "$<BOOL:${TOSYA_DEBUG}>"
       DEPENDS ${SRC_FILES}
@@ -75,4 +88,3 @@ else()
   endforeach()
 endif()
 add_custom_target(ko DEPENDS ${_ko_outputs})
-

@@ -10,6 +10,7 @@
 #include <linux/version.h>
 
 #include "tosya.h"
+#include "auth.h"
 #include "conflict.h"
 #include "kaux.h"
 
@@ -34,6 +35,10 @@ void tosya_status_get(struct kaux_status *out)
 		out->flags |= KAUX_F_CONFLICT_BLOCKED;
 	else
 		out->flags &= ~KAUX_F_CONFLICT_BLOCKED;
+	if (tosya_auth_catalog_ready())
+		out->flags |= KAUX_F_VIOLA_VERIFIED;
+	else
+		out->flags &= ~KAUX_F_VIOLA_VERIFIED;
 	/* The reader checks these before it believes anything else, so they are set
 	 * here and not left to whoever filled the rest in. */
 	out->magic = KAUX_STATUS_MAGIC;

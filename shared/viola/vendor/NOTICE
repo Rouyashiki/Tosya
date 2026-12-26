@@ -1,0 +1,9 @@
+libecc
+Upstream: https://github.com/libecc/libecc
+Commit: 4630ad05215a780504158d9fb5b5c4c9a2e8a1fc
+License: BSD-2-Clause OR GPL-2.0 (full terms in LICENSE and retained in each source file)
+
+Files copied from include/libecc/ and the SECP521R1/SHA-512 verification subset
+of src/ at the pinned commit.
+Local change: include/libecc/words/types.h includes <linux/types.h> under __KERNEL__.
+Verification arithmetic is unchanged.

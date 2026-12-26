@@ -36,6 +36,7 @@ static void *system_wq;
 #define GFP_KERNEL 0
 #define TOSYA_APP_MIN 10000u
 #define TOSYA_APP_SPAN 10000u
+#define pr_warn(...) ((void)0)
 #define time_before(a,b) ((long)((a)-(b)) < 0)
 static unsigned long jiffies;
 static int fail_alloc, allocations, frees;
@@ -65,6 +66,10 @@ static u32 tosya_dir_name_count(void) {return hidden_names;}
 static void tosya_dir_guard_counts(u32 *l,u32 *d) {*l=hidden_guards;*d=0;}
 static bool conflict_blocked;
 static bool tosya_conflict_blocked(void) {return conflict_blocked;}
+static bool catalog_ready=true;
+static int auth_rc;
+static bool tosya_auth_catalog_ready(void) {return catalog_ready;}
+static int tosya_auth_admit_caller(bool allow_viola) {(void)allow_viola;return auth_rc;}
 static void tosya_dir_names_reset(void) {staged=0;}
 static void tosya_dir_refresh(void) {}
 static int tosya_dir_name_add(u32 c,const u8 *n,u32 l) {(void)c;(void)n;(void)l;if(add_rc)return add_rc;staged++;return 0;}
@@ -260,7 +265,42 @@ int main(void) {
  conflict_blocked=true;
  tosya_status_get(&st);
  assert(st.flags & KAUX_F_CONFLICT_BLOCKED);
+ assert(st.flags & KAUX_F_VIOLA_VERIFIED);
  conflict_blocked=false;
+ catalog_ready=false;
+ tosya_status_get(&st);
+ assert(!(st.flags & KAUX_F_VIOLA_VERIFIED));
+ catalog_ready=true;
+ auth_rc=-EKEYREJECTED;
+ assert(begin(7,1,1,1)==-EKEYREJECTED && !g_open);
+ assert(batch(7,0,0,NULL,0)==-EKEYREJECTED);
+ assert(end(7)==-EKEYREJECTED);
+ {
+  struct genl_info ri={.snd_portid=7,.genlhdr=&gh};
+  assert(kaux_refresh(NULL,&ri)==-EKEYREJECTED);
+ }
+ auth_rc=0;
+ /* Kernel Viola integrity loss clears active rules and discards in-flight streams safely. */
+ assert(begin(7,1,1,1)==0 && fill(7)==0 && end(7)==0);
+ same(3,1,2);
+ assert(begin(7,1,1,1)==0 && fill(7)==0 && g_open);
+ dir_rc=-ENOMEM;
+ tosya_netlink_clear_rules();
+ assert(policy_aborts==2);
+ same(3,1,2);
+ dir_rc=0;
+ assert(begin(7,1,1,1)==0 && fill(7)==0 && g_open);
+ policy_rc=-ENOMEM;
+ tosya_netlink_clear_rules();
+ same(3,1,2);
+ policy_rc=0;
+ assert(begin(7,1,1,1)==0 && fill(7)==0 && g_open);
+ tosya_netlink_clear_rules();
+ same(4,0,0);
+ /* Clearing an already-empty ruleset is a no-op that still discards open staging. */
+ assert(begin(7,1,0,0)==0 && g_open);
+ tosya_netlink_clear_rules();
+ same(4,0,0);
  assert(!g_apply_lock && allocations==frees);
  puts("PASS v11 production stream handlers, fault rollback, counts, timeout, ownership, ABI, APK");
 }
