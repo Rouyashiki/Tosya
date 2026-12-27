@@ -92,7 +92,7 @@ static int layout_caller_groups(struct layout *l, const struct apply_pair *p,
 	u32 i, m = 0, ncallers = 0, ngroups = 0, nt_used = 0;
 	int rc = -ENOMEM;
 
-	l->cid = kmalloc_array(POLICY_APP_ID_SPAN, sizeof(*l->cid), GFP_KERNEL);
+	l->cid = kvcalloc(POLICY_APP_ID_SPAN, sizeof(*l->cid), GFP_KERNEL);
 	if (!l->cid)
 		return -ENOMEM;
 	for (i = 0; i < POLICY_APP_ID_SPAN; i++)
@@ -277,8 +277,8 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 			;
 	}
 	if (g_used == NULL)
-		g_used = kcalloc((size_t)POLICY_MAX_LINES * POLICY_WAY,
-				 sizeof(*g_used), GFP_KERNEL);
+		g_used = kvcalloc((size_t)POLICY_MAX_LINES * POLICY_WAY,
+				  sizeof(*g_used), GFP_KERNEL);
 	if (g_used == NULL)
 		return -ENOMEM;
 	used = g_used;
@@ -295,8 +295,8 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 	}
 
 	if (l->nmask_words == 1u) {
-		tgt64 = kcalloc((size_t)nlines * POLICY_WAY, sizeof(*tgt64),
-				GFP_KERNEL);
+		tgt64 = kvcalloc((size_t)nlines * POLICY_WAY, sizeof(*tgt64),
+				 GFP_KERNEL);
 		if (!tgt64)
 			goto fail;
 		for (i = 0; i < n; i++) {
@@ -355,18 +355,18 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 		return 0;
 	}
 
-	tgt = kcalloc((size_t)nlines * POLICY_WAY, sizeof(*tgt), GFP_KERNEL);
+	tgt = kvcalloc((size_t)nlines * POLICY_WAY, sizeof(*tgt), GFP_KERNEL);
 	hsize = 16;
 	while (hsize < (u32)n * 2u && hsize < (1u << 17))
 		hsize <<= 1;
-	masks = kcalloc(((size_t)n + 1u) * l->nmask_words, sizeof(*masks),
-			GFP_KERNEL);
+	masks = kvcalloc(((size_t)n + 1u) * l->nmask_words, sizeof(*masks),
+			 GFP_KERNEL);
 	if (g_scratch == NULL)
-		g_scratch = kcalloc(POLICY_MAX_CALLERS / 64 + 1u,
-				    sizeof(*g_scratch), GFP_KERNEL);
+		g_scratch = kvcalloc(POLICY_MAX_CALLERS / 64 + 1u,
+				     sizeof(*g_scratch), GFP_KERNEL);
 	if (g_mhash == NULL || g_mhash_size < hsize) {
-		kfree(g_mhash);
-		g_mhash = kmalloc_array(hsize, sizeof(*g_mhash), GFP_KERNEL);
+		kvfree(g_mhash);
+		g_mhash = kvcalloc(hsize, sizeof(*g_mhash), GFP_KERNEL);
 		g_mhash_size = g_mhash ? hsize : 0;
 	}
 	scratch = g_scratch;
@@ -446,9 +446,9 @@ static int layout_targets(struct layout *l, struct apply_pair *p, u32 n)
 	return 0;
 
 fail:
-	kfree(tgt64);
-	kfree(masks);
-	kfree(tgt);
+	kvfree(tgt64);
+	kvfree(masks);
+	kvfree(tgt);
 	return rc;
 }
 
@@ -539,10 +539,10 @@ int policy_prepare(const u32 *pairs, u32 npairs, struct policy **out)
 	*out = np;
 	np = NULL;
 out:
-	kfree(l.tgt64);
-	kfree(l.masks);
-	kfree(l.tgt);
-	kfree(l.cid);
+	kvfree(l.tgt64);
+	kvfree(l.masks);
+	kvfree(l.tgt);
+	kvfree(l.cid);
 	kvfree(tmp);
 	policy_abort(np);
 	return rc;
@@ -560,9 +560,9 @@ int policy_apply(const u32 *pairs, u32 npairs)
 
 void policy_build_free(void)
 {
-	kfree(g_mhash);
-	kfree(g_scratch);
-	kfree(g_used);
+	kvfree(g_mhash);
+	kvfree(g_scratch);
+	kvfree(g_used);
 	g_mhash = NULL;
 	g_scratch = NULL;
 	g_used = NULL;

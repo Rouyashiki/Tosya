@@ -60,10 +60,10 @@ void policy_abort(struct policy *p)
 {
 	if (!p || p == &g_policy_empty)
 		return;
-	kfree(p->tgt64);
-	kfree(p->tgt);
-	kfree(p->mask_pool);
-	kfree(p->cid);
+	kvfree(p->tgt64);
+	kvfree(p->tgt);
+	kvfree(p->mask_pool);
+	kvfree(p->cid);
 	kfree(p);
 }
 

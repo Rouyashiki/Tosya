@@ -3,9 +3,20 @@
  * scale.
  */
 #include "policy.c"
+#include <stdlib.h>
+#include <stdio.h>
+
+/*
+ * Simulate a fragmented page allocator: direct high-order allocations fail,
+ * while kv* helpers stay available through their vmalloc fallback.
+ */
+#define kcalloc(n, sz, flags) \
+	((n) && (sz) > (64u * 1024u) / (n) ? NULL : calloc((n), (sz)))
+#define kmalloc_array(n, sz, flags) \
+	((n) && (sz) > (64u * 1024u) / (n) ? NULL : calloc((n), (sz)))
+
 #include "policy_build.c"
 #include "tag.c" /* the tag record moved out of policy.c; this test covers both */
-#include <stdio.h>
 
 // the host never logs anything, but the key has to exist for the linker
 struct static_key_false tosya_debug_key;
