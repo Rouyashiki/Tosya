@@ -292,6 +292,224 @@ bool tosya_text_spans_contain(const struct tosya_text_span *spans,
 	return false;
 }
 
+static inline bool probe_hit(int rc)
+{
+	return rc == 1;
+}
+
+static inline bool probe_err(int rc)
+{
+	return rc < 0 && rc != -ENOENT;
+}
+
+static bool evict_direct_probes_err(const struct tosya_evict_probes *p)
+{
+	return probe_err(p->iput_bl_evict) ||
+	       probe_err(p->iput_final_bl_evict) ||
+	       probe_err(p->dispose_bl_evict) ||
+	       probe_err(p->evict_inodes_bl_evict) ||
+	       probe_err(p->prune_bl_evict) ||
+	       probe_err(p->invalidate_bl_evict) ||
+	       probe_err(p->iput_br_iput_final) ||
+	       probe_err(p->evict_inodes_br_dispose) ||
+	       probe_err(p->prune_br_dispose) ||
+	       probe_err(p->invalidate_br_dispose) ||
+	       probe_err(p->iput_bl_wb) || probe_err(p->iput_final_bl_wb) ||
+	       probe_err(p->dispose_bl_wb) ||
+	       probe_err(p->evict_inodes_bl_wb) || probe_err(p->prune_bl_wb) ||
+	       probe_err(p->invalidate_bl_wb);
+}
+
+static bool evict_wb_probes_err(const struct tosya_evict_probes *p)
+{
+	return probe_err(p->evict_bl_wb) || probe_err(p->iput_bl_wb) ||
+	       probe_err(p->iput_final_bl_wb) || probe_err(p->dispose_bl_wb) ||
+	       probe_err(p->evict_inodes_bl_wb) || probe_err(p->prune_bl_wb) ||
+	       probe_err(p->invalidate_bl_wb) ||
+	       probe_err(p->iput_br_iput_final) ||
+	       probe_err(p->evict_inodes_br_dispose) ||
+	       probe_err(p->prune_br_dispose) ||
+	       probe_err(p->invalidate_br_dispose) ||
+	       probe_err(p->iput_br_evict) ||
+	       probe_err(p->iput_final_br_evict) ||
+	       probe_err(p->dispose_br_evict) ||
+	       probe_err(p->evict_inodes_br_evict) ||
+	       probe_err(p->prune_br_evict) ||
+	       probe_err(p->invalidate_br_evict);
+}
+
+static bool evict_direct_covered(const struct tosya_evict_probes *p)
+{
+	const bool dispose_ok = probe_hit(p->dispose_bl_evict);
+	const bool iput_final_ok = probe_hit(p->iput_final_bl_evict);
+
+	if (!p->evict_present ||
+	    (p->invalidate_range_rc != 0 && p->invalidate_range_rc != -ENOENT))
+		return false;
+	if (evict_direct_probes_err(p))
+		return false;
+
+	/*
+	 * Outside evict() itself, no fs/inode.c caller invokes
+	 * inode_wait_for_writeback() directly. Any direct BL to it in an outer
+	 * eviction function proves at least one evict() call site was inlined,
+	 * making direct BL evict coverage incomplete even if cold BL evict
+	 * sites remain in the same function.
+	 */
+	if (probe_hit(p->iput_bl_wb) || probe_hit(p->iput_final_bl_wb) ||
+	    probe_hit(p->dispose_bl_wb) || probe_hit(p->evict_inodes_bl_wb) ||
+	    probe_hit(p->prune_bl_wb) || probe_hit(p->invalidate_bl_wb))
+		return false;
+
+	/*
+	 * Multi-site callers such as evict_inodes() can inline one helper site
+	 * while still branching to dispose_list()/iput_final() at another; if
+	 * any root still branches to a helper, that helper must also be covered.
+	 */
+	if (probe_hit(p->iput_br_iput_final) && !iput_final_ok)
+		return false;
+	if ((probe_hit(p->evict_inodes_br_dispose) ||
+	     probe_hit(p->prune_br_dispose) ||
+	     probe_hit(p->invalidate_br_dispose)) &&
+	    !dispose_ok)
+		return false;
+
+	if (!(probe_hit(p->iput_bl_evict) ||
+	      (iput_final_ok && probe_hit(p->iput_br_iput_final))))
+		return false;
+	if (!(probe_hit(p->evict_inodes_bl_evict) ||
+	      (dispose_ok && probe_hit(p->evict_inodes_br_dispose))))
+		return false;
+	if (!(probe_hit(p->prune_bl_evict) ||
+	      (dispose_ok && probe_hit(p->prune_br_dispose))))
+		return false;
+
+	return p->invalidate_range_rc == -ENOENT ||
+	       probe_hit(p->invalidate_bl_evict) ||
+	       (dispose_ok && probe_hit(p->invalidate_br_dispose));
+}
+
+static bool evict_wb_covered(const struct tosya_evict_probes *p)
+{
+	bool any_evict_ref, evict_ok, iput_final_ok, dispose_ok;
+
+	if (!p->wb_wait_present ||
+	    (p->invalidate_range_rc != 0 && p->invalidate_range_rc != -ENOENT))
+		return false;
+	if (evict_wb_probes_err(p))
+		return false;
+
+	evict_ok = p->evict_present && probe_hit(p->evict_bl_wb);
+	any_evict_ref = probe_hit(p->iput_br_evict) ||
+			probe_hit(p->iput_final_br_evict) ||
+			probe_hit(p->dispose_br_evict) ||
+			probe_hit(p->evict_inodes_br_evict) ||
+			probe_hit(p->prune_br_evict) ||
+			probe_hit(p->invalidate_br_evict);
+	/*
+	 * Mixed partial inlining inside a multi-site caller (such as
+	 * evict_inodes) can leave one site inlined to BL
+	 * inode_wait_for_writeback and another branching to evict(); require
+	 * evict() itself to reach BL inode_wait_for_writeback whenever any
+	 * caller still branches to evict().
+	 */
+	if (any_evict_ref && !evict_ok)
+		return false;
+
+	iput_final_ok = probe_hit(p->iput_final_bl_wb) ||
+			(evict_ok && probe_hit(p->iput_final_br_evict));
+	dispose_ok = probe_hit(p->dispose_bl_wb) ||
+		     (evict_ok && probe_hit(p->dispose_br_evict));
+
+	if (probe_hit(p->iput_br_iput_final) && !iput_final_ok)
+		return false;
+	if ((probe_hit(p->evict_inodes_br_dispose) ||
+	     probe_hit(p->prune_br_dispose) ||
+	     probe_hit(p->invalidate_br_dispose)) &&
+	    !dispose_ok)
+		return false;
+
+	if (!(probe_hit(p->iput_bl_wb) ||
+	      (iput_final_ok && probe_hit(p->iput_br_iput_final)) ||
+	      (evict_ok && probe_hit(p->iput_br_evict))))
+		return false;
+	if (!(probe_hit(p->evict_inodes_bl_wb) ||
+	      (dispose_ok && probe_hit(p->evict_inodes_br_dispose)) ||
+	      (evict_ok && probe_hit(p->evict_inodes_br_evict))))
+		return false;
+	if (!(probe_hit(p->prune_bl_wb) ||
+	      (dispose_ok && probe_hit(p->prune_br_dispose)) ||
+	      (evict_ok && probe_hit(p->prune_br_evict))))
+		return false;
+
+	return p->invalidate_range_rc == -ENOENT ||
+	       probe_hit(p->invalidate_bl_wb) ||
+	       (dispose_ok && probe_hit(p->invalidate_br_dispose)) ||
+	       (evict_ok && probe_hit(p->invalidate_br_evict));
+}
+
+enum tosya_evict_plan tosya_plan_evict(const struct tosya_evict_probes *p)
+{
+	if (!p)
+		return TOSYA_EVICT_PLAN_NONE;
+	if (evict_direct_covered(p))
+		return TOSYA_EVICT_PLAN_DIRECT;
+	if (p->tracepoint_ok)
+		return TOSYA_EVICT_PLAN_TRACEPOINT;
+	if (evict_wb_covered(p))
+		return TOSYA_EVICT_PLAN_WRITEBACK_WAIT;
+	return TOSYA_EVICT_PLAN_NONE;
+}
+
+enum tosya_dlookup_plan tosya_plan_dlookup(const struct tosya_dlookup_probes *p)
+{
+	bool need_raw;
+
+	if (!p)
+		return TOSYA_DLOOKUP_PLAN_NONE;
+	if (probe_err(p->d_probe) || probe_err(p->direct_raw_bl))
+		return TOSYA_DLOOKUP_PLAN_NONE;
+	if (!p->lookup_fast_usable && probe_err(p->ref_raw_bl))
+		return TOSYA_DLOOKUP_PLAN_NONE;
+
+	/*
+	 * Direct fast-walk via __d_lookup_rcu (lookup_fast inlined, DIR_COMPAT
+	 * inactive) relies on BL __d_lookup to cover the inlined REF-walk arm
+	 * of lookup_fast(). Fail closed if those REF-walk calls were also
+	 * inlined away.
+	 */
+	if (!p->lookup_fast_usable && p->fast_hook_active &&
+	    !probe_hit(p->ref_raw_bl))
+		return TOSYA_DLOOKUP_PLAN_NONE;
+
+	if (p->d_probe == 0 || p->d_probe == -ENOENT)
+		return p->raw_present ? TOSYA_DLOOKUP_PLAN_RAW_ONLY :
+					TOSYA_DLOOKUP_PLAN_NONE;
+	if (!probe_hit(p->d_probe))
+		return TOSYA_DLOOKUP_PLAN_NONE;
+
+	need_raw = !p->lookup_fast_usable || probe_hit(p->direct_raw_bl);
+	if (!need_raw)
+		return TOSYA_DLOOKUP_PLAN_D_LOOKUP;
+	if (!p->raw_present)
+		return TOSYA_DLOOKUP_PLAN_NONE;
+	if (probe_hit(p->self_bl))
+		return TOSYA_DLOOKUP_PLAN_RAW_ONLY;
+	if (p->self_bl != 0)
+		return TOSYA_DLOOKUP_PLAN_NONE;
+
+	/*
+	 * d_lookup() has no BL to __d_lookup (inlined or tail-branched), so
+	 * BL d_lookup and BL __d_lookup call sites never nest at runtime.
+	 * When fast-walk is absent and no direct d_lookup caller inlined
+	 * __d_lookup, keep single d_lookup so DIR_COMPAT can own REF-walk
+	 * __d_lookup via HOOK_REF_LOOKUP.
+	 */
+	if (!p->fast_hook_active && !probe_hit(p->direct_raw_bl))
+		return TOSYA_DLOOKUP_PLAN_D_LOOKUP;
+	return TOSYA_DLOOKUP_PLAN_SPLIT;
+}
+
 #ifdef __KERNEL__
 
 #define TOSYA_CALLSITE_MAX_SITES 4096u

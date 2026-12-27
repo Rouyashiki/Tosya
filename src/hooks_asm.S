@@ -219,31 +219,33 @@ SYM_FUNC_START(tosya_d_lookup_rcu_asm)
 SYM_FUNC_END(tosya_d_lookup_rcu_asm)
 
 /*
- * tosya_d_lookup_asm(const struct dentry *parent, const struct qstr *name)
- * Intercepts lookup_open / lookup_dcache -> d_lookup calls on protected parents
+ * tosya_d_lookup_asm / tosya_d_lookup_raw_asm(const struct dentry *parent,
+ *                                             const struct qstr *name)
+ * Intercepts d_lookup and (when split) __d_lookup calls on protected parents
  * using the same zero-stack identity and root exemption gate.
  */
+.macro TOSYA_D_LOOKUP_STUB sym, slow_fn, use_fast_slot, orig_sym
 	.balign 16
-SYM_FUNC_START(tosya_d_lookup_asm)
+SYM_FUNC_START(\sym)
 	bti	c
-	cbz	x0, .Ldl_orig
+	cbz	x0, .Ldl_orig_\@
 	get_current_task x13
 	ldr	x14, [x13]
 	ubfx	x9, x14, #40, #14
-	cbz	x9, .Ldl_check_pending
+	cbz	x9, .Ldl_check_pending_\@
 	sub	w10, w9, #1
 	mov	w11, #TOSYA_APP_SPAN
 	cmp	w10, w11
-	b.hs	.Ldl_orig
+	b.hs	.Ldl_orig_\@
 	adrp	x11, g_dir_callers
 	add	x11, x11, :lo12:g_dir_callers
 	lsr	x12, x10, #6
 	ldr	x11, [x11, x12, lsl #3]
 	lsr	x11, x11, x10
-	tbz	x11, #0, .Ldl_orig
-.Ldl_check_parent:
+	tbz	x11, #0, .Ldl_orig_\@
+.Ldl_check_parent_\@:
 	ldr	x12, [x0, #OFF_DENTRY_INODE]	// dir = parent->d_inode
-	cbz	x12, .Ldl_orig
+	cbz	x12, .Ldl_orig_\@
 	ldr	x14, [x12, #OFF_INODE_IOP]	// iop = dir->i_op
 	adrp	x9, g_dir_pool
 	add	x9, x9, :lo12:g_dir_pool
@@ -252,28 +254,37 @@ SYM_FUNC_START(tosya_d_lookup_asm)
 	add	x15, x15, :lo12:tosya_fast
 	ldr	x16, [x15, #OFF_FAST_DIR_POOL_BYTES]
 	cmp	x14, x16
-	b.hs	.Ldl_orig
+	b.hs	.Ldl_orig_\@
 	ldr	x12, [x13, #OFF_TASK_CRED]
-	cbz	x12, .Ldl_orig
+	cbz	x12, .Ldl_orig_\@
 	ldr	w12, [x12, #OFF_CRED_FSUID]
-	cbz	w12, .Ldl_orig
+	cbz	w12, .Ldl_orig_\@
 	add	x2, x14, x9			// g = (struct dir_guard *)iop
 	mov	w3, w10				// app
-	b	tosya_d_lookup_slow
-.Ldl_check_pending:
-	tbz	x14, #55, .Ldl_orig
+	b	\slow_fn
+.Ldl_check_pending_\@:
+	tbz	x14, #55, .Ldl_orig_\@
 	adrp	x15, tosya_fast
 	add	x15, x15, :lo12:tosya_fast
 	ldr	w11, [x15, #OFF_FAST_DIR_HAS_WILD]
-	cbz	w11, .Ldl_orig
+	cbz	w11, .Ldl_orig_\@
 	mov	w10, #TOSYA_APP_SPAN
-	b	.Ldl_check_parent
-.Ldl_orig:
+	b	.Ldl_check_parent_\@
+.Ldl_orig_\@:
+.if \use_fast_slot
 	adrp	x16, tosya_fast
 	add	x16, x16, :lo12:tosya_fast
 	ldr	x16, [x16, #OFF_ORIG(HOOK_D_LOOKUP)]
+.else
+	adrp	x16, \orig_sym
+	ldr	x16, [x16, :lo12:\orig_sym]
+.endif
 	br	x16
-SYM_FUNC_END(tosya_d_lookup_asm)
+SYM_FUNC_END(\sym)
+.endm
+
+TOSYA_D_LOOKUP_STUB tosya_d_lookup_asm, tosya_d_lookup_slow, 1, 0
+TOSYA_D_LOOKUP_STUB tosya_d_lookup_raw_asm, tosya_d_lookup_raw_slow, 0, tosya_orig_d_lookup_raw
 
 /*
  * tosya_d_alloc_parallel_asm(struct dentry *parent, const struct qstr *name,

@@ -48,6 +48,7 @@ enum {
 	HOOK_EVICT,
 	HOOK_D_ALLOC_PARALLEL,
 	HOOK_SECURITY_RENAME,
+	HOOK_D_LOOKUP_RAW,
 	HOOK_REF_LOOKUP,
 	HOOK_SPLICE_ALIAS,
 	HOOK_SHUTDOWN_SUPER,
@@ -63,6 +64,8 @@ extern struct dentry *tosya_d_lookup_rcu_asm(const struct dentry *parent,
 					     unsigned int *seqp);
 extern struct dentry *tosya_d_lookup_asm(const struct dentry *parent,
 					 const struct qstr *name);
+extern struct dentry *tosya_d_lookup_raw_asm(const struct dentry *parent,
+					     const struct qstr *name);
 extern struct dentry *tosya_d_alloc_parallel_asm(struct dentry *parent,
 						 const struct qstr *name,
 						 wait_queue_head_t *wq);
@@ -86,6 +89,9 @@ struct dentry *tosya_d_lookup_rcu_slow(const struct dentry *parent,
 struct dentry *tosya_d_lookup_slow(const struct dentry *parent,
 				   const struct qstr *name, struct dir_guard *g,
 				   u32 app);
+struct dentry *tosya_d_lookup_raw_slow(const struct dentry *parent,
+				       const struct qstr *name,
+				       struct dir_guard *g, u32 app);
 static struct dentry *tosya_ref_lookup(const struct dentry *parent,
 				       const struct qstr *name);
 static struct dentry *tosya_splice_alias(struct inode *inode,
@@ -134,6 +140,7 @@ static const char *const g_kernfs_evict_callers[] = {
 struct tosya_fast tosya_fast __aligned(64);
 unsigned long tosya_orig_d_alloc_parallel __aligned(8);
 unsigned long tosya_orig_security_rename __aligned(8);
+unsigned long tosya_orig_d_lookup_raw __aligned(8);
 
 struct tosya_callsite_hook tosya_hooks_table[HOOK_COUNT] = {
 	[HOOK_FIND_USER] = {
@@ -168,6 +175,9 @@ struct tosya_callsite_hook tosya_hooks_table[HOOK_COUNT] = {
 	[HOOK_SECURITY_RENAME] = {
 		.name = "security_inode_rename",
 		.hook = (unsigned long)tosya_security_rename_asm,
+	},
+	[HOOK_D_LOOKUP_RAW] = {
+		.name = "__d_lookup",
 	},
 	[HOOK_REF_LOOKUP] = {
 		.name = "__d_lookup",
@@ -386,6 +396,15 @@ tosya_d_lookup_slow(const struct dentry *parent, const struct qstr *name,
 }
 
 noinline __used struct dentry *__nocfi
+tosya_d_lookup_raw_slow(const struct dentry *parent, const struct qstr *name,
+			struct dir_guard *g, u32 app)
+{
+	return tosya_dir_d_lookup(
+		parent, name, g, app,
+		(d_lookup_fn)tosya_hooks_table[HOOK_D_LOOKUP_RAW].orig);
+}
+
+noinline __used struct dentry *__nocfi
 tosya_d_alloc_parallel_slow(struct dentry *parent, const struct qstr *name,
 			    wait_queue_head_t *wq, struct dir_guard *g, u32 app)
 {
@@ -586,8 +605,16 @@ noinline __used void __nocfi tosya_unlock_inode_slow(struct inode *inode)
 
 noinline __used void __nocfi tosya_evict_slow(struct inode *inode)
 {
-	tosya_dir_evict_inode(inode);
-	tosya_apk_shadow_reclaim(inode);
+	/*
+	 * Gate on I_FREEING so non-eviction callers (e.g. WB_SYNC_ALL
+	 * writeback_single_inode -> inode_wait_for_writeback on >= 6.12) never
+	 * retire live directory guards or APK shadows.
+	 */
+	if (likely(inode != NULL &&
+		   (READ_ONCE(inode->i_state) & I_FREEING) != 0)) {
+		tosya_dir_evict_inode(inode);
+		tosya_apk_shadow_reclaim(inode);
+	}
 	((inode_fn)tosya_hooks_table[HOOK_EVICT].orig)(inode);
 }
 
@@ -651,10 +678,13 @@ static noinline int __nocfi tosya_call_tp_probe(unsigned long fn_addr,
 
 static const char *const g_d_lookup_probes[] = {
 	"lookup_one_qstr_excl",
+	"lookup_one_len",
+	"lookup_one_unlocked",
 	"__lookup_hash",
 	"lookup_open",
 	"path_openat",
 	"lookup_dcache",
+	"try_lookup_noperm",
 	"filename_create",
 	"do_rmdir",
 	"do_unlinkat",
@@ -663,8 +693,9 @@ static const char *const g_d_lookup_probes[] = {
 };
 
 static const char *const g_d_lookup_direct_callers[] = {
-	"lookup_one_qstr_excl", "__lookup_hash",   "lookup_open",
-	"lookup_dcache",	"filename_create", "do_rmdir",
+	"lookup_one_qstr_excl", "lookup_one_len",  "lookup_one_unlocked",
+	"__lookup_hash",	"lookup_open",	   "lookup_dcache",
+	"try_lookup_noperm",	"filename_create", "do_rmdir",
 	"do_unlinkat",		"do_renameat2",	   NULL,
 };
 
@@ -687,13 +718,12 @@ static const char *const g_d_lookup_self[] = {
 };
 
 static const char *const g_lookup_fast_callers[] = {
-	"walk_component",    "path_lookupat",  "path_openat",
-	"open_last_lookups", "link_path_walk", NULL,
-};
-
-static const char *const g_evict_iput_probes[] = {
-	"iput",
-	"iput_final",
+	"walk_component",
+	"path_lookupat",
+	"path_openat",
+	"open_last_lookups",
+	"lookup_fast_for_open",
+	"link_path_walk",
 	NULL,
 };
 
@@ -722,37 +752,76 @@ static bool tosya_select_lookup_fast(void)
 	return lookup_fast_usable;
 }
 
-static void tosya_select_d_lookup(bool lookup_fast_usable)
+static void tosya_select_d_lookup(bool lookup_fast_usable, bool *need_raw_out)
 {
-	int d_probe;
+	const bool fast_active = tosya_hooks_table[HOOK_LOOKUP_FAST].hook !=
+				 0ul;
+	const bool raw_present = tosya_lookup_raw("__d_lookup") != 0ul;
+	struct tosya_dlookup_probes p = {
+		.lookup_fast_usable = lookup_fast_usable,
+		.fast_hook_active = fast_active,
+		.raw_present = raw_present,
+		.d_probe = tosya_has_bl_to("d_lookup", g_d_lookup_probes),
+		.self_bl = raw_present ? tosya_has_bl_to("__d_lookup",
+							 g_d_lookup_self) :
+					 -ENOENT,
+		.direct_raw_bl =
+			raw_present ?
+				tosya_has_bl_to("__d_lookup",
+						g_d_lookup_direct_callers) :
+				-ENOENT,
+		.ref_raw_bl = (!lookup_fast_usable && raw_present) ?
+				      tosya_has_bl_to("__d_lookup",
+						      g_lookup_fast_callers) :
+				      0,
+	};
 
-	d_probe = tosya_has_bl_to("d_lookup", g_d_lookup_probes);
-	if (tosya_lookup_raw("__d_lookup") != 0ul &&
-	    ((d_probe == 0 || d_probe == -ENOENT) ||
-	     ((!lookup_fast_usable ||
-	       tosya_has_bl_to("__d_lookup", g_d_lookup_direct_callers) > 0) &&
-	      tosya_has_bl_to("__d_lookup", g_d_lookup_self) > 0))) {
+	*need_raw_out = false;
+	switch (tosya_plan_dlookup(&p)) {
+	case TOSYA_DLOOKUP_PLAN_D_LOOKUP:
+		break;
+	case TOSYA_DLOOKUP_PLAN_RAW_ONLY:
 		tosya_hooks_table[HOOK_D_LOOKUP].name = "__d_lookup";
 		pr_info("tosya: using __d_lookup callsite hook\n");
-	} else if (d_probe < 0) {
-		pr_warn("tosya: d_lookup caller inspection unavailable (%d)\n",
-			d_probe);
-		tosya_hooks_table[HOOK_D_LOOKUP].hook = 0;
+		break;
+	case TOSYA_DLOOKUP_PLAN_SPLIT:
+		tosya_hooks_table[HOOK_D_LOOKUP_RAW].hook =
+			(unsigned long)tosya_d_lookup_raw_asm;
+		*need_raw_out = true;
+		pr_info("tosya: using split d_lookup + __d_lookup callsite hooks\n");
+		break;
+	case TOSYA_DLOOKUP_PLAN_NONE:
+	default:
+		pr_warn("tosya: d_lookup coverage unavailable (d=%d, self=%d, direct=%d, ref=%d)\n",
+			p.d_probe, p.self_bl, p.direct_raw_bl, p.ref_raw_bl);
+		tosya_hooks_table[HOOK_D_LOOKUP].hook = 0ul;
+		break;
 	}
+}
+
+static int tosya_single_bl(const char *callee, const char *caller)
+{
+	const char *const callers[] = { caller, NULL };
+
+	return tosya_has_bl_to(callee, callers);
+}
+
+static int tosya_single_branch(const char *callee, const char *caller)
+{
+	const char *const callers[] = { caller, NULL };
+
+	return tosya_has_branch_to(callee, callers);
 }
 
 /* Every REF entry must be reachable; a symbol alone does not prove coverage. */
 static bool tosya_caller_has_bl(const char *callee, const char *caller)
 {
-	const char *const callers[] = { caller, NULL };
-
-	return tosya_has_bl_to(callee, callers) == 1;
+	return tosya_single_bl(callee, caller) == 1;
 }
 
 static bool tosya_probe_dir_path(const char *callee, const char *caller)
 {
-	const char *const callers[] = { caller, NULL };
-	int rc = tosya_has_bl_to(callee, callers);
+	int rc = tosya_single_bl(callee, caller);
 
 	if (rc == 1)
 		return true;
@@ -761,7 +830,7 @@ static bool tosya_probe_dir_path(const char *callee, const char *caller)
 	return false;
 }
 
-static bool tosya_prepare_dir_compat(void)
+static bool tosya_prepare_dir_compat(bool evict_tp_ok)
 {
 	bool covered = true;
 	size_t i;
@@ -769,6 +838,7 @@ static bool tosya_prepare_dir_compat(void)
 	/* Prefer direct fast-walk coverage; the VFS backend supplements d_lookup. */
 	if (!tosya_dir_compat_allowed() ||
 	    tosya_hooks_table[HOOK_LOOKUP_FAST].hook != 0ul ||
+	    tosya_hooks_table[HOOK_D_LOOKUP].hook == 0ul ||
 	    strcmp(tosya_hooks_table[HOOK_D_LOOKUP].name, "d_lookup") != 0)
 		return false;
 
@@ -783,26 +853,32 @@ static bool tosya_prepare_dir_compat(void)
 	if (!covered)
 		return false;
 
-	tosya_hooks_table[HOOK_REF_LOOKUP].hook =
-		(unsigned long)tosya_ref_lookup;
+	if (tosya_hooks_table[HOOK_D_LOOKUP_RAW].hook == 0ul)
+		tosya_hooks_table[HOOK_REF_LOOKUP].hook =
+			(unsigned long)tosya_ref_lookup;
 	tosya_hooks_table[HOOK_SPLICE_ALIAS].hook =
 		(unsigned long)tosya_splice_alias;
 	if (tosya_caller_has_bl("generic_shutdown_super", "kill_anon_super") &&
 	    tosya_caller_has_bl("generic_shutdown_super", "kill_block_super"))
 		tosya_hooks_table[HOOK_SHUTDOWN_SUPER].hook =
 			(unsigned long)tosya_shutdown_super;
-	if (tosya_hooks_table[HOOK_EVICT].hook == 0ul &&
+	if (!evict_tp_ok && tosya_hooks_table[HOOK_EVICT].hook == 0ul &&
 	    tosya_caller_has_bl("clear_inode", "kernfs_evict_inode"))
 		tosya_hooks_table[HOOK_KERNFS_EVICT].hook =
 			(unsigned long)tosya_kernfs_clear_inode;
 	return true;
 }
 
-static bool tosya_dir_compat_hooks_ready(void)
+static bool tosya_dir_compat_hooks_ready(bool need_raw_d_lookup)
 {
-	return tosya_hooks_table[HOOK_REF_LOOKUP].patched >=
-		       ARRAY_SIZE(g_ref_lookup_callers) - 1u &&
-	       tosya_hooks_table[HOOK_SPLICE_ALIAS].patched > 0u &&
+	const unsigned int ref_req = ARRAY_SIZE(g_ref_lookup_callers) - 1u;
+	const bool ref_ok =
+		need_raw_d_lookup ?
+			tosya_hooks_table[HOOK_D_LOOKUP_RAW].patched >=
+				ref_req :
+			tosya_hooks_table[HOOK_REF_LOOKUP].patched >= ref_req;
+
+	return ref_ok && tosya_hooks_table[HOOK_SPLICE_ALIAS].patched > 0u &&
 	       tosya_hooks_table[HOOK_D_LOOKUP].patched > 0u &&
 	       tosya_hooks_table[HOOK_D_ALLOC_PARALLEL].patched > 0u &&
 	       tosya_hooks_table[HOOK_SECURITY_RENAME].patched > 0u &&
@@ -888,20 +964,6 @@ static void tosya_select_security_rename(void)
 	tosya_hooks_table[HOOK_SECURITY_RENAME].hook = 0ul;
 }
 
-static void tosya_select_evict(void)
-{
-	const int evict_probe = tosya_has_bl_to("evict", g_evict_iput_probes);
-
-	if (evict_probe <= 0) {
-		tosya_hooks_table[HOOK_EVICT].hook = 0ul;
-		if (evict_probe == 0)
-			pr_info("tosya: no direct evict call in iput; trying android_vh_evict\n");
-		else
-			pr_warn("tosya: evict caller inspection unavailable (%d); trying android_vh_evict\n",
-				evict_probe);
-	}
-}
-
 /* Assembly fast paths can run as soon as the callsite batch is published. */
 static void tosya_prepare_originals(void)
 {
@@ -920,6 +982,8 @@ static void tosya_prepare_originals(void)
 			tosya_orig_d_alloc_parallel = sym;
 		else if (i == HOOK_SECURITY_RENAME)
 			tosya_orig_security_rename = sym;
+		else if (i == HOOK_D_LOOKUP_RAW)
+			tosya_orig_d_lookup_raw = sym;
 		if (sym == 0ul)
 			tosya_hooks_table[i].hook = 0ul;
 	}
@@ -979,120 +1043,10 @@ static bool tosya_install_put_super_tracepoint(void)
 	return false;
 }
 
-int hooks_install(void)
-{
-	bool lookup_fast_usable;
-	bool evict_ok;
-	bool compat_selected;
-	int installed;
-
-	BUILD_BUG_ON(offsetof(struct task_struct, thread_info) != 0);
-	BUILD_BUG_ON(offsetof(struct thread_info, flags) != 0);
-	BUILD_BUG_ON(sizeof(dev_t) != 4);
-	BUILD_BUG_ON(sizeof(kuid_t) != 4);
-	BUILD_BUG_ON(sizeof(struct tosya_fast) != 64);
-	BUILD_BUG_ON(TOSYA_APP_MIN != 10000u || TOSYA_APP_SPAN != 10000u);
-	BUILD_BUG_ON(TOSYA_SHADOW_DEV_MAX != 4u);
-
-	installed = tosya_patch_init();
-	if (installed < 0) {
-		tosya_status_note(installed);
-		return 0;
-	}
-
-	tosya_dir_resolve_syms();
-
-	tosya_select_commit_creds();
-	lookup_fast_usable = tosya_select_lookup_fast();
-	tosya_select_d_lookup(lookup_fast_usable);
-	tosya_select_security_rename();
-	tosya_select_evict();
-	compat_selected = tosya_prepare_dir_compat();
-	tosya_prepare_originals();
-
-	installed = tosya_callsite_install_all(tosya_hooks_table,
-					       ARRAY_SIZE(tosya_hooks_table));
-	if (installed < 0) {
-		tosya_status_note(installed);
-		return 0;
-	}
-
-	if (tosya_hooks_table[HOOK_FIND_USER].patched > 0) {
-		tosya_status_add_flags(KAUX_F_FIND_USER);
-	} else {
-		tosya_status_note(-ENODEV);
-		pr_err("tosya: find_user callsite hook did not install\n");
-	}
-
-	if (tosya_hooks_table[HOOK_COMMIT_CREDS].patched > 0) {
-		tosya_status_add_flags(KAUX_F_COMMIT_CREDS);
-	} else {
-		tosya_status_note(-ENODEV);
-		pr_err("tosya: commit_creds callsite hook did not install\n");
-	}
-
-	if (tosya_hooks_table[HOOK_LOOKUP_FAST].patched > 0) {
-		tosya_status_add_flags(KAUX_F_LOOKUP_FAST);
-	} else {
-		pr_warn("tosya: direct fast-walk hook unavailable\n");
-	}
-	if (tosya_hooks_table[HOOK_D_LOOKUP].patched > 0 &&
-	    tosya_hooks_table[HOOK_D_ALLOC_PARALLEL].patched > 0 &&
-	    tosya_hooks_table[HOOK_SECURITY_RENAME].patched > 0) {
-		tosya_status_add_flags(KAUX_F_D_LOOKUP);
-	} else {
-		if (tosya_hooks_table[HOOK_D_LOOKUP].patched == 0)
-			pr_warn("tosya: %s callsite hook did not install\n",
-				tosya_hooks_table[HOOK_D_LOOKUP].name);
-		if (tosya_hooks_table[HOOK_D_ALLOC_PARALLEL].patched == 0)
-			pr_warn("tosya: d_alloc_parallel callsite hook did not install\n");
-		if (tosya_hooks_table[HOOK_SECURITY_RENAME].patched == 0)
-			pr_warn("tosya: %s callsite hook did not install\n",
-				tosya_hooks_table[HOOK_SECURITY_RENAME].name);
-	}
-
-	if (tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched > 0) {
-		tosya_status_add_flags(KAUX_F_UNLOCK_INODE);
-	} else {
-		pr_warn("tosya: the inode unlock hook is not in place; names are not shadowed\n");
-	}
-	evict_ok = tosya_hooks_table[HOOK_EVICT].patched > 0;
-	if (!evict_ok && tosya_install_evict_tracepoint()) {
-		evict_ok = true;
-		installed++;
-	}
-	if (evict_ok)
-		tosya_status_add_flags(KAUX_F_EVICT);
-	if (compat_selected && tosya_dir_compat_hooks_ready()) {
-		bool put_super_ok =
-			tosya_hooks_table[HOOK_SHUTDOWN_SUPER].patched > 0u;
-		const bool kernfs_evict_ok =
-			tosya_hooks_table[HOOK_KERNFS_EVICT].patched > 0u;
-
-		if (!put_super_ok && tosya_install_put_super_tracepoint()) {
-			put_super_ok = true;
-			installed++;
-		}
-		tosya_dir_compat_enable(evict_ok, put_super_ok,
-					kernfs_evict_ok);
-	}
-	tosya_dir_set_evict_ready(evict_ok || tosya_dir_compat_ready());
-	if (!tosya_dir_evict_ready())
-		pr_warn("tosya: inode reclaim unavailable; directory guards disabled\n");
-
-	if (tosya_hooks_table[HOOK_FIND_USER].patched == 0 &&
-	    tosya_hooks_table[HOOK_COMMIT_CREDS].patched == 0)
-		return 0;
-
-	tosya_tag_prime();
-	return installed;
-}
-
-void hooks_remove(void)
+static void tosya_remove_tracepoints(void)
 {
 	bool need_sync = false;
 
-	tosya_dir_set_evict_ready(false);
 	if (g_evict_tp.registered && g_evict_tp.tp != NULL) {
 		if (g_tp_unreg_addr != 0ul)
 			(void)tosya_call_tp_probe(g_tp_unreg_addr,
@@ -1121,5 +1075,227 @@ void hooks_remove(void)
 		g_put_super_tp.pinned = false;
 		module_put(THIS_MODULE);
 	}
+}
+
+/*
+ * evict_inodes() and prune_icache_sb() are single-caller non-exported helpers;
+ * fall back to their sole VFS caller if ThinLTO inlined and removed them.
+ */
+static const char *tosya_evict_root_sym(const char *primary,
+					const char *fallback)
+{
+	unsigned long addr = 0ul, size = 0ul;
+
+	if (tosya_symbol_range(primary, &addr, &size) == -ENOENT)
+		return fallback;
+	return primary;
+}
+
+static void tosya_select_evict(bool *evict_tp_ok)
+{
+	unsigned long inv_addr = 0ul, inv_size = 0ul;
+	struct tosya_evict_probes p = { 0 };
+	const char *wb = "inode_wait_for_writeback";
+	const char *evict_root =
+		tosya_evict_root_sym("evict_inodes", "generic_shutdown_super");
+	const char *prune_root =
+		tosya_evict_root_sym("prune_icache_sb", "super_cache_scan");
+	enum tosya_evict_plan plan;
+
+	*evict_tp_ok = false;
+	p.evict_present = tosya_lookup_raw("evict") != 0ul;
+	p.wb_wait_present = tosya_lookup_raw(wb) != 0ul;
+	p.invalidate_range_rc =
+		tosya_symbol_range("invalidate_inodes", &inv_addr, &inv_size);
+
+	if (p.evict_present) {
+		p.iput_bl_evict = tosya_single_bl("evict", "iput");
+		p.iput_final_bl_evict = tosya_single_bl("evict", "iput_final");
+		p.dispose_bl_evict = tosya_single_bl("evict", "dispose_list");
+		p.evict_inodes_bl_evict = tosya_single_bl("evict", evict_root);
+		p.prune_bl_evict = tosya_single_bl("evict", prune_root);
+		p.invalidate_bl_evict =
+			p.invalidate_range_rc == 0 ?
+				tosya_single_bl("evict", "invalidate_inodes") :
+				-ENOENT;
+		p.iput_br_evict = tosya_single_branch("evict", "iput");
+		p.iput_final_br_evict =
+			tosya_single_branch("evict", "iput_final");
+		p.dispose_br_evict =
+			tosya_single_branch("evict", "dispose_list");
+		p.evict_inodes_br_evict =
+			tosya_single_branch("evict", evict_root);
+		p.prune_br_evict = tosya_single_branch("evict", prune_root);
+		p.invalidate_br_evict =
+			p.invalidate_range_rc == 0 ?
+				tosya_single_branch("evict",
+						    "invalidate_inodes") :
+				-ENOENT;
+	}
+	p.iput_br_iput_final = tosya_single_branch("iput_final", "iput");
+	p.evict_inodes_br_dispose =
+		tosya_single_branch("dispose_list", evict_root);
+	p.prune_br_dispose = tosya_single_branch("dispose_list", prune_root);
+	p.invalidate_br_dispose =
+		p.invalidate_range_rc == 0 ?
+			tosya_single_branch("dispose_list",
+					    "invalidate_inodes") :
+			-ENOENT;
+
+	if (p.wb_wait_present) {
+		p.evict_bl_wb = p.evict_present ? tosya_single_bl(wb, "evict") :
+						  -ENOENT;
+		p.iput_bl_wb = tosya_single_bl(wb, "iput");
+		p.iput_final_bl_wb = tosya_single_bl(wb, "iput_final");
+		p.dispose_bl_wb = tosya_single_bl(wb, "dispose_list");
+		p.evict_inodes_bl_wb = tosya_single_bl(wb, evict_root);
+		p.prune_bl_wb = tosya_single_bl(wb, prune_root);
+		p.invalidate_bl_wb =
+			p.invalidate_range_rc == 0 ?
+				tosya_single_bl(wb, "invalidate_inodes") :
+				-ENOENT;
+	}
+
+	plan = tosya_plan_evict(&p);
+	if (plan == TOSYA_EVICT_PLAN_DIRECT)
+		return;
+
+	if (tosya_install_evict_tracepoint()) {
+		*evict_tp_ok = true;
+		tosya_hooks_table[HOOK_EVICT].hook = 0ul;
+		return;
+	}
+
+	if (plan == TOSYA_EVICT_PLAN_WRITEBACK_WAIT) {
+		tosya_hooks_table[HOOK_EVICT].name = wb;
+		pr_info("tosya: using inode_wait_for_writeback callsite hook\n");
+		return;
+	}
+
+	tosya_hooks_table[HOOK_EVICT].hook = 0ul;
+	pr_warn("tosya: general inode reclaim hook unavailable\n");
+}
+
+int hooks_install(void)
+{
+	bool lookup_fast_usable;
+	bool need_raw_d_lookup = false;
+	bool evict_tp_ok = false;
+	bool evict_ok;
+	bool compat_selected;
+	int installed;
+
+	BUILD_BUG_ON(offsetof(struct task_struct, thread_info) != 0);
+	BUILD_BUG_ON(offsetof(struct thread_info, flags) != 0);
+	BUILD_BUG_ON(sizeof(dev_t) != 4);
+	BUILD_BUG_ON(sizeof(kuid_t) != 4);
+	BUILD_BUG_ON(sizeof(struct tosya_fast) != 64);
+	BUILD_BUG_ON(TOSYA_APP_MIN != 10000u || TOSYA_APP_SPAN != 10000u);
+	BUILD_BUG_ON(TOSYA_SHADOW_DEV_MAX != 4u);
+
+	installed = tosya_patch_init();
+	if (installed < 0) {
+		tosya_status_note(installed);
+		return 0;
+	}
+
+	tosya_dir_resolve_syms();
+
+	tosya_select_commit_creds();
+	lookup_fast_usable = tosya_select_lookup_fast();
+	tosya_select_d_lookup(lookup_fast_usable, &need_raw_d_lookup);
+	tosya_select_security_rename();
+	tosya_select_evict(&evict_tp_ok);
+	compat_selected = tosya_prepare_dir_compat(evict_tp_ok);
+	tosya_prepare_originals();
+
+	installed = tosya_callsite_install_all(tosya_hooks_table,
+					       ARRAY_SIZE(tosya_hooks_table));
+	if (installed < 0) {
+		tosya_remove_tracepoints();
+		tosya_status_note(installed);
+		return 0;
+	}
+	if (evict_tp_ok)
+		installed++;
+
+	if (tosya_hooks_table[HOOK_FIND_USER].patched > 0) {
+		tosya_status_add_flags(KAUX_F_FIND_USER);
+	} else {
+		tosya_status_note(-ENODEV);
+		pr_err("tosya: find_user callsite hook did not install\n");
+	}
+
+	if (tosya_hooks_table[HOOK_COMMIT_CREDS].patched > 0) {
+		tosya_status_add_flags(KAUX_F_COMMIT_CREDS);
+	} else {
+		tosya_status_note(-ENODEV);
+		pr_err("tosya: commit_creds callsite hook did not install\n");
+	}
+
+	if (tosya_hooks_table[HOOK_LOOKUP_FAST].patched > 0) {
+		tosya_status_add_flags(KAUX_F_LOOKUP_FAST);
+	} else {
+		pr_warn("tosya: direct fast-walk hook unavailable\n");
+	}
+	if (tosya_hooks_table[HOOK_D_LOOKUP].patched > 0 &&
+	    (!need_raw_d_lookup ||
+	     tosya_hooks_table[HOOK_D_LOOKUP_RAW].patched > 0) &&
+	    tosya_hooks_table[HOOK_D_ALLOC_PARALLEL].patched > 0 &&
+	    tosya_hooks_table[HOOK_SECURITY_RENAME].patched > 0) {
+		tosya_status_add_flags(KAUX_F_D_LOOKUP);
+	} else {
+		if (tosya_hooks_table[HOOK_D_LOOKUP].patched == 0)
+			pr_warn("tosya: %s callsite hook did not install\n",
+				tosya_hooks_table[HOOK_D_LOOKUP].name);
+		if (need_raw_d_lookup &&
+		    tosya_hooks_table[HOOK_D_LOOKUP_RAW].patched == 0)
+			pr_warn("tosya: %s callsite hook did not install\n",
+				tosya_hooks_table[HOOK_D_LOOKUP_RAW].name);
+		if (tosya_hooks_table[HOOK_D_ALLOC_PARALLEL].patched == 0)
+			pr_warn("tosya: d_alloc_parallel callsite hook did not install\n");
+		if (tosya_hooks_table[HOOK_SECURITY_RENAME].patched == 0)
+			pr_warn("tosya: %s callsite hook did not install\n",
+				tosya_hooks_table[HOOK_SECURITY_RENAME].name);
+	}
+
+	if (tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched > 0) {
+		tosya_status_add_flags(KAUX_F_UNLOCK_INODE);
+	} else {
+		pr_warn("tosya: the inode unlock hook is not in place; names are not shadowed\n");
+	}
+	evict_ok = evict_tp_ok || tosya_hooks_table[HOOK_EVICT].patched > 0;
+	if (evict_ok)
+		tosya_status_add_flags(KAUX_F_EVICT);
+	if (compat_selected &&
+	    tosya_dir_compat_hooks_ready(need_raw_d_lookup)) {
+		bool put_super_ok =
+			tosya_hooks_table[HOOK_SHUTDOWN_SUPER].patched > 0u;
+		const bool kernfs_evict_ok =
+			tosya_hooks_table[HOOK_KERNFS_EVICT].patched > 0u;
+
+		if (!put_super_ok && tosya_install_put_super_tracepoint()) {
+			put_super_ok = true;
+			installed++;
+		}
+		tosya_dir_compat_enable(evict_ok, put_super_ok,
+					kernfs_evict_ok);
+	}
+	tosya_dir_set_evict_ready(evict_ok || tosya_dir_compat_ready());
+	if (!tosya_dir_evict_ready())
+		pr_warn("tosya: inode reclaim unavailable; directory guards disabled\n");
+
+	if (tosya_hooks_table[HOOK_FIND_USER].patched == 0 &&
+	    tosya_hooks_table[HOOK_COMMIT_CREDS].patched == 0)
+		return 0;
+
+	tosya_tag_prime();
+	return installed;
+}
+
+void hooks_remove(void)
+{
+	tosya_dir_set_evict_ready(false);
+	tosya_remove_tracepoints();
 	tosya_apk_remove();
 }

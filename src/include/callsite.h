@@ -93,6 +93,80 @@ bool tosya_is_lto_alias(const char *sym, const char *base, size_t base_len);
 bool tosya_is_lto_cfi_jt_alias(const char *sym, const char *base,
 			       size_t base_len);
 
+enum tosya_evict_plan {
+	TOSYA_EVICT_PLAN_NONE = 0,
+	TOSYA_EVICT_PLAN_DIRECT,
+	TOSYA_EVICT_PLAN_TRACEPOINT,
+	TOSYA_EVICT_PLAN_WRITEBACK_WAIT,
+};
+
+/*
+ * Probe outcomes follow tosya_has_bl_to / tosya_has_branch_to conventions:
+ *   1 = match found, 0 = scanned negative, -ENOENT = symbol absent, < 0 = error.
+ * @invalidate_range_rc is tosya_symbol_range("invalidate_inodes", ...) (0 when
+ * present in core text, -ENOENT on >= 6.13 or LTO-eliminated builds).
+ */
+struct tosya_evict_probes {
+	bool evict_present;
+	bool wb_wait_present;
+	bool tracepoint_ok;
+	int invalidate_range_rc;
+	int iput_bl_evict;
+	int iput_final_bl_evict;
+	int dispose_bl_evict;
+	int evict_inodes_bl_evict;
+	int prune_bl_evict;
+	int invalidate_bl_evict;
+	int iput_br_iput_final;
+	int iput_br_evict;
+	int iput_final_br_evict;
+	int dispose_br_evict;
+	int evict_inodes_br_dispose;
+	int evict_inodes_br_evict;
+	int prune_br_dispose;
+	int prune_br_evict;
+	int invalidate_br_dispose;
+	int invalidate_br_evict;
+	int evict_bl_wb;
+	int iput_bl_wb;
+	int iput_final_bl_wb;
+	int dispose_bl_wb;
+	int evict_inodes_bl_wb;
+	int prune_bl_wb;
+	int invalidate_bl_wb;
+};
+
+/*
+ * Select an inode-reclaim strategy guaranteed to run before remove_inode_hash()
+ * across every active eviction root (iput, evict_inodes, prune_icache_sb, and
+ * invalidate_inodes when present).
+ */
+enum tosya_evict_plan tosya_plan_evict(const struct tosya_evict_probes *p);
+
+enum tosya_dlookup_plan {
+	TOSYA_DLOOKUP_PLAN_NONE = 0,
+	TOSYA_DLOOKUP_PLAN_D_LOOKUP,
+	TOSYA_DLOOKUP_PLAN_RAW_ONLY,
+	TOSYA_DLOOKUP_PLAN_SPLIT,
+};
+
+struct tosya_dlookup_probes {
+	bool lookup_fast_usable;
+	bool fast_hook_active;
+	bool raw_present;
+	int d_probe;
+	int self_bl;
+	int direct_raw_bl;
+	int ref_raw_bl;
+};
+
+/*
+ * Select single d_lookup, single __d_lookup, or split non-nesting d_lookup +
+ * __d_lookup callsite coverage from observed caller inlining topology.
+ */
+enum tosya_dlookup_plan
+tosya_plan_dlookup(const struct tosya_dlookup_probes *p);
+
 #ifdef __KERNEL__
 /* Caller inspection returns 1 for a match, 0 for a completed negative scan,
  * or a negative errno when coverage cannot be established. */

@@ -1877,10 +1877,22 @@ static void __nocfi dir_drop_partial_dentries(const struct dir_names *s)
 		struct inode *dir = NULL;
 		struct dentry *parent;
 
+		/*
+		 * Never nest inode->i_lock (via igrab) inside g_dir_pool_lock:
+		 * on >= 6.12, evict() holds inode->i_lock across
+		 * inode_wait_for_writeback(), where tosya_dir_evict_inode()
+		 * takes g_dir_pool_lock. Hold RCU across the handoff so
+		 * call_rcu()-deferred inode freeing cannot reclaim @dir before
+		 * igrab() checks I_FREEING.
+		 */
+		rcu_read_lock();
 		spin_lock(&g_dir_pool_lock);
-		if (g->state == DIR_GUARD_LIVE && g->inode != NULL)
-			dir = igrab(g->inode);
+		if (g->state == DIR_GUARD_LIVE)
+			dir = g->inode;
 		spin_unlock(&g_dir_pool_lock);
+		if (dir != NULL)
+			dir = igrab(dir);
+		rcu_read_unlock();
 
 		if (dir == NULL)
 			continue;

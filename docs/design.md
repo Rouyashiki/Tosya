@@ -43,11 +43,11 @@ VFS callbacks and the eviction tracepoint provide the fallback paths described b
 | `find_user` | UID existence queries (`getpriority`, `setpriority`, `ioprio_get`, `ioprio_set`) |
 | `commit_creds` | identity birth tracking when credential setters commit new credentials |
 | `lookup_fast` / `__d_lookup_rcu` | fast dcache walk masking for hidden package data directories |
-| `d_lookup` / `__d_lookup` | dcache lookup masking on create/unlink/mkdir/O_CREAT paths |
+| `d_lookup` / `__d_lookup` | dcache lookup masking on create/unlink/mkdir/O_CREAT and split REF-walk paths |
 | `d_alloc_parallel` | in-lookup dentry masking on cold miss paths |
 | `security_inode_rename` / `vfs_rename` | cross-directory rename write guard for protected parents |
 | `unlock_new_inode` | shadow newly instantiated APK/lib inodes and rebind dormant directory guards |
-| `evict` | reclaim shadow and directory guard records on inode eviction |
+| `evict` / `inode_wait_for_writeback` | reclaim shadow and directory guard records on inode eviction before unhash |
 | `d_splice_alias` | rebind dormant directory guards before alias publication in the VFS fallback |
 
 The original function bodies are never modified or relocated: no displaced-prefix trampoline,
@@ -90,9 +90,9 @@ and cold section before publishing the batch.
 | Capability | Selection |
 | --- | --- |
 | Fast walk | Use verified `lookup_fast` calls with a recovered `nameidata` layout, or verified `__d_lookup_rcu` calls. |
-| REF lookup | Select `d_lookup` or `__d_lookup` from their reachable caller paths. |
+| REF lookup | Select `d_lookup`, `__d_lookup`, or non-nesting split `d_lookup` + `__d_lookup` from their reachable caller paths. |
 | Cross-directory rename | Use `security_inode_rename` when reachable from `vfs_rename` / `do_renameat2`; otherwise fall back to verified `vfs_rename` calls. |
-| General inode reclaim | Use `evict` only when reachable from `iput` / `iput_final`; otherwise try `android_vh_evict`. |
+| General inode reclaim | Use `evict` when reachable across all active eviction roots (`iput` and batch reclaimers); otherwise try `android_vh_evict`, then verified pre-unhash `inode_wait_for_writeback` (`I_FREEING`-gated). |
 | Directory VFS fallback | When direct fast-walk coverage is unavailable, verify all supplemental REF/alias paths and required installed hooks before enabling `DIR_COMPAT`. |
 
 The directory fallback is automatic by default; `dir_compat=0` disables it for diagnosis.
@@ -106,7 +106,8 @@ with `-ECHILD`. Native permission checks remain in force. A parent `d_compare` c
 ruled positive cache matches, including inlined REF lookups, while preserving native comparison
 and other dentry operations. New aliases receive the same coverage before their REF walk proceeds.
 
-Directory retirement prefers global eviction (`evict` or `android_vh_evict`) paired with
+Directory retirement prefers global eviction (`evict`, `android_vh_evict`, or
+`inode_wait_for_writeback`) paired with
 `generic_shutdown_super` (or `android_vh_put_super`) so no `super_operations` table is
 modified. When global callbacks are incomplete, non-`kernfs` superblocks atomically swap `sb->s_op`
 on the writable `super_block` to an immutable native-operation snapshot in fixed callback slots

@@ -512,6 +512,272 @@ static void test_text_spans(void)
 	}
 }
 
+static void test_evict_plan(void)
+{
+	struct tosya_evict_probes p;
+
+	check(tosya_plan_evict(NULL) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan rejects NULL");
+
+	/* Standard non-inlined GKI (5.10..6.12): iput -> iput_final -> BL evict,
+	 * batch callers -> dispose_list -> BL evict. */
+	memset(&p, 0, sizeof(p));
+	p.evict_present = true;
+	p.wb_wait_present = true;
+	p.invalidate_range_rc = 0;
+	p.iput_br_iput_final = 1;
+	p.iput_final_bl_evict = 1;
+	p.dispose_bl_evict = 1;
+	p.evict_inodes_br_dispose = 1;
+	p.prune_br_dispose = 1;
+	p.invalidate_br_dispose = 1;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_DIRECT,
+	      "evict plan selects direct evict when all roots reach BL evict");
+
+	/* GKI 6.18 without invalidate_inodes (-ENOENT). */
+	p.invalidate_range_rc = -ENOENT;
+	p.invalidate_br_dispose = -ENOENT;
+	p.invalidate_bl_evict = -ENOENT;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_DIRECT,
+	      "evict plan accepts absent invalidate_inodes (-ENOENT)");
+
+	/* Issue #9 OnePlus 6.1 PGO topology:
+	 * iput inlines iput_final + evict (calling BL inode_wait_for_writeback);
+	 * evict_inodes and prune_icache_sb inline dispose_list and BL evict;
+	 * invalidate_inodes calls BL dispose_list -> BL evict;
+	 * android_vh_evict is absent. */
+	memset(&p, 0, sizeof(p));
+	p.evict_present = true;
+	p.wb_wait_present = true;
+	p.tracepoint_ok = false;
+	p.invalidate_range_rc = 0;
+	p.iput_bl_evict = 0;
+	p.iput_final_bl_evict = -ENOENT;
+	p.iput_br_iput_final = -ENOENT;
+	p.dispose_bl_evict = 1;
+	p.evict_inodes_bl_evict = 1;
+	p.prune_bl_evict = 1;
+	p.invalidate_bl_evict = 0;
+	p.invalidate_br_dispose = 1;
+	p.dispose_br_evict = 1;
+	p.evict_inodes_br_evict = 1;
+	p.prune_br_evict = 1;
+	p.evict_bl_wb = 1;
+	p.iput_bl_wb = 1;
+	p.iput_final_bl_wb = -ENOENT;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_WRITEBACK_WAIT,
+	      "evict plan selects inode_wait_for_writeback on OnePlus 6.1 PGO topology");
+
+	/* When android_vh_evict tracepoint is available (6.12/6.18), prefer it
+	 * over inode_wait_for_writeback once direct evict is incomplete. */
+	p.tracepoint_ok = true;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_TRACEPOINT,
+	      "evict plan prefers android_vh_evict over writeback wait");
+	p.tracepoint_ok = false;
+
+	/* Tail-call B evict in iput cannot be patched directly by BL scanner,
+	 * but still reaches BL inode_wait_for_writeback inside evict(). */
+	p.iput_bl_wb = 0;
+	p.iput_br_evict = 1;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_WRITEBACK_WAIT,
+	      "evict plan rejects tail-call B for direct evict but accepts forwarding to writeback wait");
+
+	/* Fail-closed when prune_icache_sb lacks coverage. */
+	p.prune_br_evict = 0;
+	p.prune_br_dispose = 0;
+	p.prune_bl_wb = 0;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan fails closed when prune_icache_sb is uncovered");
+	p.prune_br_evict = 1;
+
+	/* Fail-closed when invalidate_inodes exists in text but is uncovered. */
+	p.invalidate_br_dispose = 0;
+	p.invalidate_br_evict = 0;
+	p.invalidate_bl_wb = 0;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan fails closed when present invalidate_inodes is uncovered");
+	p.invalidate_br_dispose = 1;
+
+	/* Fail-closed on malformed invalidate_inodes range or probe read error. */
+	p.invalidate_range_rc = -ERANGE;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan fails closed on -ERANGE invalidate_inodes range");
+	p.invalidate_range_rc = 0;
+
+	p.iput_bl_wb = -EFAULT;
+	p.iput_br_evict = 0;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan fails closed on -EFAULT probe error");
+
+	/* Partial multi-site inlining inside evict_inodes (one site inlined to
+	 * BL inode_wait_for_writeback, one cold site still calling BL evict):
+	 * direct BL evict must be rejected; writeback wait succeeds iff evict()
+	 * itself also calls BL inode_wait_for_writeback. */
+	memset(&p, 0, sizeof(p));
+	p.evict_present = true;
+	p.wb_wait_present = true;
+	p.invalidate_range_rc = -ENOENT;
+	p.iput_bl_evict = 1;
+	p.iput_br_evict = 1;
+	p.evict_inodes_bl_evict = 1;
+	p.evict_inodes_br_evict = 1;
+	p.evict_inodes_bl_wb = 1;
+	p.prune_bl_evict = 1;
+	p.prune_br_evict = 1;
+	p.evict_bl_wb = 1;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_WRITEBACK_WAIT,
+	      "evict plan rejects partial direct evict and selects writeback wait");
+	p.evict_bl_wb = 0;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan fails closed when partial evict_inodes branches to evict without wb BL");
+
+	/* Probe error (-E2BIG / -EFAULT) on a negative-guard probe must fail
+	 * closed for direct/wb plans while still allowing android_vh_evict. */
+	memset(&p, 0, sizeof(p));
+	p.evict_present = true;
+	p.wb_wait_present = true;
+	p.invalidate_range_rc = -ENOENT;
+	p.iput_bl_evict = 1;
+	p.evict_inodes_bl_evict = 1;
+	p.prune_bl_evict = 1;
+	p.evict_inodes_bl_wb = -E2BIG;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan fails closed when direct wb negative-guard probe returns -E2BIG");
+	p.tracepoint_ok = true;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_TRACEPOINT,
+	      "evict plan still accepts android_vh_evict when scan probes error");
+	p.tracepoint_ok = false;
+
+	/* Probe error on *_br_evict negative-guard probe must fail closed for wb. */
+	memset(&p, 0, sizeof(p));
+	p.evict_present = true;
+	p.wb_wait_present = true;
+	p.invalidate_range_rc = -ENOENT;
+	p.iput_bl_wb = 1;
+	p.evict_inodes_bl_wb = 1;
+	p.prune_bl_wb = 1;
+	p.evict_bl_wb = 0;
+	p.evict_inodes_br_evict = -EFAULT;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan fails closed when wb evict-branch probe returns -EFAULT");
+
+	/* Partial multi-site dispose_list / iput_final inlining where one site
+	 * hits BL evict (or BL wb) and another still branches to an uncovered
+	 * helper must fail closed. */
+	memset(&p, 0, sizeof(p));
+	p.evict_present = true;
+	p.wb_wait_present = true;
+	p.invalidate_range_rc = -ENOENT;
+	p.iput_bl_evict = 1;
+	p.evict_inodes_bl_evict = 1;
+	p.evict_inodes_br_dispose = 1;
+	p.dispose_bl_evict = 0;
+	p.prune_bl_evict = 1;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan rejects direct evict when evict_inodes also branches to uncovered dispose_list");
+
+	p.evict_inodes_br_dispose = 0;
+	p.iput_br_iput_final = 1;
+	p.iput_final_bl_evict = 0;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan rejects direct evict when iput also branches to uncovered iput_final");
+
+	memset(&p, 0, sizeof(p));
+	p.evict_present = true;
+	p.wb_wait_present = true;
+	p.invalidate_range_rc = -ENOENT;
+	p.iput_bl_wb = 1;
+	p.evict_inodes_bl_wb = 1;
+	p.evict_inodes_br_dispose = 1;
+	p.dispose_bl_wb = 0;
+	p.dispose_br_evict = 0;
+	p.prune_bl_wb = 1;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan rejects wb when evict_inodes also branches to uncovered dispose_list");
+
+	p.evict_inodes_br_dispose = 0;
+	p.iput_br_iput_final = 1;
+	p.iput_final_bl_wb = 0;
+	p.iput_final_br_evict = 0;
+	check(tosya_plan_evict(&p) == TOSYA_EVICT_PLAN_NONE,
+	      "evict plan rejects wb when iput also branches to uncovered iput_final");
+}
+
+static void test_dlookup_plan(void)
+{
+	struct tosya_dlookup_probes p;
+
+	check(tosya_plan_dlookup(NULL) == TOSYA_DLOOKUP_PLAN_NONE,
+	      "dlookup plan rejects NULL");
+
+	/* Standard GKI: lookup_fast hooked directly, callers BL d_lookup. */
+	memset(&p, 0, sizeof(p));
+	p.lookup_fast_usable = true;
+	p.fast_hook_active = true;
+	p.raw_present = true;
+	p.d_probe = 1;
+	p.self_bl = 1;
+	p.direct_raw_bl = 0;
+	check(tosya_plan_dlookup(&p) == TOSYA_DLOOKUP_PLAN_D_LOOKUP,
+	      "dlookup plan selects single d_lookup when lookup_fast is direct");
+
+	/* ThinLTO GKI: lookup_fast inlined (__d_lookup_rcu active), d_lookup
+	 * calls BL __d_lookup -> single __d_lookup covers everything. */
+	p.lookup_fast_usable = false;
+	p.ref_raw_bl = 1;
+	check(tosya_plan_dlookup(&p) == TOSYA_DLOOKUP_PLAN_RAW_ONLY,
+	      "dlookup plan selects single __d_lookup when d_lookup calls BL __d_lookup");
+
+	/* Issue #9 OnePlus 6.1 PGO topology: lookup_fast inlined (__d_lookup_rcu
+	 * active, REF walk calls BL __d_lookup), and d_lookup inlines __d_lookup
+	 * (self_bl == 0) -> split d_lookup + __d_lookup hooks. */
+	p.self_bl = 0;
+	check(tosya_plan_dlookup(&p) == TOSYA_DLOOKUP_PLAN_SPLIT,
+	      "dlookup plan selects split d_lookup + __d_lookup on OnePlus 6.1 PGO topology");
+
+	/* Fail-closed if __d_lookup_rcu is active (!lookup_fast_usable) but
+	 * inlined lookup_fast's REF-walk __d_lookup was also inlined away. */
+	p.ref_raw_bl = 0;
+	check(tosya_plan_dlookup(&p) == TOSYA_DLOOKUP_PLAN_NONE,
+	      "dlookup plan fails closed when inlined lookup_fast loses REF-walk BL __d_lookup");
+	p.ref_raw_bl = 1;
+
+	/* DIR_COMPAT candidate (fast_hook_active == false): keep single d_lookup
+	 * when no direct d_lookup caller inlined __d_lookup so HOOK_REF_LOOKUP
+	 * owns REF-walk __d_lookup. */
+	p.fast_hook_active = false;
+	p.direct_raw_bl = 0;
+	check(tosya_plan_dlookup(&p) == TOSYA_DLOOKUP_PLAN_D_LOOKUP,
+	      "dlookup plan leaves REF-walk __d_lookup to DIR_COMPAT when fast-walk is absent");
+
+	/* If a direct d_lookup caller also inlined __d_lookup while self_bl == 0,
+	 * split mode is still selected to cover both direct caller sets. */
+	p.direct_raw_bl = 1;
+	check(tosya_plan_dlookup(&p) == TOSYA_DLOOKUP_PLAN_SPLIT,
+	      "dlookup plan selects split mode when direct callers mix BL d_lookup and BL __d_lookup");
+
+	/* All d_lookup callers inlined d_lookup (d_probe == 0). */
+	p.fast_hook_active = true;
+	p.d_probe = 0;
+	check(tosya_plan_dlookup(&p) == TOSYA_DLOOKUP_PLAN_RAW_ONLY,
+	      "dlookup plan selects __d_lookup when no BL d_lookup sites exist");
+
+	/* Fail-closed on missing __d_lookup or probe errors. */
+	p.raw_present = false;
+	check(tosya_plan_dlookup(&p) == TOSYA_DLOOKUP_PLAN_NONE,
+	      "dlookup plan fails closed when __d_lookup is absent");
+	p.raw_present = true;
+
+	p.d_probe = -EFAULT;
+	check(tosya_plan_dlookup(&p) == TOSYA_DLOOKUP_PLAN_NONE,
+	      "dlookup plan fails closed on d_probe -EFAULT");
+	p.d_probe = 1;
+
+	p.self_bl = -E2BIG;
+	check(tosya_plan_dlookup(&p) == TOSYA_DLOOKUP_PLAN_NONE,
+	      "dlookup plan fails closed on self_bl -E2BIG");
+}
+
 int main(void)
 {
 	test_veneer();
@@ -519,6 +785,8 @@ int main(void)
 	test_cfi_jt();
 	test_lto_alias();
 	test_text_spans();
+	test_evict_plan();
+	test_dlookup_plan();
 	if (failures) {
 		fprintf(stderr, "callsite_test: %d failure(s)\n", failures);
 		return 1;
