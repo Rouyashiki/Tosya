@@ -610,6 +610,404 @@ static void dormant_rebind_commit_race(void)
 	dir_guard_remove_all();
 }
 
+static void uid_scope_and_stat_features(void)
+{
+	struct inode pkg_ino = { .i_op = &g_orig[0],
+				 .i_sb = &g_sb,
+				 .i_ino = 8001,
+				 .i_mode = S_IFDIR,
+				 .i_nlink = 2 };
+	struct inode uid_ino = { .i_op = &g_orig[0],
+				 .i_sb = &g_sb,
+				 .i_ino = 8002,
+				 .i_mode = S_IFDIR,
+				 .i_nlink = 2 };
+	struct inode app_ino = { .i_op = &g_orig[1],
+				 .i_sb = &g_sb,
+				 .i_ino = 8003,
+				 .i_mode = S_IFDIR,
+				 .i_nlink = 2 };
+	struct dentry pkg_d = { .d_inode = &pkg_ino };
+	struct dentry uid_d = { .d_inode = &uid_ino };
+	struct dir_parent parents[2] = {
+		{ .inode = &pkg_ino,
+		  .dentry = &pkg_d,
+		  .scope = DIR_SCOPE_PACKAGE,
+		  .stat_kind = DIR_STAT_USER_DATA },
+		{ .inode = &uid_ino,
+		  .dentry = &uid_d,
+		  .scope = DIR_SCOPE_UID,
+		  .stat_kind = DIR_STAT_NONE },
+	};
+	const u32 pairs[4] = { 10100u, 10200u, 10101u, 10201u };
+	struct dir_transaction *tx = NULL;
+	struct dir_index *saved_uid_idx;
+	struct qstr q_pkg = { .name = (const u8 *)"com.app.one", .len = 11u };
+	struct qstr q_ctl = { .name = (const u8 *)"cgroup.procs", .len = 12u };
+	struct qstr q_uid = { .name = (const u8 *)"uid_10200", .len = 9u };
+	const u8 *mb = NULL;
+	u32 mh = 0;
+
+	/* 1. Mixed package + UID rules with DIR_NAME_F_DATA_APP flags. */
+	dir_stage_reset();
+	/* Caller 10100 (app 100): 2 /data/app + 3 /system (+ wildcard below = 3 app, 6 pkg). */
+	CHECK(tosya_dir_name_add_flags(10100u, (const u8 *)"com.app.one", 11u,
+				       DIR_NAME_F_DATA_APP) == 0,
+	      "stage data_app 1");
+	CHECK(tosya_dir_name_add_flags(10100u, (const u8 *)"com.app.two", 11u,
+				       DIR_NAME_F_DATA_APP) == 0,
+	      "stage data_app 2");
+	CHECK(tosya_dir_name_add_flags(10100u, (const u8 *)"com.sys.one", 11u,
+				       0u) == 0,
+	      "stage sys 1");
+	CHECK(tosya_dir_name_add_flags(10100u, (const u8 *)"com.sys.two", 11u,
+				       0u) == 0,
+	      "stage sys 2");
+	CHECK(tosya_dir_name_add_flags(10100u, (const u8 *)"com.sys.three", 13u,
+				       0u) == 0,
+	      "stage sys 3");
+	/* Wildcard (caller 0): 1 /data/app + 1 /system (overlapping com.sys.one). */
+	CHECK(tosya_dir_name_add_flags(0u, (const u8 *)"com.app.wild", 12u,
+				       DIR_NAME_F_DATA_APP) == 0,
+	      "stage wild data_app");
+	CHECK(tosya_dir_name_add_flags(0u, (const u8 *)"com.sys.one", 11u,
+				       0u) == 0,
+	      "stage wild sys overlap");
+	/* Caller 10101 (app 101): 1 /data/app + wildcard -> 2 app, 3 pkg. */
+	CHECK(tosya_dir_name_add_flags(10101u, (const u8 *)"com.app.other", 13u,
+				       DIR_NAME_F_DATA_APP) == 0,
+	      "stage caller2 data_app");
+	/* Reject invalid flag bit cleanly. */
+	CHECK(tosya_dir_name_add_flags(10100u, (const u8 *)"com.bad.flag", 12u,
+				       0x2u) == -EINVAL,
+	      "invalid name flag rejected");
+
+	test_collect = parents;
+	test_collect_n = 2;
+	CHECK(tosya_dir_rules_prepare(pairs, 2u, &tx) == 0,
+	      "uid-scope + stat transaction prepares");
+	test_collect = NULL;
+	test_collect_n = 0;
+	tosya_dir_rules_commit(tx);
+
+	CHECK(g_dir_pool[0].scope == DIR_SCOPE_PACKAGE &&
+		      g_dir_pool[0].stat_kind == DIR_STAT_USER_DATA,
+	      "package parent records DIR_STAT_USER_DATA");
+	CHECK(g_dir_pool[1].scope == DIR_SCOPE_UID &&
+		      g_dir_pool[1].stat_kind == DIR_STAT_NONE,
+	      "cgroup parent records DIR_SCOPE_UID and DIR_STAT_NONE");
+
+	/* Per-group O(1) hidden counts. */
+	CHECK(dir_caller_hidden_count(100u, true) == 3u &&
+		      dir_caller_hidden_count(100u, false) == 6u,
+	      "caller 10100 hidden counts merge wildcard without double-counting");
+	CHECK(dir_caller_hidden_count(101u, true) == 2u &&
+		      dir_caller_hidden_count(101u, false) == 3u,
+	      "caller 10101 gets distinct per-group counts");
+	CHECK(dir_caller_hidden_count(102u, true) == 1u &&
+		      dir_caller_hidden_count(102u, false) == 2u,
+	      "unlisted caller inherits wildcard counts");
+	CHECK(dir_caller_hidden_count(TOSYA_APP_SPAN, true) == 1u &&
+		      dir_caller_hidden_count(TOSYA_APP_SPAN, false) == 2u,
+	      "pending isolated caller gets wildcard counts");
+	CHECK(dir_caller_hidden_count(POLICY_ID_NONE, true) == 0u &&
+		      dir_caller_hidden_count(POLICY_ID_NONE, false) == 0u,
+	      "root/untagged caller gets zero hidden counts");
+
+	/* DIR_SCOPE_UID hides uid_10200 only, never package names or cgroup files. */
+	g_test_app = 101u; /* caller 10100 (app 100) */
+	g_test_fsuid = 10100u;
+	q_pkg.hash =
+		full_name_hash(&uid_d, (const char *)q_pkg.name, q_pkg.len);
+	q_ctl.hash =
+		full_name_hash(&uid_d, (const char *)q_ctl.name, q_ctl.len);
+	q_uid.hash =
+		full_name_hash(&uid_d, (const char *)q_uid.name, q_uid.len);
+	CHECK(tosya_dir_walk_last(&uid_d, &q_uid, &mb, &mh),
+	      "DIR_SCOPE_UID hides derived uid entry on fast path");
+	CHECK(!tosya_dir_walk_last(&uid_d, &q_pkg, &mb, &mh),
+	      "DIR_SCOPE_UID does not hide package name on fast path");
+	CHECK(!tosya_dir_walk_last(&uid_d, &q_ctl, &mb, &mh),
+	      "DIR_SCOPE_UID does not hide cgroup control file");
+
+	saved_uid_idx = g_dir_pool[1].idx;
+	g_dir_pool[1].idx = NULL;
+	CHECK(tosya_dir_walk_last(&uid_d, &q_uid, &mb, &mh),
+	      "DIR_SCOPE_UID hides derived uid entry on fallback path");
+	CHECK(!tosya_dir_walk_last(&uid_d, &q_pkg, &mb, &mh),
+	      "DIR_SCOPE_UID does not hide package name on fallback path");
+	g_dir_pool[1].idx = saved_uid_idx;
+
+	/* 2. Package-only rules (no UID rules): DIR_SCOPE_UID hides nothing. */
+	dir_stage_reset();
+	CHECK(tosya_dir_name_add_flags(10100u, (const u8 *)"com.app.one", 11u,
+				       DIR_NAME_F_DATA_APP) == 0,
+	      "stage pkg-only rule");
+	CHECK(tosya_dir_rules_prepare(NULL, 0u, &tx) == 0,
+	      "pkg-only transaction prepares");
+	tosya_dir_rules_commit(tx);
+	CHECK(!tosya_dir_walk_last(&uid_d, &q_pkg, &mb, &mh),
+	      "DIR_SCOPE_UID hides nothing when only package rules exist");
+	CHECK(dir_caller_hidden_count(100u, true) == 1u &&
+		      dir_caller_hidden_count(100u, false) == 1u &&
+		      dir_caller_hidden_count(101u, true) == 0u,
+	      "pkg-only stat counts isolate ruled vs unruled callers");
+
+	/* 3. tosya_stat_adjust() ratio, alignment, inline-dir, and clamp checks. */
+	{
+		static const u32 hide_cases[] = { 10u, 50u, 100u, 125u };
+		size_t k;
+
+		for (k = 0; k < sizeof(hide_cases) / sizeof(hide_cases[0]);
+		     k++) {
+			u32 nlink = 152u; /* 150 apps */
+			u64 size = 24576ull; /* 163.8 B/app */
+			u64 blocks = 48ull;
+			const u32 vis = 150u - hide_cases[k];
+
+			tosya_stat_adjust(hide_cases[k], &nlink, &size, &blocks,
+					  4096u);
+			CHECK(nlink == vis + 2u, "stat_adjust subtracts nlink");
+			CHECK((size & 4095ull) == 0ull && size >= 4096ull &&
+				      size <= 24576ull,
+			      "stat_adjust keeps st_size block-aligned");
+			CHECK(size / vis >= 80ull && size / vis <= 220ull,
+			      "stat_adjust stays inside [80, 220] bytes/app");
+			CHECK(blocks * 512ull >= size && blocks <= 48ull &&
+				      (blocks & 7ull) == 0ull,
+			      "stat_adjust keeps st_blocks consistent");
+		}
+		/* Rounding tiebreaker: real 100 apps / 20480B, hide 70 -> 30 apps. */
+		{
+			u32 nlink = 102u;
+			u64 size = 20480ull;
+			u64 blocks = 40ull;
+
+			tosya_stat_adjust(70u, &nlink, &size, &blocks, 4096u);
+			CHECK(nlink == 32u && size == 4096ull && blocks == 8ull,
+			      "stat_adjust prefers block multiple inside [80, 220]");
+		}
+		/* F2FS inline directory (size < blksize): keep inline footprint. */
+		{
+			u32 nlink = 14u;
+			u64 size = 3488ull;
+			u64 blocks = 8ull;
+
+			tosya_stat_adjust(5u, &nlink, &size, &blocks, 4096u);
+			CHECK(nlink == 9u && size == 3488ull && blocks == 8ull,
+			      "stat_adjust preserves F2FS inline dir size/blocks");
+		}
+		/* F2FS sparse directory (blocks < size/512, observed on real /data/app). */
+		{
+			u32 nlink = 128u; /* 126 apps */
+			u64 size = 20480ull; /* 40 sectors */
+			u64 blocks = 32ull; /* sparse: 32 < 40 */
+
+			tosya_stat_adjust(26u, &nlink, &size, &blocks, 4096u);
+			CHECK(nlink == 102u && size == 16384ull &&
+				      blocks == 24ull,
+			      "stat_adjust scales F2FS sparse st_blocks proportionally");
+		}
+		{
+			u32 nlink = 128u;
+			u64 size = 20480ull;
+			u64 blocks = 32ull;
+
+			tosya_stat_adjust(100u, &nlink, &size, &blocks, 4096u);
+			CHECK(nlink == 28u && size == 4096ull && blocks == 8ull,
+			      "stat_adjust clamps F2FS sparse dir to 1 block floor");
+		}
+		/* Hidden >= real_apps clamps to empty directory. */
+		{
+			u32 nlink = 12u;
+			u64 size = 8192ull;
+			u64 blocks = 16ull;
+
+			tosya_stat_adjust(50u, &nlink, &size, &blocks, 4096u);
+			CHECK(nlink == 2u && size == 4096ull && blocks == 8ull,
+			      "stat_adjust clamps over-hide to nlink=2, 1 block");
+		}
+		/* No-op when hidden == 0 or nlink <= 2. */
+		{
+			u32 nlink = 2u;
+			u64 size = 4096ull;
+			u64 blocks = 8ull;
+
+			tosya_stat_adjust(5u, &nlink, &size, &blocks, 4096u);
+			CHECK(nlink == 2u && size == 4096ull && blocks == 8ull,
+			      "stat_adjust leaves empty directory untouched");
+		}
+	}
+
+	/* 4. stat_guard lifecycle (outside g_dir_pool, evict -> dormant -> rebind -> forget). */
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(stat_guard_add_inode(&app_ino) == 0, "stat_guard installs");
+	CHECK(stat_guard_add_inode(&app_ino) == 0,
+	      "stat_guard registration is idempotent");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+	CHECK(dir_guard_of(&app_ino) == NULL,
+	      "stat_guard lives outside g_dir_pool");
+	CHECK(stat_guard_of_fast(&app_ino) == &g_stat_pool[0] &&
+		      app_ino.i_op == &g_stat_pool[0].iop,
+	      "stat_guard installs dedicated i_op");
+	tosya_dir_evict_inode(&app_ino);
+	CHECK(app_ino.i_op == &g_orig[1] && g_stat_dormant_n == 1u &&
+		      g_stat_pool[0].state == DIR_GUARD_DORMANT,
+	      "stat_guard evicts to DORMANT and restores orig i_op");
+	tosya_dir_rebind_inode(&app_ino);
+	CHECK(app_ino.i_op == &g_stat_pool[0].iop && g_stat_dormant_n == 0u &&
+		      g_stat_pool[0].state == DIR_GUARD_LIVE,
+	      "stat_guard rebinds cleanly on inode reload");
+	tosya_dir_evict_inode(&app_ino);
+	tosya_dir_forget_super(&g_sb);
+	CHECK(g_stat_dormant_n == 0u &&
+		      g_stat_pool[0].state == DIR_GUARD_RETIRING,
+	      "superblock teardown retires dormant stat_guard");
+
+	g_mask_handed = 0u;
+	dir_guard_remove_all();
+	puts("capacity uid-scope, stat-counts, stat-adjust, and stat-guard checked");
+}
+
+static int test_ci_d_hash(const struct dentry *parent, struct qstr *q)
+{
+	u64 h = dir_hash_ci(q->name, q->len) ^ (unsigned long)parent;
+
+	q->hash = (u32)(h ^ (h >> 32)) ^ 0x5a5aa5a5u;
+	return 0;
+}
+
+static void casefold_and_custom_hash(void)
+{
+	static const struct dentry_operations ci_dops = {
+		.d_hash = test_ci_d_hash,
+	};
+	struct inode fuse_ino = {
+		.i_op = &g_orig[0],
+		.i_sb = &g_sb,
+		.i_ino = 9301u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct inode f2fs_ino = {
+		.i_op = &g_orig[1],
+		.i_sb = &g_sb,
+		.i_ino = 9302u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct inode exact_ino = {
+		.i_op = &g_orig[2],
+		.i_sb = &g_sb,
+		.i_ino = 9303u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct dentry fuse_d = { .d_inode = &fuse_ino };
+	struct dentry f2fs_d = {
+		.d_inode = &f2fs_ino,
+		.d_flags = DCACHE_OP_HASH,
+		.d_op = &ci_dops,
+	};
+	struct dentry exact_d = { .d_inode = &exact_ino };
+	struct dir_parent parents[3] = {
+		{ .inode = &fuse_ino,
+		  .dentry = &fuse_d,
+		  .scope = DIR_SCOPE_PACKAGE,
+		  .stat_kind = DIR_STAT_NONE,
+		  .filter_readdir = 1u },
+		{ .inode = &f2fs_ino,
+		  .dentry = &f2fs_d,
+		  .scope = DIR_SCOPE_PACKAGE,
+		  .stat_kind = DIR_STAT_NONE,
+		  .filter_readdir = 1u },
+		{ .inode = &exact_ino,
+		  .dentry = &exact_d,
+		  .scope = DIR_SCOPE_PACKAGE,
+		  .stat_kind = DIR_STAT_USER_DATA,
+		  .filter_readdir = 0u },
+	};
+	const u32 pairs[2] = { 10100u, 10200u };
+	struct dir_transaction *tx = NULL;
+	const u8 *mb = NULL;
+	u32 mh = 0u;
+	struct qstr q_lower = { (const unsigned char *)"com.mixed.app", 13u,
+				0u };
+	struct qstr q_upper = { (const unsigned char *)"COM.MIXED.APP", 13u,
+				0u };
+	struct qstr q_orig = { (const unsigned char *)"com.Mixed.App", 13u,
+			       0u };
+	struct qstr q_uid = { (const unsigned char *)"uid_10200", 9u, 0u };
+
+	dir_guard_remove_all();
+	dir_stage_reset();
+	CHECK(tosya_dir_name_add_flags(10100u, (const u8 *)"com.Mixed.App", 13u,
+				       DIR_NAME_F_DATA_APP) == 0,
+	      "stage mixed-case hidden package");
+	test_collect = parents;
+	test_collect_n = 3;
+	CHECK(tosya_dir_rules_prepare(pairs, 1u, &tx) == 0,
+	      "casefold transaction prepares");
+	test_collect = NULL;
+	test_collect_n = 0;
+	tosya_dir_rules_commit(tx);
+
+	CHECK(g_dir_pool[0].casefold == 1u && g_dir_pool[0].idx == NULL,
+	      "FUSE external storage guard enables casefold and skips idx");
+	CHECK(g_dir_pool[1].casefold == 1u && g_dir_pool[1].idx == NULL,
+	      "DCACHE_OP_HASH F2FS guard enables casefold and skips idx");
+	CHECK(g_dir_pool[2].casefold == 0u && g_dir_pool[2].idx != NULL,
+	      "case-sensitive /data/user guard keeps fast-path dir_index");
+
+	/* Caller 10100 (app 100): hidden in all cases on FUSE & F2FS. */
+	g_test_app = 101u;
+	g_test_fsuid = 10100u;
+	CHECK(tosya_dir_walk_last(&fuse_d, &q_lower, &mb, &mh) &&
+		      mh == full_name_hash(&fuse_d, (const char *)mb, 13u),
+	      "FUSE casefold hides lowercase query with full_name_hash mask");
+	CHECK(tosya_dir_walk_last(&fuse_d, &q_upper, &mb, &mh) &&
+		      mh == full_name_hash(&fuse_d, (const char *)mb, 13u),
+	      "FUSE casefold hides UPPERCASE query");
+	CHECK(!tosya_dir_walk_last(&fuse_d, &q_uid, &mb, &mh),
+	      "FUSE casefold respects DIR_SCOPE_PACKAGE (ignores uid_10200)");
+
+	{
+		struct qstr expected;
+
+		CHECK(tosya_dir_walk_last(&f2fs_d, &q_upper, &mb, &mh),
+		      "DCACHE_OP_HASH F2FS hides UPPERCASE query");
+		expected.name = mb;
+		expected.len = 13u;
+		expected.hash = 0u;
+		test_ci_d_hash(&f2fs_d, &expected);
+		CHECK(mh == expected.hash,
+		      "DCACHE_OP_HASH mask_hash uses parent d_op->d_hash");
+	}
+
+	/* Case-sensitive /data/user/0 hides exact case only. */
+	q_orig.hash = full_name_hash(&exact_d, (const char *)q_orig.name, 13u);
+	q_upper.hash =
+		full_name_hash(&exact_d, (const char *)q_upper.name, 13u);
+	CHECK(tosya_dir_walk_last(&exact_d, &q_orig, &mb, &mh),
+	      "case-sensitive parent hides exact package case");
+	CHECK(!tosya_dir_walk_last(&exact_d, &q_upper, &mb, &mh),
+	      "case-sensitive parent does not match mismatched case");
+
+	/* Unruled caller 10101 sees everything on casefold parents. */
+	g_test_app = 102u;
+	g_test_fsuid = 10101u;
+	CHECK(!tosya_dir_walk_last(&fuse_d, &q_lower, &mb, &mh),
+	      "unruled caller bypasses casefold hiding");
+	CHECK(!tosya_dir_walk_last(&f2fs_d, &q_upper, &mb, &mh),
+	      "unruled caller bypasses DCACHE_OP_HASH hiding");
+
+	g_mask_handed = 0u;
+	dir_guard_remove_all();
+	puts("capacity casefold and custom d_hash checked");
+}
+
 int main(void)
 {
 	setup_parents();
@@ -628,6 +1026,8 @@ int main(void)
 	scoped_parent_index();
 	unprotectable_parent_skipped();
 	dormant_rebind_commit_race();
+	uid_scope_and_stat_features();
+	casefold_and_custom_hash();
 	dir_guard_remove_all();
 	CHECK(capacity_live_bytes == 0, "all test allocations released");
 	puts(g_fail ? "FAIL capacity" : "PASS capacity");

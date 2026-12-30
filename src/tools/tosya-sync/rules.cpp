@@ -400,7 +400,10 @@ ExpandedPolicy RuleSet::expand(const PackageDb& db, std::span<const std::uint32_
                         out.error = E2BIG;
                         return out;
                     }
+                    const std::uint16_t flags =
+                        target_info.code_dir.starts_with("/data/app/") ? KAUX_NAME_F_DATA_APP : 0u;
                     out.names.push_back(target_pkg);
+                    out.name_flags.push_back(flags);
                 }
                 name_pairs.insert(NamePair{.caller = caller_app, .name_id = it->second});
                 if (name_pairs.size() > KAUX_MAX_PACKAGE_PAIRS) {

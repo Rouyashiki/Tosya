@@ -95,6 +95,41 @@ ExpandedPolicy dense(unsigned callers, unsigned targets, bool shared_uid,
     db.reset(std::move(packages), 1);
     return rules.expand(db, users);
 }
+
+bool data_app_name_flags() {
+    PackageDb::Map packages;
+    packages.emplace(
+        "caller.app",
+        PackageInfo{.uid = 10100, .system = false, .code_dir = "/data/app/~~c==/caller.app-1=="});
+    packages.emplace(
+        "target.userapp",
+        PackageInfo{
+            .uid = 10200, .system = false, .code_dir = "/data/app/~~a==/target.userapp-1=="});
+    packages.emplace(
+        "target.sysupd",
+        PackageInfo{.uid = 10201, .system = true, .code_dir = "/data/app/~~b==/target.sysupd-1=="});
+    packages.emplace(
+        "target.sysrom",
+        PackageInfo{.uid = 10202, .system = true, .code_dir = "/system/priv-app/SysRom"});
+    packages.emplace("target.nodir", PackageInfo{.uid = 10203, .system = false, .code_dir = {}});
+    auto parsed = parse_json(
+        R"({"scope":{"caller.app":{"extraAppList":["target.userapp","target.sysupd","target.sysrom","target.nodir"]}}})");
+    if (!parsed.value)
+        return false;
+    RuleSet rules(Tool::Hma, std::move(*parsed.value), {});
+    PackageDb db;
+    db.reset(std::move(packages), 1);
+    const std::array<std::uint32_t, 1> users{0};
+    const auto res = rules.expand(db, users);
+    if (res.error || res.names.size() != 4 || res.name_flags.size() != 4)
+        return false;
+    std::map<std::string, std::uint16_t> by_name;
+    for (std::size_t i = 0; i < res.names.size(); ++i)
+        by_name.emplace(res.names[i], res.name_flags[i]);
+    return by_name["target.userapp"] == KAUX_NAME_F_DATA_APP &&
+           by_name["target.sysupd"] == KAUX_NAME_F_DATA_APP && by_name["target.sysrom"] == 0u &&
+           by_name["target.nodir"] == 0u;
+}
 }  // namespace
 
 int main() {
@@ -104,6 +139,7 @@ int main() {
         passed &= ok;
     };
     check(report_scale(), "report fixture expands 8363 package and 24786 UID pairs with 85 names");
+    check(data_app_name_flags(), "/data/app/ code_dir sets KAUX_NAME_F_DATA_APP flag accurately");
     const std::array<std::uint32_t, 1> one{0};
     const std::array<std::uint32_t, 3> repeated{0, 10, 10};
     for (const auto& [callers, targets] :

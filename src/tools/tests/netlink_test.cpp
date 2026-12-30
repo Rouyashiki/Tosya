@@ -21,6 +21,7 @@ namespace {
 std::vector<std::uint8_t> reply;
 std::vector<PolicyPair> received_uids;
 std::vector<std::string> received_names;
+std::vector<std::uint16_t> received_flags;
 std::vector<NamePair> received_pairs;
 kaux_rule_counts declared{};
 std::uint32_t kind = KAUX_KIND_RULES;
@@ -54,7 +55,7 @@ T read(std::span<const std::uint8_t> bytes) {
 
 void accept(const nlmsghdr& header, const std::uint8_t* bytes) {
     const auto gh = read<genlmsghdr>(std::span(bytes + NLMSG_HDRLEN, sizeof(genlmsghdr)));
-    assert(gh.version == 11);
+    assert(gh.version == 12);
     const auto attrs = attributes(header, bytes);
     if (gh.cmd == KAUX_CMD_BEGIN) {
         kind = read<std::uint32_t>(attrs.at(KAUX_ATTR_KIND));
@@ -62,6 +63,7 @@ void accept(const nlmsghdr& header, const std::uint8_t* bytes) {
             declared = read<kaux_rule_counts>(attrs.at(KAUX_ATTR_COUNTS));
             received_uids.clear();
             received_names.clear();
+            received_flags.clear();
             received_pairs.clear();
             batches = 0;
         }
@@ -82,11 +84,14 @@ void accept(const nlmsghdr& header, const std::uint8_t* bytes) {
                 const auto rec = read<kaux_name_rec>(payload.first(sizeof(kaux_name_rec)));
                 payload = payload.subspan(sizeof(rec));
                 assert(rec.name_id == received_names.size() + 1);
-                const auto padded = (rec.name_len + 3u) & ~3u;
+                assert((rec.flags & ~KAUX_NAME_F_VALID) == 0u);
+                const auto padded =
+                    (static_cast<std::size_t>(rec.name_len) + 3u) & ~std::size_t{3u};
                 assert(payload.size() >= padded);
                 received_names.emplace_back(reinterpret_cast<const char*>(payload.data()),
                                             rec.name_len);
-                for (auto p = rec.name_len; p < padded; ++p)
+                received_flags.push_back(rec.flags);
+                for (std::size_t p = rec.name_len; p < padded; ++p)
                     assert(payload[p] == 0);
                 payload = payload.subspan(padded);
             } else if (section == KAUX_SECTION_UIDS) {
@@ -180,13 +185,21 @@ int main() {
     ExpandedPolicy rules;
     for (unsigned i = 0; i < 4000; ++i) {
         rules.names.push_back("test.package" + std::to_string(i));
+        rules.name_flags.push_back((i & 1u) != 0u ? KAUX_NAME_F_DATA_APP : 0u);
         rules.name_pairs.push_back(NamePair{.caller = 10000, .name_id = i + 1});
         rules.uid_pairs.push_back(PolicyPair{.caller = 10000, .target = 110000 + i});
     }
     assert(client.push_rules(rules));
     assert(received_uids == rules.uid_pairs && received_names == rules.names &&
-           received_pairs == rules.name_pairs && batches > 3 && commits == 1);
+           received_flags == rules.name_flags && received_pairs == rules.name_pairs &&
+           batches > 3 && commits == 1);
     const auto before = requests;
+    rules.name_flags[0] = 0x2u;
+    assert(!client.push_rules(rules) && client.last_errno() == EINVAL && requests == before);
+    rules.name_flags[0] = 0u;
+    rules.name_flags.pop_back();
+    assert(!client.push_rules(rules) && client.last_errno() == EINVAL && requests == before);
+    rules.name_flags.push_back(KAUX_NAME_F_DATA_APP);
     rules.name_pairs[0].name_id = 0;
     assert(!client.push_rules(rules) && client.last_errno() == EINVAL && requests == before);
     rules.name_pairs[0].name_id = 1;
@@ -210,6 +223,6 @@ int main() {
     assert(client.push_apks(apks));
     assert(active_rcvtimeo_sec == 3);
     assert(client.ping());
-    std::puts("PASS v11 production serialization, bounded batches, END timeout, preflight, "
-              "errno, lost ACK, empty rules and APK compatibility");
+    std::puts("PASS v12 production serialization, name flags, bounded batches, END timeout, "
+              "preflight, errno, lost ACK, empty rules and APK compatibility");
 }

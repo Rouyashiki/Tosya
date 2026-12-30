@@ -390,6 +390,16 @@ bool NetlinkClient::push_rules(const ExpandedPolicy& rules) {
         last_err_ = rules.error ? rules.error : E2BIG;
         return false;
     }
+    if (!rules.name_flags.empty() && rules.name_flags.size() != rules.names.size()) {
+        last_err_ = EINVAL;
+        return false;
+    }
+    for (const auto flags : rules.name_flags) {
+        if ((flags & ~KAUX_NAME_F_VALID) != 0u) {
+            last_err_ = EINVAL;
+            return false;
+        }
+    }
     for (const auto& name : rules.names) {
         if (name.empty() || name.size() > KAUX_MAX_NAME_LEN || !is_valid_package_name(name)) {
             last_err_ = EINVAL;
@@ -441,9 +451,11 @@ bool NetlinkClient::push_rules(const ExpandedPolicy& rules) {
                 break;
             const auto at = records.size();
             records.resize(at + bytes, 0);
+            const std::uint16_t flags = rules.name_flags.empty() ? 0u : rules.name_flags[idx];
             const kaux_name_rec rec{
                 .name_id = static_cast<std::uint32_t>(idx + 1),
-                .name_len = static_cast<std::uint32_t>(name.size()),
+                .name_len = static_cast<std::uint16_t>(name.size()),
+                .flags = flags,
             };
             std::memcpy(records.data() + at, &rec, sizeof(rec));
             std::memcpy(records.data() + at + sizeof(rec), name.data(), name.size());

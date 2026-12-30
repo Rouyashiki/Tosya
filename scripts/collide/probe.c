@@ -19,7 +19,7 @@
  * head8 and tail8 as well, and 128 fixed bits are not collided by this search.
  * The first name must answer ENOENT even though its directory exists.
  *
- * Parameters: parent (default /sys/fs/cgroup/apps), len (default 10), count
+ * Parameters: parent (default /data/user/0), len (default 10), count
  * (default 1<<20).
  */
 #include <linux/err.h>
@@ -34,7 +34,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 
-static char *parent = "/sys/fs/cgroup/apps";
+static char *parent = "/data/user/0";
 module_param(parent, charp, 0444);
 static unsigned int len = 10;
 module_param(len, uint, 0444);

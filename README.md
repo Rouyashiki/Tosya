@@ -61,7 +61,7 @@ Technical internals and build instructions are available in the detailed documen
 
 ## Rule synchronization diagnostics
 
-Netlink v11 uploads the UID and directory rules as one transaction. A failed upload
+Netlink v12 uploads the UID and directory rules as one transaction. A failed upload
 keeps the previous complete rules. Status shows active package and UID relationship
 counts separately from distinct names, together with the last failed stage and errno.
 Kernel capability health and synchronization success are reported separately.
@@ -70,4 +70,4 @@ Capacity errors wait for changed rules, packages or Android users, or an Action
 request. Temporary errors retry automatically. Action confirms the daemon's actual
 result and returns failure when synchronization failed or could not be confirmed.
 
-Updating from v10 requires a full reboot to load the v11 kernel module.
+Updating from v11 or earlier requires a full reboot to load the v12 kernel module.

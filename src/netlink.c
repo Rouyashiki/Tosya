@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Generic Netlink v11. RULES candidates are private until END succeeds. */
+/* Generic Netlink v12. RULES candidates are private until END succeeds. */
 #include "tosya.h"
 #include "auth.h"
 #include <linux/kernel.h>
@@ -21,7 +21,8 @@ static struct kaux_rule_counts g_expected, g_received;
 static u32 *g_policy;
 struct kaux_dict_entry {
 	u8 *bytes;
-	u32 len;
+	u16 len;
+	u16 flags;
 };
 static struct kaux_dict_entry *g_names;
 static u32 g_names_len;
@@ -207,9 +208,10 @@ static int kaux_batch_rules(u32 section, u32 count, const u8 *buf, u32 len)
 			memcpy(&rec, buf + off, sizeof(rec));
 			off += sizeof(rec);
 			if (rec.name_id != g_received.names + 1u ||
-			    !rec.name_len || rec.name_len > KAUX_MAX_NAME_LEN)
+			    !rec.name_len || rec.name_len > KAUX_MAX_NAME_LEN ||
+			    (rec.flags & ~KAUX_NAME_F_VALID) != 0u)
 				return -EINVAL;
-			pad = (rec.name_len + 3u) & ~3u;
+			pad = ((u32)rec.name_len + 3u) & ~3u;
 			if (pad > len - off ||
 			    !tosya_package_name_ok(buf + off, rec.name_len))
 				return -EINVAL;
@@ -219,6 +221,7 @@ static int kaux_batch_rules(u32 section, u32 count, const u8 *buf, u32 len)
 				return -ENOMEM;
 			memcpy(entry->bytes, buf + off, rec.name_len);
 			entry->len = rec.name_len;
+			entry->flags = rec.flags;
 			g_received.names++;
 			g_names_len = g_received.names;
 			off += pad;
@@ -239,7 +242,8 @@ static int kaux_batch_rules(u32 section, u32 count, const u8 *buf, u32 len)
 		    rec.name_id > g_received.names)
 			return -EINVAL;
 		entry = &g_names[rec.name_id - 1u];
-		rc = tosya_dir_name_add(rec.caller, entry->bytes, entry->len);
+		rc = tosya_dir_name_add_flags(rec.caller, entry->bytes,
+					      entry->len, entry->flags);
 		if (rc)
 			return rc;
 		g_received.package_pairs++;

@@ -245,3 +245,22 @@ noinline void tosya_tag_close(void)
 			(u32)__kuid_val(current_fsuid()));
 	}
 }
+
+bool tosya_tag_readdir_enter(void)
+{
+	unsigned long *p = (unsigned long *)&task_thread_info(current)->flags;
+	unsigned long old;
+
+	do {
+		old = READ_ONCE(*p);
+		if (old & TOSYA_TAG_IN_READDIR)
+			return true;
+	} while (cmpxchg(p, old, old | TOSYA_TAG_IN_READDIR) != old);
+	return false;
+}
+
+void tosya_tag_readdir_exit(bool prev)
+{
+	if (!prev)
+		tosya_ti_flags_rmw(current, TOSYA_TAG_IN_READDIR, 0ul);
+}

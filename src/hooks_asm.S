@@ -111,6 +111,7 @@ SYM_FUNC_START(tosya_lookup_fast_asm)
 	bti	c
 	get_current_task x13
 	ldr	x14, [x13]
+	tbnz	x14, #54, .Llf_orig
 	ubfx	x9, x14, #40, #14
 	cbz	x9, .Llf_check_pending
 	sub	w10, w9, #1
@@ -172,6 +173,7 @@ SYM_FUNC_START(tosya_d_lookup_rcu_asm)
 	cbz	x0, .Ldlr_orig
 	get_current_task x13
 	ldr	x14, [x13]
+	tbnz	x14, #54, .Ldlr_orig
 	ubfx	x9, x14, #40, #14
 	cbz	x9, .Ldlr_check_pending
 	sub	w10, w9, #1
@@ -231,6 +233,7 @@ SYM_FUNC_START(\sym)
 	cbz	x0, .Ldl_orig_\@
 	get_current_task x13
 	ldr	x14, [x13]
+	tbnz	x14, #54, .Ldl_orig_\@
 	ubfx	x9, x14, #40, #14
 	cbz	x9, .Ldl_check_pending_\@
 	sub	w10, w9, #1
@@ -299,6 +302,7 @@ SYM_FUNC_START(tosya_d_alloc_parallel_asm)
 	cbz	x0, .Ldap_orig
 	get_current_task x13
 	ldr	x14, [x13]
+	tbnz	x14, #54, .Ldap_orig
 	ubfx	x9, x14, #40, #14
 	cbz	x9, .Ldap_check_pending
 	sub	w10, w9, #1
@@ -395,13 +399,20 @@ SYM_FUNC_START(tosya_evict_asm)
 	cmp	x10, x11
 	b.eq	.Lev_slow
 .Lev_check_dir:
-	ldr	x9, [x0, #OFF_INODE_IOP]
+	ldr	x12, [x0, #OFF_INODE_IOP]
 	adrp	x10, g_dir_pool
 	add	x10, x10, :lo12:g_dir_pool
-	sub	x9, x9, x10
+	sub	x9, x12, x10
 	adrp	x16, tosya_fast
 	add	x16, x16, :lo12:tosya_fast
 	ldr	x11, [x16, #OFF_FAST_DIR_POOL_BYTES]
+	cmp	x9, x11
+	b.lo	.Lev_slow
+	adrp	x10, g_stat_pool
+	add	x10, x10, :lo12:g_stat_pool
+	sub	x9, x12, x10
+	adrp	x11, g_stat_pool_bytes
+	ldr	x11, [x11, :lo12:g_stat_pool_bytes]
 	cmp	x9, x11
 	b.lo	.Lev_slow
 	ldr	x16, [x16, #OFF_ORIG(HOOK_EVICT)]
@@ -449,6 +460,9 @@ SYM_FUNC_START(tosya_unlock_inode_asm)
 	b.ne	.Lui_orig
 	adrp	x10, g_dir_dormant_n
 	ldr	w11, [x10, :lo12:g_dir_dormant_n]
+	cbnz	w11, .Lui_slow
+	adrp	x10, g_stat_dormant_n
+	ldr	w11, [x10, :lo12:g_stat_dormant_n]
 	cbnz	w11, .Lui_slow
 .Lui_orig:
 	adrp	x16, tosya_fast

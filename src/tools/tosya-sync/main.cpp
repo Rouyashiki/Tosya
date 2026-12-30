@@ -25,7 +25,7 @@ void print_usage(const char* prog) {
                        "commands:\n"
                        "  (default)                run background sync daemon\n"
                        "  --once                   sync once and exit\n"
-                       "  ping                     check tosya netlink v11 connectivity\n"
+                       "  ping                     check tosya netlink v12 connectivity\n"
                        "  status                   print tosya kernel status\n"
                        "  refresh                  trigger KAUX_CMD_REFRESH\n"
                        "  explain CALLER TARGET    explain one (caller, target) hiding "

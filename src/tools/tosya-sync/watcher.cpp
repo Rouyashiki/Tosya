@@ -3,6 +3,7 @@
 
 #include "packages.hpp"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/inotify.h>
 #include <sys/signalfd.h>
@@ -13,6 +14,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <string_view>
 #include <utility>
 
 #ifdef __ANDROID__
@@ -60,6 +62,62 @@ void drain_u64(int fd) {
     }
 }
 
+[[nodiscard]] bool is_storage_mount_line(std::string_view line) {
+    static constexpr std::array<std::string_view, 7> kMarkers{
+        "/data/media",           "/mnt/user/",        "/mnt/pass_through/", "/mnt/installer/",
+        "/mnt/androidwritable/", "/storage/emulated", "/mnt/runtime/",
+    };
+    return std::ranges::any_of(kMarkers, [&](std::string_view marker) {
+        return line.find(marker) != std::string_view::npos;
+    });
+}
+
+void fold_line(std::uint64_t& hash, std::string_view line) {
+    if (!is_storage_mount_line(line))
+        return;
+    for (const char raw : line) {
+        hash ^= static_cast<std::uint8_t>(raw);
+        hash *= 0x100000001b3ull;
+    }
+    hash ^= static_cast<std::uint8_t>('\n');
+    hash *= 0x100000001b3ull;
+}
+
+[[nodiscard]] std::uint64_t read_storage_mounts_hash(int fd) {
+    if (fd < 0 || ::lseek(fd, 0, SEEK_SET) < 0)
+        return 0;
+    constexpr std::size_t kMaxMountinfoBytes = std::size_t{2} * 1024 * 1024;
+    constexpr std::size_t kMaxLineBytes = 4096;
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    std::array<char, 4096> buf{};
+    std::string line;
+    line.reserve(256);
+    std::size_t total = 0;
+    while (total < kMaxMountinfoBytes) {
+        const ssize_t n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        total += static_cast<std::size_t>(n);
+        for (ssize_t i = 0; i < n; ++i) {
+            const char c = buf[static_cast<std::size_t>(i)];
+            if (c == '\n') {
+                fold_line(hash, line);
+                line.clear();
+            } else if (line.size() < kMaxLineBytes) {
+                line.push_back(c);
+            }
+        }
+    }
+    if (!line.empty())
+        fold_line(hash, line);
+    return hash;
+}
+
 }  // namespace
 
 Watcher::~Watcher() {
@@ -67,13 +125,15 @@ Watcher::~Watcher() {
 }
 
 void Watcher::close_fds() {
-    for (int* fd : {&inotify_fd_, &debounce_fd_, &retry_fd_, &ce_fd_, &sig_fd_}) {
+    for (int* fd : {&inotify_fd_, &debounce_fd_, &retry_fd_, &ce_fd_, &sig_fd_, &mountinfo_fd_}) {
         if (*fd >= 0) {
             ::close(*fd);
             *fd = -1;
         }
     }
     watches_.clear();
+    mounts_dirty_ = false;
+    storage_mounts_hash_ = 0;
 }
 
 bool Watcher::open(const std::filesystem::path& override_config,
@@ -104,6 +164,16 @@ bool Watcher::open(const std::filesystem::path& override_config,
         log.error(std::string("watcher fd init failed: ") + std::strerror(errno));
         close_fds();
         return false;
+    }
+
+    // Best-effort zero-polling mount table watch for late FUSE storage mounts.
+    // Prime poll_event before reading the baseline hash so a concurrent mount
+    // change cannot be swallowed without waking wait().
+    mountinfo_fd_ = ::open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+    if (mountinfo_fd_ >= 0) {
+        pollfd pfd{.fd = mountinfo_fd_, .events = POLLPRI, .revents = 0};
+        (void)::poll(&pfd, 1, 0);
+        storage_mounts_hash_ = read_storage_mounts_hash(mountinfo_fd_);
     }
 
     ce_unlocked_ = query_ce_available();
@@ -253,15 +323,17 @@ void Watcher::drain_inotify(bool& config_dirty, bool& users_dirty, bool& rearm) 
 
 std::optional<WatchEvent> Watcher::wait() {
     for (;;) {
-        std::array<pollfd, 5> fds{{
+        std::array<pollfd, 6> fds{{
             {.fd = inotify_fd_, .events = POLLIN, .revents = 0},
             {.fd = debounce_fd_, .events = POLLIN, .revents = 0},
             {.fd = retry_fd_, .events = POLLIN, .revents = 0},
             {.fd = ce_fd_, .events = POLLIN, .revents = 0},
             {.fd = sig_fd_, .events = POLLIN, .revents = 0},
+            {.fd = mountinfo_fd_, .events = POLLPRI, .revents = 0},
         }};
+        const nfds_t nfds = mountinfo_fd_ >= 0 ? 6u : 5u;
 
-        const int rc = ::poll(fds.data(), fds.size(), -1);
+        const int rc = ::poll(fds.data(), nfds, -1);
         if (rc < 0) {
             if (errno == EINTR)
                 continue;
@@ -276,6 +348,18 @@ std::optional<WatchEvent> Watcher::wait() {
             if (std::cmp_equal(n, sizeof(si)) && si.ssi_signo == SIGUSR1)
                 return WatchEvent{.kind = WatchEvent::Kind::ManualSync, .app_dirs = {}};
             return WatchEvent{.kind = WatchEvent::Kind::Shutdown, .app_dirs = {}};
+        }
+
+        if (nfds == 6u && (fds[5].revents & (POLLNVAL | POLLHUP)) != 0) {
+            ::close(mountinfo_fd_);
+            mountinfo_fd_ = -1;
+        } else if (nfds == 6u && (fds[5].revents & (POLLPRI | POLLERR)) != 0) {
+            const std::uint64_t next_hash = read_storage_mounts_hash(mountinfo_fd_);
+            if (next_hash != storage_mounts_hash_) {
+                storage_mounts_hash_ = next_hash;
+                mounts_dirty_ = true;
+                arm_debounce();
+            }
         }
 
         if (fds[0].revents & POLLIN) {
@@ -300,6 +384,10 @@ std::optional<WatchEvent> Watcher::wait() {
         if (fds[1].revents & POLLIN) {
             drain_u64(debounce_fd_);
             burst_start_.reset();
+            if (mounts_dirty_) {
+                mounts_dirty_ = false;
+                return WatchEvent{.kind = WatchEvent::Kind::MountsChanged, .app_dirs = {}};
+            }
             return WatchEvent{.kind = WatchEvent::Kind::ConfigOrPackages, .app_dirs = {}};
         }
 

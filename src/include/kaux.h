@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * kaux.h - Generic Netlink v11 wire format shared between tosya.ko and userspace.
+ * kaux.h - Generic Netlink v12 wire format shared between tosya.ko and userspace.
  *
  * RULES begins with declared counts and carries typed UID, dictionary and
  * relation batches. END validates and publishes the whole candidate.
@@ -24,7 +24,7 @@
 #endif
 
 #define KAUX_FAMILY_NAME "tosya"
-#define KAUX_FAMILY_VERSION 11u
+#define KAUX_FAMILY_VERSION 12u
 #define KAUX_BATCH_BYTES 32768u
 #define KAUX_MAX_UID_PAIRS 65536u
 #define KAUX_MAX_PACKAGE_PAIRS 65536u
@@ -99,10 +99,15 @@ struct kaux_policy_rec {
 	uint32_t target;
 };
 
+/* Dictionary name flags in kaux_name_rec.flags. */
+#define KAUX_NAME_F_DATA_APP 0x1u /* package codePath lives under /data/app/ */
+#define KAUX_NAME_F_VALID KAUX_NAME_F_DATA_APP
+
 /* Sequential one-based dictionary IDs, followed by padded name bytes. */
 struct kaux_name_rec {
 	uint32_t name_id;
-	uint32_t name_len;
+	uint16_t name_len;
+	uint16_t flags; /* KAUX_NAME_F_* */
 };
 
 /* A package relation references an existing dictionary ID. */

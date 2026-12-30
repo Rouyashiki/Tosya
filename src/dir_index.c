@@ -139,12 +139,14 @@ static int dir_group_build_table(const struct dir_names *set,
 				 const u32 *pair_tab, u32 pair_bits,
 				 u16 *group_map, u64 *caller_bm,
 				 u32 **gpairs_out, u32 *ngpairs_out,
-				 u16 *wild_group_out, u16 *ngroups_out)
+				 u16 *wild_group_out, u16 *ngroups_out,
+				 struct dir_stat_table **stat_tab_out)
 {
 	const u32 slots = 1u << pair_bits;
 	const u32 npairs = dir_pair_count(pair_tab, pair_bits);
 	u32 *raw = NULL, *wild = NULL, *merged = NULL, *gents = NULL;
 	struct dir_group_meta *metas = NULL;
+	struct dir_stat_table *st = NULL;
 	u32 nraw = 0, nwild = 0, nents_used = 0, nents_cap = 0;
 	u32 ngpairs = 0;
 	u16 wild_group = DIR_GROUP_NONE, ngroups = 0;
@@ -155,6 +157,8 @@ static int dir_group_build_table(const struct dir_names *set,
 	*ngroups_out = 0;
 	*ngpairs_out = 0;
 	*gpairs_out = NULL;
+	if (stat_tab_out != NULL)
+		*stat_tab_out = NULL;
 	for (i = 0; i < TOSYA_APP_SPAN; i++)
 		group_map[i] = DIR_GROUP_NONE;
 	memset(caller_bm, 0,
@@ -302,10 +306,36 @@ static int dir_group_build_table(const struct dir_names *set,
 			kvzalloc((size_t)nents_used * sizeof(u32), GFP_KERNEL);
 		if (*gpairs_out == NULL)
 			goto out;
+		if (stat_tab_out != NULL && ngroups > 0u) {
+			const size_t st_bytes =
+				sizeof(*st) +
+				(size_t)ngroups * 2u * sizeof(u32);
+
+			st = kvzalloc(st_bytes, GFP_KERNEL);
+			if (st == NULL) {
+				kvfree(*gpairs_out);
+				*gpairs_out = NULL;
+				goto out;
+			}
+			st->wild_group = wild_group;
+			st->ngroups = ngroups;
+		}
 		for (g = 0; g < ngroups; g++) {
-			for (k = 0; k < metas[g].len; k++)
-				(*gpairs_out)[ngpairs++] = DIR_PAIR_MAKE(
-					g, gents[metas[g].off + k] + 1u);
+			u32 app_cnt = 0u;
+
+			for (k = 0; k < metas[g].len; k++) {
+				const u32 ent_id = gents[metas[g].off + k];
+
+				(*gpairs_out)[ngpairs++] =
+					DIR_PAIR_MAKE(g, ent_id + 1u);
+				if (st != NULL && (set->ent[ent_id].flags &
+						   DIR_NAME_F_DATA_APP) != 0u)
+					app_cnt++;
+			}
+			if (st != NULL) {
+				st->counts[g] = metas[g].len;
+				st->counts[ngroups + g] = app_cnt;
+			}
 		}
 	}
 	if (wild_group != DIR_GROUP_NONE) {
@@ -320,6 +350,8 @@ static int dir_group_build_table(const struct dir_names *set,
 	*ngpairs_out = ngpairs;
 	*wild_group_out = wild_group;
 	*ngroups_out = ngroups;
+	if (stat_tab_out != NULL)
+		*stat_tab_out = st;
 	rc = 0;
 out:
 	kvfree(gents);
@@ -332,19 +364,42 @@ out:
 
 int dir_names_group_build(struct dir_names *set)
 {
+	struct dir_stat_table **main_stat =
+		(!set->has_derived && set->has_pkg) ? &set->stat_tab : NULL;
 	int rc = dir_group_build_table(set, set->pair, set->pair_bits,
 				       set->group_map, set->caller_bm,
 				       &set->gpairs, &set->ngpairs,
-				       &set->wild_group, &set->ngroups);
+				       &set->wild_group, &set->ngroups,
+				       main_stat);
 	if (rc != 0)
 		return rc;
 	if (set->has_derived) {
-		rc = dir_group_build_table(
-			set, set->pkg_pair, set->pkg_pair_bits,
-			set->pkg.group_map, set->pkg.caller_bm,
-			&set->pkg.gpairs, &set->pkg.ngpairs,
-			&set->pkg.wild_group, &set->pkg.ngroups);
+		rc = dir_group_build_table(set, set->pkg_pair,
+					   set->pkg_pair_bits,
+					   set->pkg.group_map,
+					   set->pkg.caller_bm, &set->pkg.gpairs,
+					   &set->pkg.ngpairs,
+					   &set->pkg.wild_group,
+					   &set->pkg.ngroups, &set->stat_tab);
 		if (rc != 0) {
+			kvfree(set->gpairs);
+			set->gpairs = NULL;
+			set->ngpairs = 0;
+			return rc;
+		}
+	}
+	if (set->has_pkg) {
+		rc = dir_group_build_table(
+			set, set->uid_pair, set->uid_pair_bits,
+			set->uid.group_map, set->uid.caller_bm,
+			&set->uid.gpairs, &set->uid.ngpairs,
+			&set->uid.wild_group, &set->uid.ngroups, NULL);
+		if (rc != 0) {
+			kvfree(set->stat_tab);
+			set->stat_tab = NULL;
+			kvfree(set->pkg.gpairs);
+			set->pkg.gpairs = NULL;
+			set->pkg.ngpairs = 0;
 			kvfree(set->gpairs);
 			set->gpairs = NULL;
 			set->ngpairs = 0;
@@ -426,12 +481,25 @@ struct dir_index *dir_index_build_scoped(const struct dir_names *set,
 					 u32 budget, int *error)
 {
 	const bool use_pkg = (scope == DIR_SCOPE_PACKAGE && set->has_derived);
-	const u16 *group_map = use_pkg ? set->pkg.group_map : set->group_map;
-	const u64 *caller_bm = use_pkg ? set->pkg.caller_bm : set->caller_bm;
-	const u16 wild_group = use_pkg ? set->pkg.wild_group : set->wild_group;
-	const u16 ngroups = use_pkg ? set->pkg.ngroups : set->ngroups;
-	const u32 *gpairs = use_pkg ? set->pkg.gpairs : set->gpairs;
-	const u32 ngpairs = use_pkg ? set->pkg.ngpairs : set->ngpairs;
+	const bool use_uid = (scope == DIR_SCOPE_UID && set->has_pkg);
+	const u16 *group_map = use_pkg ? set->pkg.group_map :
+			       use_uid ? set->uid.group_map :
+					 set->group_map;
+	const u64 *caller_bm = use_pkg ? set->pkg.caller_bm :
+			       use_uid ? set->uid.caller_bm :
+					 set->caller_bm;
+	const u16 wild_group = use_pkg ? set->pkg.wild_group :
+			       use_uid ? set->uid.wild_group :
+					 set->wild_group;
+	const u16 ngroups = use_pkg ? set->pkg.ngroups :
+			    use_uid ? set->uid.ngroups :
+				      set->ngroups;
+	const u32 *gpairs = use_pkg ? set->pkg.gpairs :
+			    use_uid ? set->uid.gpairs :
+				      set->gpairs;
+	const u32 ngpairs = use_pkg ? set->pkg.ngpairs :
+			    use_uid ? set->uid.ngpairs :
+				      set->ngpairs;
 	const u32 nent = set->nent;
 	const u32 entries = nent != 0u ? nent : 1u;
 	struct dir_ent_meta *meta =

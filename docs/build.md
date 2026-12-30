@@ -135,7 +135,7 @@ bash scripts/run-hosttest.sh
 The suite also checks repeated directory publication and the soft-reboot callback's
 process-identity checks. The latter can be run alone with `python3 scripts/test-soft-reboot.py`.
 
-Build the v11 serializer, rule expansion and synchronizer tests with the host compiler.
+Build the v12 serializer, rule expansion and synchronizer tests with the host compiler.
 The synchronizer test requires a fresh absolute temporary directory.
 
 ```sh
@@ -149,5 +149,5 @@ TOSYA_SYNC_BIN="$PWD/build/tools-host/tosya-sync" bash scripts/test-hot-update.s
 ```
 
 The directory transaction regression includes 33,149 combined relations and allocation
-failure rollback. The v11 Netlink QEMU mode also exercises this dataset with six
+failure rollback. The v12 Netlink QEMU mode also exercises this dataset across
 protected parent directories and checks that an incomplete replacement retains it.

@@ -9,11 +9,21 @@
 /* TOSYA_DIR_BEGIN: lifted by scripts/extract_dir.py */
 #define DIR_ALIGN(p) ((u8 *)(((unsigned long)(p) + 7ul) & ~7ul))
 
+#define DIR_NAME_F_DATA_APP 0x1u
+#define DIR_NAME_F_VALID DIR_NAME_F_DATA_APP
+
+#define DIR_STAGE_PKG (1u << 0)
+#define DIR_STAGE_UID (1u << 1)
+
+#define TOSYA_STAT_MAX 4u
+
 struct dir_ent {
 	u64 hash;
 	const u8 *mask_ptr;
 	u32 len;
 	u32 name_off;
+	u16 flags; /* DIR_NAME_F_* */
+	u16 pad;
 };
 
 /* Single-cacheline 3-way bucket index parameters. */
@@ -35,6 +45,17 @@ struct dir_ent {
 enum dir_scope {
 	DIR_SCOPE_ALL = 0,
 	DIR_SCOPE_PACKAGE = 1,
+	DIR_SCOPE_UID = 2,
+};
+
+static inline u32 dir_scope_merge(u32 a, u32 b)
+{
+	return a == b ? a : DIR_SCOPE_ALL;
+}
+
+enum dir_stat_kind {
+	DIR_STAT_NONE = 0,
+	DIR_STAT_USER_DATA = 1,
 };
 
 struct dir_group_view {
@@ -46,6 +67,18 @@ struct dir_group_view {
 	u64 caller_bm[(TOSYA_APP_SPAN + 63u) / 64u];
 };
 
+/*
+ * RCU-freed per-group hidden counts for O(1) getattr() adjustment:
+ *   counts[0 .. ngroups - 1]          = hidden package entries (pkg_hidden)
+ *   counts[ngroups .. 2*ngroups - 1]  = hidden /data/app entries (app_hidden)
+ */
+struct dir_stat_table {
+	u16 wild_group;
+	u16 ngroups;
+	struct rcu_head rcu;
+	u32 counts[];
+};
+
 /* Immutable published name set; released via RCU once replaced. */
 struct dir_names {
 	u64 key0;
@@ -53,21 +86,28 @@ struct dir_names {
 	u32 nent;
 	u32 pair_bits;
 	u32 pkg_pair_bits;
+	u32 pkg_ci_pair_bits;
+	u32 uid_pair_bits;
 	u32 arena_bytes;
 	u32 key_words[4];
 	u32 ngpairs;
 	u16 wild_group;
 	u16 ngroups;
 	bool has_derived;
+	bool has_pkg;
 	struct dir_ent *ent; // [nent]
 	u32 *pair; // [1 << pair_bits], DIR_PAIR_MAKE(app, ent + 1), 0 = empty
 	u32 *pkg_pair; // [1 << pkg_pair_bits] when has_derived is true
+	u32 *pkg_ci_pair; // [1 << pkg_ci_pair_bits] when has_pkg is true (ASCII-ci)
+	u32 *uid_pair; // [1 << uid_pair_bits] when has_pkg is true
 	u8 *arena; // name bytes + zeroed TOSYA_NAME_MAX tail
 	u16 *group_map; // [TOSYA_APP_SPAN] shared across all parent dir_index instances
 	u32 *gpairs; // [ngpairs] deduplicated DIR_PAIR_MAKE(group_id, ent + 1)
 	u64 caller_bm[(TOSYA_APP_SPAN + 63u) /
 		      64u]; // 1.25KB bitmap for single-group fast path
 	struct dir_group_view pkg;
+	struct dir_group_view uid;
+	struct dir_stat_table *stat_tab; // RCU-reclaimed per-group stat counts
 	struct rcu_head rcu;
 };
 
@@ -130,6 +170,10 @@ enum dir_guard_state {
 struct dir_guard {
 	struct inode_operations
 		iop; // per-parent copy (offset 0 so (dir_guard *)i_op == g)
+#ifdef __KERNEL__
+	struct file_operations fop; // per-parent copy when filter_readdir is set
+	const struct file_operations *orig_fop;
+#endif
 	struct dir_index __rcu *idx;
 	struct inode *inode; // observed pointer while LIVE, no igrab()
 	struct super_block
@@ -141,6 +185,24 @@ struct dir_guard {
 	dev_t dev;
 	u32 state; // enum dir_guard_state
 	u32 scope; // enum dir_scope
+	u8 stat_kind; // enum dir_stat_kind
+	u8 filter_readdir; // 1 = filter hidden names in iterate_shared/iterate
+	u8 casefold; // 1 = ASCII-ci lookup + live d_op->d_hash (external storage / FS_CASEFOLD_FL)
+};
+
+/*
+ * Lightweight stat-only guard for /data/app: lives outside g_dir_pool so hot
+ * path lookup_fast/d_lookup/d_alloc_parallel checks never fire on /data/app.
+ */
+struct stat_guard {
+	struct inode_operations
+		iop; // offset 0 so (struct stat_guard *)i_op == sg
+	struct inode *inode; // observed pointer while LIVE, no igrab()
+	struct super_block *sb;
+	const struct inode_operations *orig;
+	u64 ino;
+	dev_t dev;
+	u32 state; // enum dir_guard_state
 };
 
 /* Paths are pinned only while preparing/publishing one rule transaction. */
@@ -148,6 +210,8 @@ struct dir_parent {
 	struct inode *inode;
 	struct dentry *dentry;
 	u32 scope;
+	u8 stat_kind;
+	u8 filter_readdir;
 #ifdef __KERNEL__
 	struct path path;
 #endif
@@ -157,13 +221,15 @@ struct dir_parent {
 struct dir_stage {
 	u32 app;
 	u32 name_id;
-	u8 is_pkg;
+	u8 kind; // DIR_STAGE_PKG | DIR_STAGE_UID
 };
 
 struct dir_stage_name {
 	u64 hash;
 	u32 len;
 	u32 off;
+	u16 flags; // DIR_NAME_F_*
+	u16 pad;
 };
 
 struct dir_mask_blob {
@@ -183,6 +249,10 @@ extern unsigned long g_dir_pool_bytes;
 extern u32 g_dir_pool_hwm;
 extern u32 g_dir_live_count;
 extern u32 g_dir_dormant_n;
+extern struct stat_guard g_stat_pool[TOSYA_STAT_MAX];
+extern unsigned long g_stat_pool_bytes;
+extern u32 g_stat_pool_hwm;
+extern u32 g_stat_dormant_n;
 extern bool g_dir_pinned;
 #ifdef __KERNEL__
 extern struct mutex g_dir_lock;
@@ -211,6 +281,10 @@ static inline u32 dir_caller_app(void)
 {
 	u32 tag;
 
+#ifdef __KERNEL__
+	if (unlikely(tosya_tag_in_readdir()))
+		return POLICY_ID_NONE;
+#endif
 	if (__kuid_val(current_fsuid()) == 0u)
 		return POLICY_ID_NONE;
 	tag = tosya_tag_app();
@@ -344,12 +418,15 @@ static inline u64 dir_tail8(const u8 *name, u32 len)
 
 void tosya_dir_key_get(u32 out[4]);
 u64 dir_hash(const u8 *name, u32 len);
+u64 dir_hash_ci(const u8 *name, u32 len);
+bool dir_memeq_ci(const u8 *a, const u8 *b, u32 len);
 void dir_mask_make(const u32 key[4], u64 name_hash, const u8 *name, u32 len,
 		   u8 *out);
 int dir_mask_pool_get(const struct dir_names *set, u64 hash, const u8 *name,
 		      u32 len, u64 gen, const u8 **out);
 void dir_mask_pool_retire_old(u64 live_gen, u8 ***out_ptrs, u32 *out_n);
 u32 dir_vfs_hash(const struct dentry *parent, const u8 *name, u32 len);
+u32 dir_vfs_hash_live(const struct dentry *parent, const u8 *name, u32 len);
 u32 dir_pair_hash(u32 app, u64 hash, u32 len);
 
 static inline bool dir_index_caller(const struct dir_index *ix, u32 app)
@@ -446,17 +523,29 @@ struct dir_index *dir_index_build(const struct dir_names *set,
 				  const struct dentry *parent,
 				  const struct dir_guard *replace);
 
+int dir_guard_add_inode_ex(struct inode *inode, struct dentry *dentry,
+			   u32 scope, u8 stat_kind, bool filter_readdir);
 int dir_guard_add_inode_scoped(struct inode *inode, struct dentry *dentry,
 			       u32 scope);
 int dir_guard_add_inode(struct inode *inode, struct dentry *dentry);
+int stat_guard_add_inode(struct inode *inode);
+void tosya_stat_adjust(u32 hidden, u32 *nlink, u64 *size, u64 *blocks,
+		       u32 blksize);
+u32 dir_caller_hidden_count(u32 app, bool data_app);
 void dir_rebuild_pending(void);
 void dir_stage_reset(void);
+int dir_stage_add_ex(u32 app, const u8 *name, u32 len, u8 kind, u16 name_flags);
 int dir_stage_add_kind(u32 app, const u8 *name, u32 len, bool is_pkg);
 int dir_stage_add(u32 app, const u8 *name, u32 len);
 struct dir_transaction;
 int dir_names_prepare(struct dir_transaction **out);
 int dir_names_prepare_parents(struct dir_transaction **out,
 			      struct dir_parent *parents, u32 nparents);
+#ifdef __KERNEL__
+int dir_names_prepare_parents_ex(struct dir_transaction **out,
+				 struct dir_parent *parents, u32 nparents,
+				 const struct path *stat_path);
+#endif
 int tosya_dir_collect_parents(struct dir_parent **parents, u32 *nparents);
 void dir_rules_set_source_counts(struct dir_transaction *tx, u32 names,
 				 u32 packages, u32 uids);

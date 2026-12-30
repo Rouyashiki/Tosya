@@ -48,7 +48,8 @@ void tosya_dir_key_get(u32 out[4])
 	memcpy(out, g_dir_key, sizeof(g_dir_key));
 }
 
-static int dir_register_path(const char *path, u32 scope)
+static int dir_register_path(const char *path, u32 scope, u8 stat_kind,
+			     bool filter_readdir)
 {
 	struct inode *inode;
 	struct path p;
@@ -64,13 +65,37 @@ static int dir_register_path(const char *path, u32 scope)
 	}
 	down_write(&g_dir_sem);
 	mutex_lock(&g_dir_lock);
-	rc = dir_guard_add_inode_scoped(inode, p.dentry, scope);
+	rc = dir_guard_add_inode_ex(inode, p.dentry, scope, stat_kind,
+				    filter_readdir);
 	if (rc != 0)
 		pr_info("tosya: parent %s not protected: %d\n", path, rc);
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
 	path_put(&p);
 	return rc;
+}
+
+static void dir_register_stat_path(const char *path)
+{
+	struct inode *inode;
+	struct path p;
+	int rc;
+
+	rc = kern_path(path, LOOKUP_FOLLOW, &p);
+	if (rc != 0)
+		return;
+	inode = d_backing_inode(p.dentry);
+	if (inode != NULL && S_ISDIR(inode->i_mode)) {
+		down_write(&g_dir_sem);
+		mutex_lock(&g_dir_lock);
+		rc = stat_guard_add_inode(inode);
+		if (rc != 0)
+			pr_info("tosya: stat parent %s not protected: %d\n",
+				path, rc);
+		mutex_unlock(&g_dir_lock);
+		up_write(&g_dir_sem);
+	}
+	path_put(&p);
 }
 
 struct dir_scan {
@@ -122,7 +147,8 @@ static dir_scan_ret dir_scan_actor(struct dir_context *ctx, const char *name,
  * what gets registered.
  */
 static int dir_collect_path(const char *name, struct dir_parent *parents,
-			    u32 *n, u32 cap, u32 scope)
+			    u32 *n, u32 cap, u32 scope, u8 stat_kind,
+			    bool filter_readdir)
 {
 	struct path path;
 	struct inode *inode;
@@ -145,8 +171,12 @@ static int dir_collect_path(const char *name, struct dir_parent *parents,
 	for (i = 0; i < *n; i++)
 		if (parents[i].inode == inode) {
 			path_put(&path);
-			if (scope == DIR_SCOPE_ALL)
-				parents[i].scope = DIR_SCOPE_ALL;
+			parents[i].scope =
+				dir_scope_merge(parents[i].scope, scope);
+			if (stat_kind != DIR_STAT_NONE)
+				parents[i].stat_kind = stat_kind;
+			if (filter_readdir)
+				parents[i].filter_readdir = 1u;
 			return 0;
 		}
 	if (*n >= cap) {
@@ -158,7 +188,79 @@ static int dir_collect_path(const char *name, struct dir_parent *parents,
 	parents[*n].inode = inode;
 	parents[*n].dentry = path.dentry;
 	parents[*n].scope = scope;
+	parents[*n].stat_kind = stat_kind;
+	parents[*n].filter_readdir = filter_readdir ? 1u : 0u;
 	(*n)++;
+	return 0;
+}
+
+static int dir_add_or_collect(const char *path, struct dir_parent *parents,
+			      u32 *n, u32 cap, u32 scope, u8 stat_kind,
+			      bool filter_readdir)
+{
+	if (parents != NULL)
+		return dir_collect_path(path, parents, n, cap, scope, stat_kind,
+					filter_readdir);
+	(void)dir_register_path(path, scope, stat_kind, filter_readdir);
+	return 0;
+}
+
+static int dir_collect_storage_user(const char *uid_str,
+				    struct dir_parent *parents, u32 *n, u32 cap)
+{
+	static const char *const subdirs[] = { "data", "obb", "media" };
+	static const char *const fuse_roots[] = {
+		"/mnt/user",
+		"/mnt/pass_through",
+		"/mnt/installer",
+		"/mnt/androidwritable",
+	};
+	static const char *const runtime_roots[] = {
+		"/mnt/runtime/default/emulated",
+		"/mnt/runtime/read/emulated",
+		"/mnt/runtime/write/emulated",
+		"/mnt/runtime/full/emulated",
+	};
+	char path[DIR_PATH_MAX];
+	size_t s, r;
+	int rc;
+
+	for (s = 0; s < ARRAY_SIZE(subdirs); s++) {
+		snprintf(path, sizeof(path), "/data/media/%s/Android/%s",
+			 uid_str, subdirs[s]);
+		rc = dir_add_or_collect(path, parents, n, cap,
+					DIR_SCOPE_PACKAGE, DIR_STAT_NONE, true);
+		if (rc == -ENOMEM)
+			return rc;
+
+		for (r = 0; r < ARRAY_SIZE(fuse_roots); r++) {
+			snprintf(path, sizeof(path),
+				 "%s/%s/emulated/%s/Android/%s", fuse_roots[r],
+				 uid_str, uid_str, subdirs[s]);
+			rc = dir_add_or_collect(path, parents, n, cap,
+						DIR_SCOPE_PACKAGE,
+						DIR_STAT_NONE, true);
+			if (rc == -ENOMEM)
+				return rc;
+		}
+
+		snprintf(path, sizeof(path), "/storage/emulated/%s/Android/%s",
+			 uid_str, subdirs[s]);
+		rc = dir_add_or_collect(path, parents, n, cap,
+					DIR_SCOPE_PACKAGE, DIR_STAT_NONE, true);
+		if (rc == -ENOMEM)
+			return rc;
+
+		for (r = 0; r < ARRAY_SIZE(runtime_roots); r++) {
+			snprintf(path, sizeof(path), "%s/%s/Android/%s",
+				 runtime_roots[r], uid_str, subdirs[s]);
+			rc = dir_add_or_collect(path, parents, n, cap,
+						DIR_SCOPE_PACKAGE,
+						DIR_STAT_NONE, true);
+			if (rc == -ENOMEM)
+				return rc;
+		}
+	}
 	return 0;
 }
 
@@ -185,14 +287,10 @@ static noinline struct file *__nocfi dir_filp_open_call(tosya_filp_open_t fn,
 	return fn(filename, flags, mode);
 }
 
-static int dir_scan_users(const char *root, struct dir_parent *parents, u32 *n,
-			  u32 cap, u32 scope)
+static int dir_scan_fill_root(struct dir_scan *s, const char *root)
 {
-	struct dir_scan *s;
-	struct file *f;
 	tosya_filp_open_t open;
-	char path[DIR_PATH_MAX];
-	u32 i;
+	struct file *f;
 	int rc;
 
 	open = dir_filp_open();
@@ -204,33 +302,79 @@ static int dir_scan_users(const char *root, struct dir_parent *parents, u32 *n,
 	f = dir_filp_open_call(open, root, O_RDONLY | O_DIRECTORY, 0);
 	if (IS_ERR(f))
 		return PTR_ERR(f) == -ENOMEM ? -ENOMEM : 0;
-	s = kvzalloc(sizeof(*s), GFP_KERNEL);
-	if (!s) {
-		filp_close(f, NULL);
-		return -ENOMEM;
-	}
 	s->ctx.actor = dir_scan_actor;
+	s->ctx.pos = 0;
 	rc = iterate_dir(f, &s->ctx);
 	filp_close(f, NULL);
-	if (rc) {
-		kvfree(s);
+	if (rc)
 		return rc == -ENOMEM ? -ENOMEM : 0;
-	}
 	if (s->error == -E2BIG)
 		pr_warn_once(
 			"tosya: %s has more than %u numeric user directories; extra entries skipped\n",
 			root, DIR_SCAN_MAX);
+	return 0;
+}
 
+static int dir_scan_users(const char *root, struct dir_parent *parents, u32 *n,
+			  u32 cap, u32 scope, u8 stat_kind)
+{
+	struct dir_scan *s;
+	char path[DIR_PATH_MAX];
+	u32 i;
+	int rc;
+
+	s = kvzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	rc = dir_scan_fill_root(s, root);
+	if (rc) {
+		kvfree(s);
+		return rc;
+	}
 	for (i = 0; i < s->n; i++) {
 		snprintf(path, sizeof(path), "%s/%s", root, s->name[i]);
-		if (parents) {
-			rc = dir_collect_path(path, parents, n, cap, scope);
-			if (rc == -ENOMEM) {
-				kvfree(s);
-				return rc;
+		rc = dir_add_or_collect(path, parents, n, cap, scope, stat_kind,
+					false);
+		if (rc == -ENOMEM) {
+			kvfree(s);
+			return rc;
+		}
+	}
+	kvfree(s);
+	return 0;
+}
+
+static int dir_scan_storage_users(struct dir_parent *parents, u32 *n, u32 cap)
+{
+	struct dir_scan *s;
+	u32 i, j;
+	int rc;
+
+	s = kvzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	rc = dir_scan_fill_root(s, "/data/user");
+	if (!rc)
+		rc = dir_scan_fill_root(s, "/mnt/user");
+	if (rc) {
+		kvfree(s);
+		return rc;
+	}
+	for (i = 0; i < s->n; i++) {
+		bool dup = false;
+
+		for (j = 0; j < i; j++) {
+			if (strcmp(s->name[j], s->name[i]) == 0) {
+				dup = true;
+				break;
 			}
-		} else {
-			(void)dir_register_path(path, scope);
+		}
+		if (dup)
+			continue;
+		rc = dir_collect_storage_user(s->name[i], parents, n, cap);
+		if (rc == -ENOMEM) {
+			kvfree(s);
+			return rc;
 		}
 	}
 	kvfree(s);
@@ -239,7 +383,7 @@ static int dir_scan_users(const char *root, struct dir_parent *parents, u32 *n,
 
 int tosya_dir_collect_parents(struct dir_parent **parents, u32 *nparents)
 {
-	const u32 cap = 2u * DIR_SCAN_MAX + 2u;
+	const u32 cap = TOSYA_DIR_MAX;
 	struct dir_parent *found;
 	u32 n = 0, i;
 	int rc;
@@ -250,16 +394,29 @@ int tosya_dir_collect_parents(struct dir_parent **parents, u32 *nparents)
 	found = kvzalloc(cap * sizeof(*found), GFP_KERNEL);
 	if (!found)
 		return -ENOMEM;
-	rc = dir_scan_users("/data/user", found, &n, cap, DIR_SCOPE_PACKAGE);
+	rc = dir_scan_users("/data/user", found, &n, cap, DIR_SCOPE_PACKAGE,
+			    DIR_STAT_USER_DATA);
 	if (!rc)
 		rc = dir_scan_users("/data/user_de", found, &n, cap,
-				    DIR_SCOPE_PACKAGE);
+				    DIR_SCOPE_PACKAGE, DIR_STAT_USER_DATA);
+	if (!rc)
+		rc = dir_scan_users("/data/misc/profiles/cur", found, &n, cap,
+				    DIR_SCOPE_PACKAGE, DIR_STAT_USER_DATA);
+	if (!rc)
+		rc = dir_collect_path("/data/misc/profiles/ref", found, &n, cap,
+				      DIR_SCOPE_PACKAGE, DIR_STAT_USER_DATA,
+				      false);
+	if (!rc)
+		rc = dir_collect_path("/sys/fs/cgroup", found, &n, cap,
+				      DIR_SCOPE_UID, DIR_STAT_NONE, false);
 	if (!rc)
 		rc = dir_collect_path("/sys/fs/cgroup/apps", found, &n, cap,
-				      DIR_SCOPE_ALL);
+				      DIR_SCOPE_UID, DIR_STAT_NONE, false);
 	if (!rc)
 		rc = dir_collect_path("/sys/fs/cgroup/system", found, &n, cap,
-				      DIR_SCOPE_ALL);
+				      DIR_SCOPE_UID, DIR_STAT_NONE, false);
+	if (!rc)
+		rc = dir_scan_storage_users(found, &n, cap);
 	if (rc) {
 		for (i = 0; i < n; i++)
 			path_put(&found[i].path);
@@ -286,15 +443,32 @@ void tosya_dir_refresh(void)
 		return;
 	}
 	mutex_lock(&g_dir_refresh_lock);
-	dir_scan_users("/data/user", NULL, NULL, 0, DIR_SCOPE_PACKAGE);
-	dir_scan_users("/data/user_de", NULL, NULL, 0, DIR_SCOPE_PACKAGE);
+	dir_register_stat_path("/data/app");
+	dir_scan_users("/data/user", NULL, NULL, 0, DIR_SCOPE_PACKAGE,
+		       DIR_STAT_USER_DATA);
+	dir_scan_users("/data/user_de", NULL, NULL, 0, DIR_SCOPE_PACKAGE,
+		       DIR_STAT_USER_DATA);
+	dir_scan_users("/data/misc/profiles/cur", NULL, NULL, 0,
+		       DIR_SCOPE_PACKAGE, DIR_STAT_USER_DATA);
+	dir_register_path("/data/misc/profiles/ref", DIR_SCOPE_PACKAGE,
+			  DIR_STAT_USER_DATA, false);
 	/*
-	 * The cgroup trees a running package is listed under. The entries there are uid_<n>, and the name
-	 * is what leaks -- an app zygote reaches them with search only. Registering the directory makes the
-	 * same name set answer them, and the index is the parent's, so the kernel's own hash is compared.
+	 * The cgroup trees a running package is listed under. The entries there
+	 * are uid_<n>, scoped strictly to DIR_SCOPE_UID so cgroup control files
+	 * and package names are never matched.
 	 */
-	dir_register_path("/sys/fs/cgroup/apps", DIR_SCOPE_ALL);
-	dir_register_path("/sys/fs/cgroup/system", DIR_SCOPE_ALL);
+	dir_register_path("/sys/fs/cgroup", DIR_SCOPE_UID, DIR_STAT_NONE,
+			  false);
+	dir_register_path("/sys/fs/cgroup/apps", DIR_SCOPE_UID, DIR_STAT_NONE,
+			  false);
+	dir_register_path("/sys/fs/cgroup/system", DIR_SCOPE_UID, DIR_STAT_NONE,
+			  false);
+	/*
+	 * External storage package directories under Android/{data,obb,media}:
+	 * guard both lower /data/media and upper FUSE /mnt/user views with
+	 * lookup masking, write blocking, and readdir filtering.
+	 */
+	(void)dir_scan_storage_users(NULL, NULL, 0);
 	mutex_unlock(&g_dir_refresh_lock);
 	tosya_status_set_hidden(dir_name_count(), dir_guard_count());
 	pr_info("tosya: %u directory(ies) protected, %u hidden name(s)\n",
@@ -311,21 +485,31 @@ void tosya_dir_names_reset(void)
  * uid; the app id inside it is what the query is keyed by, exactly as the uid
  * policy is.
  */
-int tosya_dir_name_add(u32 caller, const u8 *name, u32 len)
+int tosya_dir_name_add_flags(u32 caller, const u8 *name, u32 len, u16 flags)
 {
 	u32 app;
 	int rc;
 
+#ifdef __KERNEL__
+	BUILD_BUG_ON(DIR_NAME_F_DATA_APP != KAUX_NAME_F_DATA_APP);
+	BUILD_BUG_ON(DIR_NAME_F_VALID != KAUX_NAME_F_VALID);
+#endif
 	if (len == 0 || len > TOSYA_NAME_MAX ||
+	    (flags & ~DIR_NAME_F_VALID) != 0u ||
 	    !tosya_package_name_ok(name, len))
 		return -EINVAL;
 	rc = dir_caller_app_of(caller, &app);
 	if (rc != 0)
 		return rc;
-	rc = dir_stage_add_kind(app, name, len, true);
+	rc = dir_stage_add_ex(app, name, len, DIR_STAGE_PKG, flags);
 	if (rc == 0 && g_dir_stage_n > 65536u)
 		return -E2BIG;
 	return rc;
+}
+
+int tosya_dir_name_add(u32 caller, const u8 *name, u32 len)
+{
+	return tosya_dir_name_add_flags(caller, name, len, 0u);
 }
 
 /* "uid_<decimal>": the name a cgroup gives the directory of one uid. */
@@ -355,6 +539,10 @@ int tosya_dir_rules_prepare(const u32 *pairs, u32 npairs,
 	u32 i, derived;
 	struct dir_parent *parents;
 	u32 nparents;
+#ifdef __KERNEL__
+	struct path stat_path;
+	bool has_stat = false;
+#endif
 	int rc;
 	*out = NULL;
 	if (npairs > 65536u || (npairs && pairs == NULL)) {
@@ -368,7 +556,7 @@ int tosya_dir_rules_prepare(const u32 *pairs, u32 npairs,
 		if (rc)
 			goto fail;
 		len = dir_uid_name(pairs[2u * i + 1u], name);
-		rc = dir_stage_add_kind(app, name, len, false);
+		rc = dir_stage_add_ex(app, name, len, DIR_STAGE_UID, 0u);
 		if (rc)
 			goto fail;
 	}
@@ -376,7 +564,21 @@ int tosya_dir_rules_prepare(const u32 *pairs, u32 npairs,
 	rc = tosya_dir_collect_parents(&parents, &nparents);
 	if (rc)
 		goto fail;
+#ifdef __KERNEL__
+	if (tosya_dir_evict_ready() &&
+	    kern_path("/data/app", LOOKUP_FOLLOW, &stat_path) == 0) {
+		struct inode *si = d_backing_inode(stat_path.dentry);
+
+		if (si != NULL && S_ISDIR(si->i_mode))
+			has_stat = true;
+		else
+			path_put(&stat_path);
+	}
+	rc = dir_names_prepare_parents_ex(out, parents, nparents,
+					  has_stat ? &stat_path : NULL);
+#else
 	rc = dir_names_prepare_parents(out, parents, nparents);
+#endif
 	if (rc)
 		goto fail;
 	dir_rules_set_source_counts(*out, package_names, package_pairs,

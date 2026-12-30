@@ -18,6 +18,7 @@ struct WatchEvent {
         ConfigOrPackages,
         UsersChanged,
         AppDirsChanged,
+        MountsChanged,
         CeUnlocked,
         Retry,
         ManualSync,
@@ -77,6 +78,7 @@ private:
     int retry_fd_ = -1;
     int ce_fd_ = -1;
     int sig_fd_ = -1;
+    int mountinfo_fd_ = -1;
 
     std::filesystem::path override_config_;
     std::filesystem::path packages_xml_;
@@ -88,6 +90,8 @@ private:
     std::vector<std::string> pending_app_dirs_;
     std::optional<std::chrono::steady_clock::time_point> burst_start_;
 
+    std::uint64_t storage_mounts_hash_ = 0;
+    bool mounts_dirty_ = false;
     bool ce_unlocked_ = false;
     int ce_backoff_sec_ = 1;
     int retry_backoff_sec_ = 2;

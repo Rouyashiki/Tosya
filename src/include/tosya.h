@@ -91,6 +91,9 @@ u32 policy_lookup_as(uid_t caller, uid_t target);
 /*
  * Birth identity tag in free high bits of thread_info.flags:
  *   bits 40..53: app_id + 1 (0 = untagged)
+ *   bit 54:      task is inside guarded iterate_shared/iterate (bypass dcache masking
+ *                so FUSE READDIRPLUS fuse_direntplus_link never binds a real inode
+ *                onto a negative mask dentry)
  *   bit 55:      pending isolated child awaiting first APK/lib open
  * Written once at credential birth and inherited across fork.
  */
@@ -101,6 +104,7 @@ u32 policy_lookup_as(uid_t caller, uid_t target);
 // Per-user app domains: 10000..19999 app, 20000..29999 sandbox, 30000..39999 pcc.
 #define TOSYA_DOMAIN_END 40000u
 #define TOSYA_ISOLATED_START 90000u
+#define TOSYA_TAG_IN_READDIR (1UL << 54)
 #define TOSYA_TAG_PENDING (1UL << 55)
 
 // Max tracked APK and extracted native-library shadow records.
@@ -115,6 +119,7 @@ int tosya_dir_init(void);
 void tosya_dir_exit(void);
 void tosya_dir_refresh(void);
 void tosya_dir_names_reset(void);
+int tosya_dir_name_add_flags(u32 caller, const u8 *name, u32 len, u16 flags);
 int tosya_dir_name_add(u32 caller, const u8 *name, u32 len);
 struct dir_transaction;
 int tosya_dir_rules_prepare(const u32 *pairs, u32 npairs,
@@ -166,6 +171,8 @@ void tosya_dir_set_evict_ready(bool ready);
 bool tosya_dir_evict_ready(void);
 bool tosya_lookup_fast_partial(void);
 extern u32 g_dir_dormant_n;
+extern u32 g_stat_dormant_n;
+extern unsigned long g_stat_pool_bytes;
 u32 tosya_dir_name_count(void);
 u32 tosya_dir_guard_count(void);
 void tosya_dir_guard_counts(u32 *live, u32 *dormant);
@@ -203,6 +210,8 @@ u32 tosya_apk_stream_finish(void);
 
 void tosya_tag_name(u32 app);
 void tosya_tag_close(void);
+bool tosya_tag_readdir_enter(void);
+void tosya_tag_readdir_exit(bool prev);
 #ifdef TOSYA_SHADOW_TEST
 bool tosya_tag_pending(void);
 #else
@@ -210,6 +219,12 @@ static __always_inline bool tosya_tag_pending(void)
 {
 	return (READ_ONCE(task_thread_info(current)->flags) &
 		TOSYA_TAG_PENDING) != 0;
+}
+
+static __always_inline bool tosya_tag_in_readdir(void)
+{
+	return (READ_ONCE(task_thread_info(current)->flags) &
+		TOSYA_TAG_IN_READDIR) != 0;
 }
 #endif
 

@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # Viola-authenticated kernel-module loader used by post-fs-data.sh.
 # tosya.ko unlinks itself from /proc/modules after init, so active state is
-# verified through Viola and Generic Netlink v11.
+# verified through Viola and Generic Netlink v12.
 tosya_set_desc() {
   _dir="$1"
   _msg="$2"

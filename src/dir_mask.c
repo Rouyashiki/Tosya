@@ -30,6 +30,31 @@ u64 dir_hash(const u8 *name, u32 len)
 	return h;
 }
 
+static inline u8 dir_ascii_lower(u8 c)
+{
+	return (c >= 'A' && c <= 'Z') ? (u8)(c + ('a' - 'A')) : c;
+}
+
+u64 dir_hash_ci(const u8 *name, u32 len)
+{
+	u64 h = 0xcbf29ce484222325ull;
+
+	while (len--) {
+		h ^= dir_ascii_lower(*name++);
+		h *= 0x100000001b3ull;
+	}
+	return h;
+}
+
+bool dir_memeq_ci(const u8 *a, const u8 *b, u32 len)
+{
+	while (len--) {
+		if (dir_ascii_lower(*a++) != dir_ascii_lower(*b++))
+			return false;
+	}
+	return true;
+}
+
 /*
  * Generate a legal, printable ASCII, NUL-terminated mask of exact length @len.
  * All masks remain syntactically disjoint from valid Android package names
@@ -273,6 +298,35 @@ void dir_mask_pool_retire_old(u64 live_gen, u8 ***out_ptrs, u32 *out_n)
 /* The hash the VFS gives this name under this parent: the value nd->last.hash carries. */
 u32 dir_vfs_hash(const struct dentry *parent, const u8 *name, u32 len)
 {
+	return full_name_hash(parent, (const char *)name, len);
+}
+
+/*
+ * Hash for a live, RCU- or ref-pinned parent dentry: respects d_op->d_hash
+ * (e.g. generic_ci_d_hash on casefolded F2FS/ext4) without touching unpinned
+ * numeric salt addresses in dir_index_build().
+ */
+#ifdef __KERNEL__
+u32 __nocfi dir_vfs_hash_live(const struct dentry *parent, const u8 *name,
+			      u32 len)
+#else
+u32 dir_vfs_hash_live(const struct dentry *parent, const u8 *name, u32 len)
+#endif
+{
+	if (parent != NULL && (READ_ONCE(parent->d_flags) & DCACHE_OP_HASH)) {
+		const struct dentry_operations *d_op = READ_ONCE(parent->d_op);
+
+		if (d_op != NULL && d_op->d_hash != NULL) {
+			struct qstr q;
+
+			q.name = name;
+			q.len = len;
+			q.hash =
+				full_name_hash(parent, (const char *)name, len);
+			if (d_op->d_hash(parent, &q) == 0)
+				return q.hash;
+		}
+	}
 	return full_name_hash(parent, (const char *)name, len);
 }
 

@@ -858,10 +858,6 @@ static bool tosya_prepare_dir_compat(bool evict_tp_ok)
 			(unsigned long)tosya_ref_lookup;
 	tosya_hooks_table[HOOK_SPLICE_ALIAS].hook =
 		(unsigned long)tosya_splice_alias;
-	if (tosya_caller_has_bl("generic_shutdown_super", "kill_anon_super") &&
-	    tosya_caller_has_bl("generic_shutdown_super", "kill_block_super"))
-		tosya_hooks_table[HOOK_SHUTDOWN_SUPER].hook =
-			(unsigned long)tosya_shutdown_super;
 	if (!evict_tp_ok && tosya_hooks_table[HOOK_EVICT].hook == 0ul &&
 	    tosya_caller_has_bl("clear_inode", "kernfs_evict_inode"))
 		tosya_hooks_table[HOOK_KERNFS_EVICT].hook =
@@ -1206,6 +1202,10 @@ int hooks_install(void)
 	tosya_select_d_lookup(lookup_fast_usable, &need_raw_d_lookup);
 	tosya_select_security_rename();
 	tosya_select_evict(&evict_tp_ok);
+	if (tosya_caller_has_bl("generic_shutdown_super", "kill_anon_super") &&
+	    tosya_caller_has_bl("generic_shutdown_super", "kill_block_super"))
+		tosya_hooks_table[HOOK_SHUTDOWN_SUPER].hook =
+			(unsigned long)tosya_shutdown_super;
 	compat_selected = tosya_prepare_dir_compat(evict_tp_ok);
 	tosya_prepare_originals();
 
@@ -1267,17 +1267,17 @@ int hooks_install(void)
 	evict_ok = evict_tp_ok || tosya_hooks_table[HOOK_EVICT].patched > 0;
 	if (evict_ok)
 		tosya_status_add_flags(KAUX_F_EVICT);
+	if (tosya_hooks_table[HOOK_SHUTDOWN_SUPER].patched == 0u &&
+	    tosya_install_put_super_tracepoint())
+		installed++;
 	if (compat_selected &&
 	    tosya_dir_compat_hooks_ready(need_raw_d_lookup)) {
-		bool put_super_ok =
-			tosya_hooks_table[HOOK_SHUTDOWN_SUPER].patched > 0u;
+		const bool put_super_ok =
+			tosya_hooks_table[HOOK_SHUTDOWN_SUPER].patched > 0u ||
+			g_put_super_tp.registered;
 		const bool kernfs_evict_ok =
 			tosya_hooks_table[HOOK_KERNFS_EVICT].patched > 0u;
 
-		if (!put_super_ok && tosya_install_put_super_tracepoint()) {
-			put_super_ok = true;
-			installed++;
-		}
 		tosya_dir_compat_enable(evict_ok, put_super_ok,
 					kernfs_evict_ok);
 	}

@@ -20,13 +20,15 @@ inode_hook.c      per-file file_operations shadow open for naming isolated child
 inode_index.c     RCU-published two-bucket cuckoo index for tracked (dev, ino) pairs
 dir_mask.c        name hashing, synthetic mask generation, and generational mask pool
 dir_index.c       per-parent single-cacheline 3-way bucket index
-dir_guard.c       VFS i_op guards, lookup masking, write/rename guards, and publication
-dir_hook.c        parent directory registration, per-boot 128-bit random seed, and cgroup uid_<n>
+dir_guard.c       VFS i_op/i_fop guards, lookup masking, stat alignment, readdir filtering,
+                  write/rename guards, and publication
+dir_hook.c        parent directory registration, user/profile/storage scanning, per-boot 128-bit
+                  random seed, and cgroup uid_<n>
 dir_compat.c      VFS comparison/reclaim callbacks and permission-reader synchronization
 policy.c          hot-path UID hiding query and RCU snapshot lifecycle
 policy_build.c    caller rule-group folding and target-line layout builder
 tag.c status.c    per-task birth identity tags and module status reporting
-netlink.c         privileged Generic Netlink v11 BEGIN/BATCH/END control plane
+netlink.c         privileged Generic Netlink v12 BEGIN/BATCH/END control plane
 ```
 
 ## Unified callsite BL hook
@@ -48,6 +50,7 @@ VFS callbacks and the eviction tracepoint provide the fallback paths described b
 | `security_inode_rename` / `vfs_rename` | cross-directory rename write guard for protected parents |
 | `unlock_new_inode` | shadow newly instantiated APK/lib inodes and rebind dormant directory guards |
 | `evict` / `inode_wait_for_writeback` | reclaim shadow and directory guard records on inode eviction before unhash |
+| `generic_shutdown_super` | retire dormant directory and stat guards on superblock unmount (falls back to `android_vh_put_super`) |
 | `d_splice_alias` | rebind dormant directory guards before alias publication in the VFS fallback |
 
 The original function bodies are never modified or relocated: no displaced-prefix trampoline,
@@ -155,18 +158,45 @@ most 64 distinct rule groups exist, each target slot uses `struct uid_pair64` wi
 
 ## Hiding a package's data directories
 
-A hidden package's name is a directory under `/data/user/<u>/<pkg>`, `/data/data/<pkg>` (sharing
-an inode with `/data/user/0/<pkg>`), `/data/user_de/<u>/<pkg>`, and cgroup UID directories under
-`/sys/fs/cgroup/apps/uid_<n>` and `/sys/fs/cgroup/system/uid_<n>` (derived automatically from the
-active UID policy pairs). Protected parent inodes are resolved at load, on `KAUX_CMD_REFRESH`, and during preparation of each
-`RULES` transaction. Data directories (`/data/user/*` and `/data/user_de/*`) are indexed with
-`DIR_SCOPE_PACKAGE` (package relations only, excluding derived `uid_<n>` entries), while cgroup
-parents (`/sys/fs/cgroup/apps` and `/sys/fs/cgroup/system`) use `DIR_SCOPE_ALL` to cover both.
+A hidden package's presence spans internal data and ART profile directories (`/data/user/<u>/<pkg>`,
+`/data/data/<pkg>` sharing `/data/user/0`'s inode, `/data/user_de/<u>/<pkg>`,
+`/data/misc/profiles/cur/<u>/<pkg>`, and `/data/misc/profiles/ref/<pkg>`), `/data/app` top-level
+metadata, cgroup UID directories (`/sys/fs/cgroup/uid_<n>`, `/sys/fs/cgroup/apps/uid_<n>`, and
+`/sys/fs/cgroup/system/uid_<n>`, derived automatically from the active UID policy pairs), and
+external storage package directories (`Android/{data,obb,media}/<pkg>` across `/data/media/<u>`,
+`/mnt/{user,pass_through,installer,androidwritable}/<u>/emulated/<u>`, `/storage/emulated/<u>`,
+and `/mnt/runtime/{default,read,write,full}/emulated/<u>`). Protected parent inodes are resolved
+at load, on `KAUX_CMD_REFRESH`, and during preparation of each `RULES` transaction.
+
+Internal package data and ART profile parents use `DIR_SCOPE_PACKAGE` (package relations only)
+together with `DIR_STAT_USER_DATA` `i_op->getattr` wrapping, which subtracts each caller group's
+precomputed hidden package count (`pkg_hidden`) from `st_nlink`, block-aligned `st_size`
+(preserving inline directories), and proportional `st_blocks` in `O(1)` via an RCU-reclaimed
+`dir_stat_table`. `/data/app` is registered in a separate `g_stat_pool` (`TOSYA_STAT_MAX = 4`,
+mutually exclusive with `g_dir_pool` and tracked across `evict`, `unlock_new_inode`, and
+superblock unmount) so `/data/app` stays off `lookup_fast`/`d_lookup`/`d_alloc_parallel` hot
+paths while its `i_op->getattr` wrapper subtracts only hidden packages whose `codePath` lives
+under `/data/app/` (`KAUX_NAME_F_DATA_APP`, `app_hidden`). Cgroup parents (`/sys/fs/cgroup`,
+`/sys/fs/cgroup/apps`, and `/sys/fs/cgroup/system`) use `DIR_SCOPE_UID` so only derived
+`uid_<n>` entries are matched and package names or cgroup control files are unaffected.
+
+External storage `Android/{data,obb,media}` parents use `DIR_SCOPE_PACKAGE` (`DIR_STAT_NONE`)
+with lookup masking, write blocking (`-EACCES` on `create`/`mkdir`/`mknod`/`symlink`/`link`/`rename`
+and `O_CREAT`), and `i_fop->iterate_shared` (`iterate` on `< 6.5`) `readdir` filtering. While
+the underlying filesystem's `iterate_shared` runs, `tosya_dir_iterate_common()` sets per-task
+`TOSYA_TAG_IN_READDIR` (bit 54 of `thread_info.flags`) after snapshotting the caller's app ID so
+internal FUSE `READDIRPLUS` (`fuse_direntplus_link`) `d_lookup` calls do not bind real inodes
+onto negative mask dentries. External-storage and `DCACHE_OP_HASH` (`FS_CASEFOLD_FL`) parents
+route lookups through an ASCII case-insensitive package table (`pkg_ci_pair`) and compute mask
+VFS hashes through `dir_vfs_hash_live()` (`parent->d_op->d_hash`), while case-sensitive parents
+keep the single-cacheline `dir_index` fast path.
+
 Unprotectable or non-directory paths encountered during discovery are skipped and logged rather
-than rejecting the entire transaction. Each protected parent receives an embedded per-parent copy of
-`inode_operations` inside `g_dir_pool` (offset 0) so hot-path checks identify protected parents
-with a single address-range test, with no long-term `igrab()`/`dget()` pin and automatic
-dormant/rebind handling across `evict` and `unlock_new_inode`.
+than rejecting the entire transaction. Each `g_dir_pool` parent receives an embedded per-parent
+copy of `inode_operations` at offset 0 (and `file_operations` when `filter_readdir` is set) so
+hot-path checks identify protected parents with a single address-range test, with no long-term
+`igrab()`/`dget()` pin and automatic dormant/rebind handling across `evict`, `unlock_new_inode`,
+and superblock unmount.
 
 At module initialization (`tosya_dir_init()`), the kernel generates a per-boot 128-bit random seed
 via `get_random_bytes()` to derive synthetic mask names (`~...` / `uid_~...`, syntactically
@@ -197,9 +227,10 @@ An isolated process gets its uid at birth and nothing else says which app it cam
 ## Policy, APK, and directory synchronization
 
 `tosya-sync` (built under `src/tools/tosya-sync/`) watches HMA and HMA-OSS configuration files,
-preset caches, `/data/system/packages.xml` (ABX binary and text XML), `/data/system/users`, and
-`/data/app`, then pushes the resolved UID pairs, hidden package names, and tracked APK `(dev, ino)`
-records to `tosya.ko` over Generic Netlink v11.
+preset caches, `/data/system/packages.xml` (ABX binary and text XML), `/data/system/users`,
+`/data/app`, and `/proc/self/mountinfo` (`POLLPRI` for late per-user FUSE storage mounts), then
+pushes the resolved UID pairs, hidden package names (with `KAUX_NAME_F_DATA_APP` flags), and
+tracked APK `(dev, ino)` records to `tosya.ko` over Generic Netlink v12.
 
 A readable, empty ruleset clears the active rules. UID policy, the package-name dictionary,
 and package relations are submitted together in one `RULES` transaction. The kernel validates
@@ -304,22 +335,25 @@ counts, update counters, and `last_error`.
   If either length is invalid, the owner's stream closes and `END` cannot publish a partial set.
 - Nothing the kernel reads comes from an app-writable path; the per-boot 128-bit mask/fingerprint
   key stays internal to kernel memory and is never exported over Netlink.
-- The identity tag uses bits 40..53 and pending bit 55 of `thread_info.flags`, updated with
-  `cmpxchg` to preserve concurrent kernel `TIF_*` mutations.
+- The identity tag uses bits 40..53 (app ID), bit 54 (`TOSYA_TAG_IN_READDIR` during guarded
+  `iterate_shared`/`iterate`), and bit 55 (`TOSYA_TAG_PENDING`) of `thread_info.flags`, updated
+  with `cmpxchg` to preserve concurrent kernel `TIF_*` mutations.
 - Timing indistinguishability is not guaranteed on all hardware; verify with `uidbench` on the
   target kernel.
 
 ## Protocol
 
-Little-endian Generic Netlink v11 is defined in `src/include/kaux.h`. Family name
+Little-endian Generic Netlink v12 is defined in `src/include/kaux.h`. Family name
 is `tosya`. Both sides reject mismatched versions with `-EPROTONOSUPPORT`.
-A changed kernel module requires a full device reboot. There is no v10 fallback.
+A changed kernel module requires a full device reboot. There is no v11 fallback.
 
 A RULES transaction replaces the UID policy and all package and derived UID
 directory relations. BEGIN carries `kaux_rule_counts`, declaring UID relations,
 dictionary entries and package relations. BATCH carries SECTION, COUNT and RECORDS.
-Sections arrive in order, UIDs, names, then package relations. Names have sequential
-one-based IDs and their padded bytes. Package relations reference dictionary IDs.
+Sections arrive in order, UIDs, names, then package relations. Each `kaux_name_rec`
+carries a sequential one-based `name_id`, 16-bit `name_len`, and 16-bit `flags`
+(`KAUX_NAME_F_DATA_APP` = `0x1`, unknown flag bits rejected with `-EINVAL`),
+followed by 4-byte-padded name bytes. Package relations reference dictionary IDs.
 END requires every declared record before preparing both kernel snapshots.
 Preparation pins the currently discovered parent paths and includes new parents
 in the candidate index budget, skipping individual unprotectable or non-directory
@@ -358,7 +392,7 @@ diagnostic. The status display reports capabilities separately from synchronizat
 | Parent directory indexes per generation | 64 MiB |
 | Caller rule groups in UID policy | 4,096 |
 | APK/library records | 65,536 |
-| Protected parent directories | 1,024 |
+| Protected parent directories | 1,024 (+ 4 stat-only) |
 | Netlink batch payload | 32 KiB |
 
 Names are interned before relationship capacity is checked. A reused package name

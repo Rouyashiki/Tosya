@@ -48,6 +48,7 @@ struct PresetCache {
 struct ExpandedPolicy {
     std::vector<PolicyPair> uid_pairs;
     std::vector<std::string> names;
+    std::vector<std::uint16_t> name_flags;
     std::vector<NamePair> name_pairs;
     int error = 0;
     std::size_t active_callers = 0;

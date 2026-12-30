@@ -221,11 +221,14 @@ static char **rule_names;
 static unsigned int *rule_callers;
 static unsigned int rule_name_count;
 
-static int push_rule_snapshot(const unsigned int *uids, unsigned int nuids,
-			      const char *const *names,
-			      const unsigned int *callers, unsigned int n)
+static int push_rule_snapshot_flags(const unsigned int *uids,
+				    unsigned int nuids,
+				    const char *const *names,
+				    const unsigned int *callers,
+				    const uint16_t *name_flags, unsigned int n)
 {
 	const char **dict = calloc(n ? n : 1u, sizeof(*dict));
+	uint16_t *dict_flags = calloc(n ? n : 1u, sizeof(*dict_flags));
 	struct kaux_name_pair *relations =
 		calloc(n ? n : 1u, sizeof(*relations));
 	struct kaux_rule_counts counts = { .uid_pairs = nuids,
@@ -233,15 +236,21 @@ static int push_rule_snapshot(const unsigned int *uids, unsigned int nuids,
 	unsigned int at, ndict = 0;
 	int rc = -ENOMEM;
 
-	if (!dict || !relations)
+	if (!dict || !dict_flags || !relations)
 		goto out;
 	for (unsigned int i = 0; i < n; i++) {
+		const uint16_t f = name_flags ? name_flags[i] : 0u;
 		unsigned int j;
 		for (j = 0; j < ndict; j++)
 			if (strcmp(dict[j], names[i]) == 0)
 				break;
-		if (j == ndict)
-			dict[ndict++] = names[i];
+		if (j == ndict) {
+			dict[ndict] = names[i];
+			dict_flags[ndict] = f;
+			ndict++;
+		} else {
+			dict_flags[j] |= f;
+		}
 		relations[i].caller = callers[i];
 		relations[i].name_id = j + 1u;
 	}
@@ -265,7 +274,9 @@ static int push_rule_snapshot(const unsigned int *uids, unsigned int nuids,
 		while (at < ndict) {
 			const unsigned int len = (unsigned int)strlen(dict[at]);
 			const unsigned int padded = (len + 3u) & ~3u;
-			const struct kaux_name_rec rec = { at + 1u, len };
+			const struct kaux_name_rec rec = { at + 1u,
+							   (uint16_t)len,
+							   dict_flags[at] };
 			if (len == 0 || len > KAUX_MAX_NAME_LEN) {
 				rc = -EINVAL;
 				goto out;
@@ -297,8 +308,16 @@ static int push_rule_snapshot(const unsigned int *uids, unsigned int nuids,
 	rc = read_ack(send_end_cmd());
 out:
 	free(relations);
+	free(dict_flags);
 	free(dict);
 	return rc;
+}
+
+static int push_rule_snapshot(const unsigned int *uids, unsigned int nuids,
+			      const char *const *names,
+			      const unsigned int *callers, unsigned int n)
+{
+	return push_rule_snapshot_flags(uids, nuids, names, callers, NULL, n);
 }
 
 static int check_rules_roundtrip(void)
@@ -1517,6 +1536,348 @@ load_module:
 		check_child(kid);
 	}
 
+	/*
+	 * Modules A, B, C kernel-runtime verification:
+	 *  - Module A: /data/app stat_guard + /data/user/0 & /data/user_de/0 live-delta getattr
+	 *  - Module B: /sys/fs/cgroup root DIR_SCOPE_UID (uid_<n> hidden, pkg/control visible)
+	 *  - Module C: /data/media/0/Android/{data,obb,media} lookup + mkdir EACCES + readdir filter
+	 */
+	{
+		static const char *const mod_names[] = {
+			"com.hidden.one", "com.app.h1", "com.app.h2",
+			"com.app.h3",	  "com.app.h4", "com.app.h5",
+			"com.sys.h1",	  "com.sys.h2", "com.sys.h3",
+			"com.sys.h4",	  "com.app.h1", "com.app.h2",
+		};
+		static const unsigned int mod_callers[] = {
+			10123u, 10123u, 10123u, 10123u, 10123u, 10123u,
+			10123u, 10123u, 10123u, 10123u, 10124u, 10124u,
+		};
+		static const uint16_t mod_flags[] = {
+			KAUX_NAME_F_DATA_APP,
+			KAUX_NAME_F_DATA_APP,
+			KAUX_NAME_F_DATA_APP,
+			KAUX_NAME_F_DATA_APP,
+			KAUX_NAME_F_DATA_APP,
+			KAUX_NAME_F_DATA_APP,
+			0u,
+			0u,
+			0u,
+			0u,
+			KAUX_NAME_F_DATA_APP,
+			KAUX_NAME_F_DATA_APP,
+		};
+		static const unsigned int mod_uids[] = {
+			10123u,
+			10350u,
+			10123u,
+			999u,
+		};
+		struct stat real_app, real_user, real_de, real_pcur, real_pref,
+			real_ext;
+
+		mkdir("/data/app", 0755);
+		mkdir("/data/misc", 0755);
+		mkdir("/data/misc/profiles", 0755);
+		mkdir("/data/misc/profiles/cur", 0755);
+		mkdir("/data/misc/profiles/cur/0", 0755);
+		mkdir("/data/misc/profiles/ref", 0755);
+		for (int k = 0; k < 24; k++) {
+			char p[64];
+			snprintf(p, sizeof(p), "/data/app/app_%02d", k);
+			mkdir(p, 0755);
+		}
+		for (int k = 0; k < 20; k++) {
+			char p[64];
+			snprintf(p, sizeof(p), "/data/user/0/u_%02d", k);
+			mkdir(p, 0755);
+			snprintf(p, sizeof(p), "/data/user_de/0/ud_%02d", k);
+			mkdir(p, 0755);
+			snprintf(p, sizeof(p),
+				 "/data/misc/profiles/cur/0/p_%02d", k);
+			mkdir(p, 0755);
+			snprintf(p, sizeof(p), "/data/misc/profiles/ref/p_%02d",
+				 k);
+			mkdir(p, 0755);
+		}
+		mkdir("/data/misc/profiles/cur/0/com.hidden.one", 0755);
+		mkdir("/data/misc/profiles/cur/0/com.visible.one", 0755);
+		mkdir("/data/misc/profiles/ref/com.hidden.one", 0755);
+		mkdir("/data/misc/profiles/ref/com.visible.one", 0755);
+		mkdir("/sys/fs/cgroup/uid_10350", 0755);
+		mkdir("/sys/fs/cgroup/uid_10124", 0755);
+		mkdir("/sys/fs/cgroup/com.hidden.one", 0755);
+
+		mkdir("/data/media", 0755);
+		mkdir("/data/media/0", 0755);
+		mkdir("/data/media/0/Android", 0755);
+		mkdir("/data/media/0/Android/data", 0777);
+		chmod("/data/media/0/Android/data", 0777);
+		mkdir("/data/media/0/Android/obb", 0777);
+		chmod("/data/media/0/Android/obb", 0777);
+		mkdir("/data/media/0/Android/media", 0777);
+		chmod("/data/media/0/Android/media", 0777);
+		mkdir("/data/media/0/Android/data/com.hidden.one", 0755);
+		mkdir("/data/media/0/Android/data/COM.HIDDEN.ONE", 0755);
+		mkdir("/data/media/0/Android/data/com.visible.one", 0755);
+		mkdir("/data/media/0/Android/obb/com.hidden.one", 0755);
+		mkdir("/data/media/0/Android/obb/com.visible.one", 0755);
+		mkdir("/data/media/0/Android/media/com.hidden.one", 0755);
+		mkdir("/data/media/0/Android/media/com.visible.one", 0755);
+
+		if (push_rule_snapshot_flags(mod_uids, 2u, mod_names,
+					     mod_callers, mod_flags,
+					     12u) != 0) {
+			printf("init: v12 module A/B/C rules push failed\n");
+			atomic_fetch_add(&g_errors, 1);
+		}
+		if (stat("/data/app", &real_app) != 0 ||
+		    stat("/data/user/0", &real_user) != 0 ||
+		    stat("/data/user_de/0", &real_de) != 0 ||
+		    stat("/data/misc/profiles/cur/0", &real_pcur) != 0 ||
+		    stat("/data/misc/profiles/ref", &real_pref) != 0 ||
+		    stat("/data/media/0/Android/data", &real_ext) != 0) {
+			printf("init: v12 root stat failed\n");
+			atomic_fetch_add(&g_errors, 1);
+		} else {
+			/* Root must see both entries in readdir and /sys/fs/cgroup/uid_10350. */
+			DIR *rd = opendir("/data/media/0/Android/media");
+			int seen_h = 0, seen_v = 0;
+			struct stat d;
+
+			if (rd != NULL) {
+				struct dirent *de;
+				while ((de = readdir(rd)) != NULL) {
+					if (strcmp(de->d_name,
+						   "com.hidden.one") == 0)
+						seen_h = 1;
+					if (strcmp(de->d_name,
+						   "com.visible.one") == 0)
+						seen_v = 1;
+				}
+				closedir(rd);
+			}
+			if (!seen_h || !seen_v ||
+			    stat("/sys/fs/cgroup/uid_10350", &d) != 0) {
+				printf("init: v12 root view broken seen_h=%d seen_v=%d\n",
+				       seen_h, seen_v);
+				atomic_fetch_add(&g_errors, 1);
+			}
+
+			/* Caller 10123: hides 6 /data/app, 10 user/user_de, uid_10350, ext Android dirs. */
+			pid_t kid = fork();
+			if (kid == 0) {
+				struct stat sa, su, sde, spcur, spref, sext,
+					tmp;
+				const char *ext_dirs[3] = {
+					"/data/media/0/Android/data",
+					"/data/media/0/Android/obb",
+					"/data/media/0/Android/media",
+				};
+
+				if (setuid(10123u) != 0)
+					_exit(2);
+				if (stat("/data/app", &sa) != 0 ||
+				    stat("/data/user/0", &su) != 0 ||
+				    stat("/data/user_de/0", &sde) != 0 ||
+				    stat("/data/misc/profiles/cur/0", &spcur) !=
+					    0 ||
+				    stat("/data/misc/profiles/ref", &spref) !=
+					    0 ||
+				    stat("/data/media/0/Android/data", &sext) !=
+					    0)
+					_exit(3);
+				printf("init: modA caller=10123 app nlink=%lu(real=%lu) size=%lld(real=%lld) blk=%lld(real=%lld) user=%lu(real=%lu) de=%lu(real=%lu) pcur=%lu(real=%lu) pref=%lu(real=%lu) ext=%lu(real=%lu)\n",
+				       (unsigned long)sa.st_nlink,
+				       (unsigned long)real_app.st_nlink,
+				       (long long)sa.st_size,
+				       (long long)real_app.st_size,
+				       (long long)sa.st_blocks,
+				       (long long)real_app.st_blocks,
+				       (unsigned long)su.st_nlink,
+				       (unsigned long)real_user.st_nlink,
+				       (unsigned long)sde.st_nlink,
+				       (unsigned long)real_de.st_nlink,
+				       (unsigned long)spcur.st_nlink,
+				       (unsigned long)real_pcur.st_nlink,
+				       (unsigned long)spref.st_nlink,
+				       (unsigned long)real_pref.st_nlink,
+				       (unsigned long)sext.st_nlink,
+				       (unsigned long)real_ext.st_nlink);
+				if (sa.st_nlink != real_app.st_nlink - 6u ||
+				    sa.st_size > real_app.st_size ||
+				    sa.st_blocks > real_app.st_blocks ||
+				    su.st_nlink != real_user.st_nlink - 10u ||
+				    sde.st_nlink != real_de.st_nlink - 10u ||
+				    spcur.st_nlink !=
+					    real_pcur.st_nlink - 10u ||
+				    spref.st_nlink !=
+					    real_pref.st_nlink - 10u ||
+				    sext.st_nlink != real_ext.st_nlink)
+					_exit(4);
+				if (stat("/data/misc/profiles/cur/0/com.hidden.one",
+					 &tmp) == 0 ||
+				    errno != ENOENT ||
+				    stat("/data/misc/profiles/ref/com.hidden.one",
+					 &tmp) == 0 ||
+				    errno != ENOENT ||
+				    stat("/data/misc/profiles/cur/0/com.visible.one",
+					 &tmp) != 0 ||
+				    stat("/data/misc/profiles/ref/com.visible.one",
+					 &tmp) != 0) {
+					printf("init: modA profiles lookup check FAILED\n");
+					_exit(14);
+				}
+				printf("init: modA profiles cur/ref stat+lookup PASS\n");
+
+				/* Module B: /sys/fs/cgroup root DIR_SCOPE_UID. */
+				if (stat("/sys/fs/cgroup/uid_10350", &tmp) ==
+					    0 ||
+				    errno != ENOENT ||
+				    stat("/sys/fs/cgroup/uid_10124", &tmp) !=
+					    0 ||
+				    stat("/sys/fs/cgroup/cgroup.procs", &tmp) !=
+					    0 ||
+				    stat("/sys/fs/cgroup/com.hidden.one",
+					 &tmp) != 0) {
+					printf("init: modB cgroup root check FAILED\n");
+					_exit(5);
+				}
+				printf("init: modB cgroup root DIR_SCOPE_UID PASS\n");
+
+				/* Module C: ext storage lookup + mkdir EACCES + readdir filter. */
+				for (int k = 0; k < 3; k++) {
+					char ph[128], pv[128];
+					DIR *dd;
+					int sh = 0, sv = 0;
+
+					snprintf(ph, sizeof(ph),
+						 "%s/com.hidden.one",
+						 ext_dirs[k]);
+					snprintf(pv, sizeof(pv),
+						 "%s/com.visible.one",
+						 ext_dirs[k]);
+					errno = 0;
+					if (stat(ph, &tmp) == 0 ||
+					    errno != ENOENT) {
+						printf("init: modC lookup %s FAILED errno=%d\n",
+						       ph, errno);
+						_exit(6);
+					}
+					if (stat(pv, &tmp) != 0) {
+						printf("init: modC visible %s FAILED\n",
+						       pv);
+						_exit(7);
+					}
+					errno = 0;
+					if (mkdir(ph, 0700) == 0 ||
+					    errno != EACCES) {
+						printf("init: modC mkdir %s expected EACCES got errno=%d\n",
+						       ph, errno);
+						_exit(8);
+					}
+					dd = opendir(ext_dirs[k]);
+					if (dd == NULL) {
+						printf("init: modC opendir %s FAILED\n",
+						       ext_dirs[k]);
+						_exit(9);
+					}
+					for (;;) {
+						struct dirent *de = readdir(dd);
+						if (de == NULL)
+							break;
+						if (strcmp(de->d_name,
+							   "com.hidden.one") ==
+							    0 ||
+						    strcmp(de->d_name,
+							   "COM.HIDDEN.ONE") ==
+							    0)
+							sh = 1;
+						if (strcmp(de->d_name,
+							   "com.visible.one") ==
+						    0)
+							sv = 1;
+					}
+					closedir(dd);
+					if (sh || !sv) {
+						printf("init: modC readdir %s FAILED seen_h=%d seen_v=%d\n",
+						       ext_dirs[k], sh, sv);
+						_exit(10);
+					}
+				}
+				/* Case-insensitive external storage hiding (FUSE / FS_CASEFOLD_FL). */
+				errno = 0;
+				if (stat("/data/media/0/Android/data/COM.HIDDEN.ONE",
+					 &tmp) == 0 ||
+				    errno != ENOENT) {
+					printf("init: modC casefold stat FAILED errno=%d\n",
+					       errno);
+					_exit(12);
+				}
+				errno = 0;
+				if (mkdir("/data/media/0/Android/data/Com.Hidden.One",
+					  0700) == 0 ||
+				    errno != EACCES) {
+					printf("init: modC casefold mkdir expected EACCES got errno=%d\n",
+					       errno);
+					_exit(13);
+				}
+				/* Creating an unhidden directory still succeeds. */
+				if (mkdir("/data/media/0/Android/data/com.new.ok",
+					  0700) != 0) {
+					printf("init: modC mkdir visible FAILED errno=%d\n",
+					       errno);
+					_exit(11);
+				}
+				(void)rmdir(
+					"/data/media/0/Android/data/com.new.ok");
+				printf("init: modC ext lookup+mkdir+readdir+casefold PASS\n");
+				_exit(0);
+			}
+			check_child(kid);
+
+			/* Caller 10124: distinct per-caller delta (2 /data/app, 2 user/user_de). */
+			kid = fork();
+			if (kid == 0) {
+				struct stat sa, su;
+
+				if (setuid(10124u) != 0)
+					_exit(2);
+				if (stat("/data/app", &sa) != 0 ||
+				    stat("/data/user/0", &su) != 0)
+					_exit(3);
+				printf("init: modA caller=10124 app nlink=%lu(real=%lu) user=%lu(real=%lu)\n",
+				       (unsigned long)sa.st_nlink,
+				       (unsigned long)real_app.st_nlink,
+				       (unsigned long)su.st_nlink,
+				       (unsigned long)real_user.st_nlink);
+				if (sa.st_nlink != real_app.st_nlink - 2u ||
+				    su.st_nlink != real_user.st_nlink - 2u)
+					_exit(4);
+				_exit(0);
+			}
+			check_child(kid);
+
+			/* Caller 10125: unruled app sees real stat counts. */
+			kid = fork();
+			if (kid == 0) {
+				struct stat sa, su;
+
+				if (setuid(10125u) != 0)
+					_exit(2);
+				if (stat("/data/app", &sa) != 0 ||
+				    stat("/data/user/0", &su) != 0)
+					_exit(3);
+				if (sa.st_nlink != real_app.st_nlink ||
+				    su.st_nlink != real_user.st_nlink)
+					_exit(4);
+				printf("init: modA unruled caller=10125 PASS\n");
+				_exit(0);
+			}
+			check_child(kid);
+		}
+	}
+
 	/* Nothing has opened them since the push, so the records have met no inode yet. Opening is what
 	 * makes one, and that is where the module puts its table on. */
 	for (i = 0; i < n; i++) {
@@ -1632,12 +1993,11 @@ load_module:
 			struct stat d;
 			int r;
 
-			snprintf(path, sizeof(path), "/sys/fs/cgroup/apps/%s",
-				 cand);
-			snprintf(hpath, sizeof(hpath), "/sys/fs/cgroup/apps/%s",
+			snprintf(path, sizeof(path), "/data/user/0/%s", cand);
+			snprintf(hpath, sizeof(hpath), "/data/user/0/%s",
 				 hidden);
 			snprintf(ctrl, sizeof(ctrl),
-				 "/sys/fs/cgroup/apps/uid_10124");
+				 "/data/user/0/com.visible.one");
 			r = mkdir(path, 0755);
 			printf("init: collide: mkdir %s -> %d (%s)\n", path, r,
 			       r ? strerror(errno) : "ok");
@@ -1675,8 +2035,7 @@ load_module:
 					r_ctrl = stat(ctrl, &d);
 					errno = 0;
 					r_absent = stat(
-						"/sys/fs/cgroup/apps/nosuch.name",
-						&d);
+						"/data/user/0/nosuch.name", &d);
 					e_absent = errno;
 					printf("init: collide: tagged candidate=%d(%s) hidden=%d(%s) control=%d absent=%d(%s)\n",
 					       r_cand,
@@ -1721,9 +2080,9 @@ load_module:
 			char path[160];
 
 			mix_base(base[i], lens[i], (unsigned int)i);
-			snprintf(hpath[i], sizeof(hpath[i]),
-				 "/sys/fs/cgroup/apps/%s", base[i]);
-			snprintf(path, sizeof(path), "/sys/fs/cgroup/apps/%s",
+			snprintf(hpath[i], sizeof(hpath[i]), "/data/user/0/%s",
+				 base[i]);
+			snprintf(path, sizeof(path), "/data/user/0/%s",
 				 base[i]);
 			r = mkdir(path, 0755);
 			printf("init: mixkey: mkdir hidden len=%u -> %d (%s)\n",
@@ -1744,8 +2103,8 @@ load_module:
 
 				mix_cand(cand, base[i], lens[i],
 					 (unsigned int)j);
-				snprintf(path, sizeof(path),
-					 "/sys/fs/cgroup/apps/%s", cand);
+				snprintf(path, sizeof(path), "/data/user/0/%s",
+					 cand);
 				r = mkdir(path, 0755);
 				if (r != 0) {
 					printf("init: mixkey: mkdir candidate %s -> %d (%s)\n",
@@ -1772,8 +2131,7 @@ load_module:
 					mix_cand(cand, base[i], lens[i],
 						 (unsigned int)j);
 					snprintf(path, sizeof(path),
-						 "/sys/fs/cgroup/apps/%s",
-						 cand);
+						 "/data/user/0/%s", cand);
 					errno = 0;
 					if (stat(path, &d) != 0)
 						bad++;

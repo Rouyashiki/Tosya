@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise production v11 handlers with deterministic allocation and stream faults."""
+"""Exercise production v12 handlers with deterministic allocation and stream faults."""
 from pathlib import Path
 import os
 import subprocess
@@ -21,6 +21,7 @@ shim = r'''
 #include <errno.h>
 #include "kaux.h"
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 struct sk_buff { int unused; };
 struct nlattr { const void *data; u32 len; };
@@ -55,7 +56,7 @@ static const void *nla_data(const struct nlattr *a) { return a->data; }
 static u32 nla_len(const struct nlattr *a) { return a->len; }
 static u32 nla_get_u32(const struct nlattr *a) { u32 n; memcpy(&n,a->data,4);return n; }
 static bool tosya_package_name_ok(const u8 *s,u32 n) { return n && s[0]=='c'; }
-static u32 hidden_names, hidden_guards=8, staged, active_policy,active_pairs;
+static u32 hidden_names, hidden_guards=8, staged, active_policy,active_pairs, staged_data_app;
 static int add_rc,policy_rc,dir_rc;
 struct policy { u32 pairs; };
 struct dir_transaction { u32 pairs,uids; };
@@ -70,9 +71,9 @@ static bool catalog_ready=true;
 static int auth_rc;
 static bool tosya_auth_catalog_ready(void) {return catalog_ready;}
 static int tosya_auth_admit_caller(bool allow_viola) {(void)allow_viola;return auth_rc;}
-static void tosya_dir_names_reset(void) {staged=0;}
+static void tosya_dir_names_reset(void) {staged=0;staged_data_app=0;}
 static void tosya_dir_refresh(void) {}
-static int tosya_dir_name_add(u32 c,const u8 *n,u32 l) {(void)c;(void)n;(void)l;if(add_rc)return add_rc;staged++;return 0;}
+static int tosya_dir_name_add_flags(u32 c,const u8 *n,u32 l,u16 f) {(void)c;(void)n;(void)l;if(add_rc)return add_rc;if(f&KAUX_NAME_F_DATA_APP)staged_data_app++;staged++;return 0;}
 static int policy_prepare(const u32 *p,u32 n,struct policy **out) {(void)p;if(policy_rc)return policy_rc;candidate.pairs=n;*out=&candidate;return 0;}
 static void policy_commit(struct policy *p) {active_policy=p->pairs;}
 static void policy_abort(struct policy *p) {(void)p;policy_aborts++;}
@@ -87,7 +88,7 @@ static int tosya_apk_stream_locked(u32 op,u32 uid,u32 dev,uint64_t ino) {(void)o
 static u32 tosya_apk_stream_finish(void) {return 1;}
 '''
 main = r'''
-static struct genlmsghdr gh = { .version=11 };
+static struct genlmsghdr gh = { .version=12 };
 static int begin(u32 owner,u32 uids,u32 names,u32 pairs) {
  u32 kind=KAUX_KIND_RULES;
  struct kaux_rule_counts c={uids,names,pairs};
@@ -106,7 +107,7 @@ static int end(u32 owner) {struct genl_info i={.snd_portid=owner,.genlhdr=&gh};r
 static int fill(u32 owner) {
  struct kaux_policy_rec p={10123,10124};
  unsigned char bytes[12]={0};
- struct kaux_name_rec n={1,3};
+ struct kaux_name_rec n={1,3,KAUX_NAME_F_DATA_APP};
  struct kaux_name_pair r={10123,1};
  memcpy(bytes,&n,8);memcpy(bytes+8,"com",3);
  int rc=batch(owner,KAUX_SECTION_UIDS,1,&p,sizeof(p));
@@ -121,8 +122,10 @@ static void same(u32 generation,u32 uids,u32 pairs) {
  assert(allocations==frees);
 }
 int main(void) {
- _Static_assert(sizeof(struct kaux_status)==96,"v11 status");
+ _Static_assert(sizeof(struct kaux_status)==96,"v12 status");
+ _Static_assert(sizeof(struct kaux_name_rec)==8,"v12 name rec");
  assert(begin(7,1,1,1)==0 && fill(7)==0);
+ assert(staged_data_app==1);
  assert(active_policy==0 && active_pairs==0);
  assert(end(8)==-EPERM && g_open);
  assert(end(7)==0);
@@ -167,9 +170,14 @@ int main(void) {
  same(1,1,2);
  assert(begin(7,0,1,1)==0);
  unsigned char names[12]={0};
- struct kaux_name_rec n={2,3};memcpy(names,&n,8);memcpy(names+8,"com",3);
+ struct kaux_name_rec n={2,3,0};memcpy(names,&n,8);memcpy(names+8,"com",3);
  assert(batch(7,1,1,names,12)==-EINVAL);
  same(1,1,2);
+ /* Unknown dictionary name flag bits are rejected strictly. */
+ n.name_id=1;n.flags=0x2u;memcpy(names,&n,8);
+ assert(begin(7,0,1,0)==0 && batch(7,1,1,names,12)==-EINVAL);
+ same(1,1,2);
+ n.flags=0;
 
  /* Attribute widths and payload limits abort only the owner's candidate. */
  struct kaux_policy_rec pair={10123,10124};
@@ -225,9 +233,9 @@ int main(void) {
  jiffies+=6*HZ;kaux_expiry(NULL);
  same(1,1,2);
  assert(g_status.rules_errno==-ETIMEDOUT);
- gh.version=10;
- assert(begin(7,0,0,0)==-EPROTONOSUPPORT);
  gh.version=11;
+ assert(begin(7,0,0,0)==-EPROTONOSUPPORT);
+ gh.version=12;
  assert(begin(7,0,0,0)==0 && end(7)==0);
  same(2,0,0);
  assert(!g_status.rules_errno && !g_status.hidden_failed);
@@ -302,7 +310,7 @@ int main(void) {
  tosya_netlink_clear_rules();
  same(4,0,0);
  assert(!g_apply_lock && allocations==frees);
- puts("PASS v11 production stream handlers, fault rollback, counts, timeout, ownership, ABI, APK");
+ puts("PASS v12 production stream handlers, fault rollback, counts, timeout, ownership, ABI, flags, APK");
 }
 '''
 file = out / "probe.c"

@@ -1095,6 +1095,7 @@ bool Syncer::sync_rules_and_apks(std::string_view reason, bool force_refresh,
         }
         const bool push = !rules_pushed_ || exp.uid_pairs != pushed_rules_.uid_pairs ||
                           exp.names != pushed_rules_.names ||
+                          exp.name_flags != pushed_rules_.name_flags ||
                           exp.name_pairs != pushed_rules_.name_pairs;
         if (push) {
             if (!transport_.push_rules(exp)) {
@@ -1675,6 +1676,10 @@ int Syncer::run_daemon() {
             break;
         case WatchEvent::Kind::AppDirsChanged:
             ok = handle_app_dirs(ev->app_dirs);
+            break;
+        case WatchEvent::Kind::MountsChanged:
+            log_.info("storage mounts changed; refreshing directory guards");
+            ok = sync_now("mounts changed", true);
             break;
         case WatchEvent::Kind::CeUnlocked:
             log_.info("credential storage unlocked; refreshing guards and config");
