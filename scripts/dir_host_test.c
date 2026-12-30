@@ -65,10 +65,14 @@ struct inode_operations {
 };
 struct super_block {
 	dev_t s_dev;
+	unsigned long s_magic;
 };
 struct inode {
 	const struct inode_operations *i_op;
 	struct super_block *i_sb;
+	struct {
+		unsigned long flags;
+	} i_data;
 	unsigned long i_ino;
 	unsigned int i_mode;
 	unsigned int i_nlink;
@@ -251,6 +255,12 @@ static bool tosya_tag_pending(void)
 {
 	return g_test_pending;
 }
+#define KGIDT_INIT(v) ((u32)(v))
+static bool g_test_media_rw;
+static int in_group_p(u32 gid)
+{
+	return g_test_media_rw && gid == 1023u;
+}
 
 /*
  * The token the masks are derived from. A test changes it to show that a new
@@ -335,6 +345,73 @@ static inline void __set_bit(unsigned int nr, unsigned long *addr)
 
 /* One allocation for an index array, the way the block calls kvcalloc(). */
 #define kvcalloc(n, size, flags) kzalloc((size_t)(n) * (size_t)(size), (flags))
+
+#define TOSYA_HOST_EXT_HOOKS
+static bool dir_iop_is_tosya(const struct inode_operations *iop);
+
+struct sim_kasumi_iop {
+	const struct inode_operations *orig_iop;
+	struct inode_operations fake_iop;
+};
+
+struct sim_nomount_iop {
+	const struct inode_operations *orig_iop;
+	struct inode_operations fake_iop;
+};
+
+static struct dentry *
+sim_kasumi_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags);
+static struct dentry *sim_nomount_lookup(struct inode *dir,
+					 struct dentry *dentry,
+					 unsigned int flags);
+
+static bool dir_iop_is_native(const struct inode *inode,
+			      const struct inode_operations *iop)
+{
+	(void)inode;
+	if (iop == NULL || dir_iop_is_tosya(iop))
+		return false;
+	if (iop->lookup == sim_kasumi_lookup ||
+	    iop->lookup == sim_nomount_lookup)
+		return false;
+	return true;
+}
+
+static const struct inode_operations *
+tosya_ext_iop_original(const struct inode *inode)
+{
+	const struct inode_operations *iop = inode ? inode->i_op : NULL;
+
+	if (iop != NULL && iop->lookup == sim_kasumi_lookup) {
+		const struct sim_kasumi_iop *m =
+			container_of(iop, struct sim_kasumi_iop, fake_iop);
+		return m->orig_iop;
+	}
+	return NULL;
+}
+
+static int tosya_ext_iop_replace(struct inode *inode,
+				 const struct inode_operations *expected,
+				 const struct inode_operations *replacement)
+{
+	const struct inode_operations *iop = inode ? inode->i_op : NULL;
+
+	if (iop != NULL && iop->lookup == sim_kasumi_lookup) {
+		struct sim_kasumi_iop *m =
+			container_of(iop, struct sim_kasumi_iop, fake_iop);
+		if (m->orig_iop != expected)
+			return -EAGAIN;
+		m->orig_iop = replacement;
+		return 0;
+	}
+	return -EOPNOTSUPP;
+}
+
+static bool g_test_dir_compat;
+static bool tosya_dir_compat_ready(void)
+{
+	return g_test_dir_compat;
+}
 
 #include "dir_block.inc"
 
@@ -913,6 +990,411 @@ static void check_token(void)
 	memcpy(g_test_token, g_default_token, sizeof(g_test_token));
 }
 
+static struct dentry *
+sim_kasumi_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
+{
+	const struct inode_operations *iop = dir->i_op;
+	const struct inode_operations *orig;
+
+	/* Mirror kasumi_dh_iop_of(dir) + fallback to dir->i_op if clobbered! */
+	if (iop != NULL && iop->lookup == sim_kasumi_lookup) {
+		const struct sim_kasumi_iop *m =
+			container_of(iop, struct sim_kasumi_iop, fake_iop);
+		orig = m->orig_iop;
+	} else {
+		orig = iop;
+	}
+	if (dentry->d_name.len == 18u &&
+	    memcmp(dentry->d_name.name, "com.kasumi.virtual", 18u) == 0) {
+		dentry->d_inode = &g_child;
+		return NULL;
+	}
+	return (orig && orig->lookup) ? orig->lookup(dir, dentry, flags) :
+					ERR_PTR(-EOPNOTSUPP);
+}
+
+static struct dentry *
+sim_nomount_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
+{
+	const struct inode_operations *iop = dir->i_op;
+	const struct inode_operations *orig;
+
+	/* Mirror nm_hijacked_lookup: container_of(dir->i_op, ...). */
+	if (iop != NULL && iop->lookup == sim_nomount_lookup) {
+		const struct sim_nomount_iop *m =
+			container_of(iop, struct sim_nomount_iop, fake_iop);
+		orig = m->orig_iop;
+	} else {
+		orig = iop;
+	}
+	if (dentry->d_name.len == 19u &&
+	    memcmp(dentry->d_name.name, "com.nomount.virtual", 19u) == 0) {
+		dentry->d_inode = &g_child;
+		return NULL;
+	}
+	return (orig && orig->lookup) ? orig->lookup(dir, dentry, flags) :
+					ERR_PTR(-EOPNOTSUPP);
+}
+
+/*
+ * Verify bidirectional shared-parent coexistence with Kasumi and NoMount:
+ *   1. Tosya -> Kasumi (outer wrap preserves i_data.flags walk + evict + remove)
+ *   2. Kasumi -> Tosya (lower-layer splice via tosya_ext_iop_replace + unsplice)
+ *   3. Tosya -> NoMount (outer wrap preserves i_data.flags walk + passthrough teardown)
+ *   4. NoMount -> Tosya (tag-only i_data.flags guard without touching NoMount fake_iop)
+ */
+static void check_external_coexistence(void)
+{
+	struct sim_kasumi_iop ksm;
+	struct sim_nomount_iop nm;
+	struct walk w;
+
+	dir_guard_remove_all();
+	setup_parents();
+	dir_stage_reset();
+	add_name(10123u, "com.hidden.one");
+	CHECK(dir_names_apply() == 0, "coexistence name set applied");
+	g_test_app = 124;
+
+	/* 1. Tosya -> Kasumi on parent 0 */
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode_ex(&g_parent[0], &g_pdent[0], DIR_SCOPE_ALL,
+				     DIR_STAT_NONE, true) == 0,
+	      "Tosya guards parent 0 first");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+	CHECK((g_parent[0].i_data.flags & TOSYA_IDATA_READDIR) != 0ul,
+	      "TOSYA_IDATA_READDIR bit armed on parent 0");
+
+	ksm.orig_iop = g_parent[0].i_op;
+	ksm.fake_iop = *ksm.orig_iop;
+	ksm.fake_iop.lookup = sim_kasumi_lookup;
+	g_parent[0].i_op = &ksm.fake_iop;
+
+	walk_one(0, "com.hidden.one", &w, 1);
+	CHECK(w.hit == 1 && w.d_add_calls == 1 && w.found == 0,
+	      "Tosya -> Kasumi: hidden child remains masked via i_data.flags");
+	walk_one(0, "com.kasumi.virtual", &w, 1);
+	CHECK(w.hit == 0 && w.found == 1 && w.orig_calls == 0,
+	      "Tosya -> Kasumi: Kasumi virtual child served by outer Kasumi");
+	walk_one(0, "com.visible", &w, 1);
+	CHECK(w.hit == 0 && w.found == 1 && w.orig_calls == 1,
+	      "Tosya -> Kasumi: visible child chains Kasumi -> Tosya -> native");
+
+	tosya_dir_evict_inode(&g_parent[0]);
+	CHECK((g_parent[0].i_data.flags & TOSYA_IDATA_DIR_MASK) == 0ul,
+	      "Tosya -> Kasumi: evict clears i_data.flags even while wrapped");
+	CHECK(dir_guard_count() == 0u && g_dir_dormant_n == 1u,
+	      "Tosya -> Kasumi: evict transitions guard to DORMANT cleanly");
+	dir_guard_remove_all();
+
+	/* 1b. Tosya -> Kasumi remove_all while outer fake_iop holds by-value
+	 *     copies of tosya_iop_* callbacks after g_dir_pool[0] is zeroed. */
+	setup_parents();
+	dir_stage_reset();
+	add_name(10123u, "com.hidden.one");
+	CHECK(dir_names_apply() == 0,
+	      "Tosya -> Kasumi teardown name set applied");
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode(&g_parent[0], &g_pdent[0]) == 0,
+	      "Tosya -> Kasumi teardown: Tosya installs first");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+	{
+		struct dentry *(*byval_cb)(struct inode *, struct dentry *,
+					   unsigned int) =
+			g_parent[0].i_op->lookup;
+		struct dentry d = {
+			.d_name = { .name = (const u8 *)"com.hidden.one",
+				    .len = 14u },
+			.d_parent = &g_pdent[0],
+		};
+
+		d.d_name.hash =
+			full_name_hash(&g_pdent[0], "com.hidden.one", 14u);
+		ksm.orig_iop = g_parent[0].i_op;
+		ksm.fake_iop = *ksm.orig_iop;
+		ksm.fake_iop.lookup = sim_kasumi_lookup;
+		g_parent[0].i_op = &ksm.fake_iop;
+
+		dir_guard_remove_all();
+		CHECK(ksm.orig_iop == &g_orig[0],
+		      "Tosya -> Kasumi teardown: lower orig_iop unspliced to native");
+		g_orig_calls = 0;
+		CHECK(byval_cb(&g_parent[0], &d, 0) == NULL &&
+			      d.d_inode == &g_child && g_orig_calls == 1,
+		      "Tosya -> Kasumi teardown: by-value tosya_iop_* delegates via g_dir_native_iops");
+		g_parent[0].i_op = &g_orig[0];
+		g_dir_pool_hwm = 0u;
+		g_dir_pinned = false;
+	}
+
+	/* 2. Kasumi -> Tosya on parent 0 (lower-layer splice) */
+	setup_parents();
+	dir_stage_reset();
+	add_name(10123u, "com.hidden.one");
+	CHECK(dir_names_apply() == 0, "Kasumi -> Tosya name set applied");
+
+	ksm.orig_iop = g_parent[0].i_op;
+	ksm.fake_iop = *ksm.orig_iop;
+	ksm.fake_iop.lookup = sim_kasumi_lookup;
+	g_parent[0].i_op = &ksm.fake_iop;
+
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode(&g_parent[0], &g_pdent[0]) == 0,
+	      "Kasumi -> Tosya: Tosya splices underneath Kasumi");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+	CHECK(g_parent[0].i_op == &ksm.fake_iop,
+	      "Kasumi -> Tosya: outer inode->i_op stays Kasumi's fake_iop");
+	CHECK(ksm.orig_iop == &g_dir_pool[0].iop &&
+		      g_dir_pool[0].iop_installed == 1u,
+	      "Kasumi -> Tosya: Kasumi orig_iop spliced to &g_dir_pool[0].iop");
+
+	walk_one(0, "com.hidden.one", &w, 1);
+	CHECK(w.hit == 1 && w.d_add_calls == 1 && w.found == 0,
+	      "Kasumi -> Tosya: hidden child masked without recursion");
+	walk_one(0, "com.kasumi.virtual", &w, 1);
+	CHECK(w.hit == 0 && w.found == 1,
+	      "Kasumi -> Tosya: Kasumi virtual child still works");
+	walk_one(0, "com.visible", &w, 1);
+	CHECK(w.hit == 0 && w.found == 1 && w.orig_calls == 1,
+	      "Kasumi -> Tosya: visible child chains Kasumi -> Tosya -> native");
+	{
+		struct dentry dh = {
+			.d_name = { .name = (const u8 *)"com.hidden.one",
+				    .len = 14u },
+			.d_parent = &g_pdent[0],
+		};
+		struct dentry dm = {
+			.d_name = { .name = (const u8 *)"~a3f9b2c1d0e4",
+				    .len = 13u },
+			.d_parent = &g_pdent[0],
+		};
+		struct dentry dv = {
+			.d_name = { .name = (const u8 *)"com.visible",
+				    .len = 11u },
+			.d_parent = &g_pdent[0],
+		};
+
+		dh.d_name.hash =
+			full_name_hash(&g_pdent[0], "com.hidden.one", 14u);
+		dm.d_name.hash =
+			full_name_hash(&g_pdent[0], "~a3f9b2c1d0e4", 13u);
+		dv.d_name.hash =
+			full_name_hash(&g_pdent[0], "com.visible", 11u);
+		g_test_app = 124u;
+		CHECK(tosya_dir_ext_create_forbidden(&g_pdent[0], &dh),
+		      "Kasumi -> Tosya: filename_create blocks hidden target");
+		CHECK(tosya_dir_ext_create_forbidden(&g_pdent[0], &dm),
+		      "Kasumi -> Tosya: filename_create blocks ~mask dentry");
+		CHECK(!tosya_dir_ext_create_forbidden(&g_pdent[0], &dv),
+		      "Kasumi -> Tosya: filename_create allows visible child");
+		g_test_app = 0u;
+		CHECK(!tosya_dir_ext_create_forbidden(&g_pdent[0], &dh),
+		      "Kasumi -> Tosya: untagged caller allowed on target");
+		CHECK(tosya_dir_ext_create_forbidden(&g_pdent[0], &dm),
+		      "Kasumi -> Tosya: untagged caller still blocked on ~mask");
+		g_test_app = 124u;
+	}
+
+	dir_guard_remove_all();
+	CHECK(ksm.orig_iop == &g_orig[0] && !g_dir_pinned,
+	      "Kasumi -> Tosya: remove_all unsplices back to native & releases pin");
+	g_parent[0].i_op = &g_orig[0];
+
+	/* 3. NoMount -> Tosya on parent 0 (tag-only i_data.flags mode) */
+	setup_parents();
+	dir_stage_reset();
+	add_name(10123u, "com.hidden.one");
+	CHECK(dir_names_apply() == 0, "NoMount -> Tosya name set applied");
+
+	nm.orig_iop = g_parent[0].i_op;
+	nm.fake_iop = *nm.orig_iop;
+	nm.fake_iop.lookup = sim_nomount_lookup;
+	g_parent[0].i_op = &nm.fake_iop;
+
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode_ex(&g_parent[0], &g_pdent[0], DIR_SCOPE_ALL,
+				     DIR_STAT_NONE, true) == 0,
+	      "NoMount -> Tosya: Tosya installs tag-only guard");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+	CHECK(g_parent[0].i_op == &nm.fake_iop &&
+		      g_dir_pool[0].iop_installed == 0u,
+	      "NoMount -> Tosya: NoMount fake_iop left completely untouched");
+	walk_one(0, "com.hidden.one", &w, 1);
+	CHECK(w.hit == 1 && w.d_add_calls == 1 && w.found == 0,
+	      "NoMount -> Tosya: walk masks hidden child to negative M");
+	walk_one(0, "com.nomount.virtual", &w, 1);
+	CHECK(w.hit == 0 && w.found == 1,
+	      "NoMount -> Tosya: NoMount virtual child works without container_of clash");
+	{
+		struct dentry dm = {
+			.d_name = { .name = (const u8 *)"~deadbeef1234",
+				    .len = 13u },
+			.d_parent = &g_pdent[0],
+		};
+		struct dentry dh = {
+			.d_name = { .name = (const u8 *)"com.hidden.one",
+				    .len = 14u },
+			.d_parent = &g_pdent[0],
+		};
+		struct dentry dv = {
+			.d_name = { .name = (const u8 *)"com.visible.one",
+				    .len = 15u },
+			.d_parent = &g_pdent[0],
+		};
+
+		dm.d_name.hash =
+			full_name_hash(&g_pdent[0], "~deadbeef1234", 13u);
+		dh.d_name.hash =
+			full_name_hash(&g_pdent[0], "com.hidden.one", 14u);
+		dv.d_name.hash =
+			full_name_hash(&g_pdent[0], "com.visible.one", 15u);
+		g_test_app = 124u;
+		CHECK(tosya_dir_ext_create_forbidden(&g_pdent[0], &dm),
+		      "NoMount -> Tosya: create/O_CREAT guard blocks ~mask creation");
+		CHECK(tosya_dir_ext_create_forbidden(&g_pdent[0], &dh),
+		      "NoMount -> Tosya: create/O_CREAT guard blocks raw hidden name");
+		CHECK(!tosya_dir_ext_create_forbidden(&g_pdent[0], &dv),
+		      "NoMount -> Tosya: create/O_CREAT guard allows visible name");
+	}
+	dir_guard_remove_all();
+	g_parent[0].i_op = &g_orig[0];
+
+	/* 4. Tosya -> NoMount on parent 0 + passthrough survival on remove_all */
+	setup_parents();
+	dir_stage_reset();
+	add_name(10123u, "com.hidden.one");
+	CHECK(dir_names_apply() == 0, "Tosya -> NoMount name set applied");
+
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode(&g_parent[0], &g_pdent[0]) == 0,
+	      "Tosya -> NoMount: Tosya installs first");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+
+	{
+		struct dentry *(*byval_cb)(struct inode *, struct dentry *,
+					   unsigned int) =
+			g_parent[0].i_op->lookup;
+		struct dentry d = {
+			.d_name = { .name = (const u8 *)"com.hidden.one",
+				    .len = 14u },
+			.d_parent = &g_pdent[0],
+		};
+
+		d.d_name.hash =
+			full_name_hash(&g_pdent[0], "com.hidden.one", 14u);
+		nm.orig_iop = g_parent[0].i_op;
+		nm.fake_iop = *nm.orig_iop;
+		nm.fake_iop.lookup = sim_nomount_lookup;
+		g_parent[0].i_op = &nm.fake_iop;
+
+		walk_one(0, "com.hidden.one", &w, 1);
+		CHECK(w.hit == 1 && w.d_add_calls == 1 && w.found == 0,
+		      "Tosya -> NoMount: walk still masks hidden child via i_data.flags");
+
+		dir_guard_remove_all();
+		/* NoMount still points nm.orig_iop at &g_dir_pool[0].iop: must passthrough! */
+		walk_one(0, "com.hidden.one", &w, 1);
+		CHECK(w.hit == 0 && w.found == 1 && w.orig_calls == 1,
+		      "Tosya -> NoMount: after remove_all, NoMount chaining through &g->iop reaches native lookup");
+		g_orig_calls = 0;
+		CHECK(byval_cb(&g_parent[0], &d, 0) == NULL &&
+			      d.d_inode == &g_child && g_orig_calls == 1,
+		      "Tosya -> NoMount: by-value tosya_iop_* delegates to native after remove_all");
+	}
+	/* Reset retained passthrough slot for clean exit state. */
+	g_parent[0].i_op = &g_orig[0];
+	memset(&g_dir_pool[0], 0, sizeof(g_dir_pool[0]));
+	g_dir_pool_hwm = 0u;
+	g_dir_pinned = false;
+
+	/* 5. dir_compat rejects EXT_SPLICE and TAG_ONLY fail-closed (-EBUSY)
+	 *    and tosya_dir_rebind_dentry reports native rebind status. */
+	setup_parents();
+	g_parent[0].i_ino = 4242ul;
+	g_parent[0].i_nlink = 2u;
+	dir_stage_reset();
+	add_name(10123u, "com.hidden.one");
+	CHECK(dir_names_apply() == 0,
+	      "dir_compat coexistence name set applied");
+
+	g_test_dir_compat = true;
+	ksm.orig_iop = g_parent[0].i_op;
+	ksm.fake_iop = *ksm.orig_iop;
+	ksm.fake_iop.lookup = sim_kasumi_lookup;
+	g_parent[0].i_op = &ksm.fake_iop;
+
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode(&g_parent[0], &g_pdent[0]) == -EBUSY,
+	      "dir_compat rejects Kasumi -> Tosya EXT_SPLICE with -EBUSY");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+
+	nm.orig_iop = &g_orig[0];
+	nm.fake_iop = g_orig[0];
+	nm.fake_iop.lookup = sim_nomount_lookup;
+	g_parent[0].i_op = &nm.fake_iop;
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode_ex(&g_parent[0], &g_pdent[0], DIR_SCOPE_ALL,
+				     DIR_STAT_NONE, true) == -EBUSY,
+	      "dir_compat rejects NoMount -> Tosya TAG_ONLY with -EBUSY");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+
+	g_parent[0].i_op = &g_orig[0];
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode(&g_parent[0], &g_pdent[0]) == 0,
+	      "dir_compat accepts native parent i_op");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+	{
+		struct dentry dh = {
+			.d_name = { .name = (const u8 *)"com.hidden.one",
+				    .len = 14u },
+			.d_parent = &g_pdent[0],
+		};
+
+		dh.d_name.hash =
+			full_name_hash(&g_pdent[0], "com.hidden.one", 14u);
+		g_test_app = 124u;
+		CHECK(!tosya_dir_ext_create_forbidden(&g_pdent[0], &dh),
+		      "native Tosya i_op leaves create blocking to tosya_iop_*");
+	}
+	tosya_dir_evict_inode(&g_parent[0]);
+	g_parent[0].i_op = &nm.fake_iop;
+	CHECK(!tosya_dir_rebind_dentry(&g_parent[0], &g_pdent[0]),
+	      "dir_compat refuses dormant rebind onto non-native i_op");
+	g_parent[0].i_op = &g_orig[0];
+	CHECK(tosya_dir_rebind_dentry(&g_parent[0], &g_pdent[0]),
+	      "tosya_dir_rebind_dentry returns true on native dormant rebind");
+	{
+		struct dentry new_pdent = g_pdent[0];
+
+		CHECK(!tosya_dir_rebind_dentry(&g_parent[0], NULL),
+		      "live guarded parent ignores NULL-dentry unlock_new_inode rebind");
+		CHECK(tosya_dir_rebind_dentry(&g_parent[0], &new_pdent),
+		      "live guarded parent reports true on dentry-only reclaim re-splice");
+		CHECK(g_dir_pool[0].orig == &g_orig[0],
+		      "live guarded parent re-splice never overwrites g->orig");
+		CHECK(g_dir_pool[0].pending_salt == (unsigned long)&new_pdent,
+		      "live guarded parent re-splice schedules new dentry salt rebuild");
+	}
+	g_test_dir_compat = false;
+	dir_guard_remove_all();
+}
+
 int main(void)
 {
 	u32 app = 0;
@@ -1000,6 +1482,8 @@ int main(void)
 	}
 	CHECK(g_parent[NPARENT].i_op == &g_orig[NPARENT],
 	      "the unregistered inode was never touched");
+
+	check_external_coexistence();
 
 	(void)g_warned;
 	printf("%s\n", g_fail != 0 ? "FAIL" : "PASS");

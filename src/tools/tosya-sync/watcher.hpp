@@ -53,7 +53,8 @@ public:
     [[nodiscard]] bool open(const std::filesystem::path& override_config,
                             const std::filesystem::path& packages_xml,
                             const std::filesystem::path& users_dir,
-                            const std::filesystem::path& app_root, Logger& log);
+                            const std::filesystem::path& app_root, Logger& log,
+                            const std::filesystem::path& media_root = "/data/media");
 
     void refresh_watches();
     void arm_retry();
@@ -71,7 +72,7 @@ private:
     void close_fds();
     void arm_debounce();
     void arm_ce_timer(int seconds) const;
-    void drain_inotify(bool& config_dirty, bool& users_dirty, bool& rearm);
+    void drain_inotify(bool& config_dirty, bool& users_dirty, bool& storage_dirty, bool& rearm);
 
     int inotify_fd_ = -1;
     int debounce_fd_ = -1;
@@ -84,6 +85,7 @@ private:
     std::filesystem::path packages_xml_;
     std::filesystem::path users_dir_;
     std::filesystem::path app_root_;
+    std::filesystem::path media_root_;
     Logger* log_ = nullptr;
 
     std::vector<ActiveWatch> watches_;

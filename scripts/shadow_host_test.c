@@ -257,6 +257,7 @@ static struct inode *new_inode(const struct file_operations *ops,
 
 // held = how many references the file has besides the one the lookup takes.
 void tosya_apk_remove(void);
+void tosya_apk_release_pinned_for_test(void);
 
 static void setup_a(int held)
 {
@@ -281,6 +282,17 @@ static void setup_b(int held)
  * the read side for as long as it is in a table.
  */
 #define smp_wmb() __atomic_thread_fence(__ATOMIC_RELEASE)
+#define smp_load_acquire(p)                                 \
+	({                                                  \
+		__typeof__(*(p)) _la;                       \
+		__atomic_load((p), &_la, __ATOMIC_ACQUIRE); \
+		_la;                                        \
+	})
+#define smp_store_release(p, v)                              \
+	do {                                                 \
+		__typeof__(*(p)) _sr = (v);                  \
+		__atomic_store((p), &_sr, __ATOMIC_RELEASE); \
+	} while (0)
 #define lockdep_is_held(lock) (1)
 #define pr_warn_once(...) ((void)0)
 #define S_ISREG(m) ((0170000 & (m)) == 0100000)
@@ -388,6 +400,19 @@ static void scenario_no_reuse(void)
 	assert(g_shadow[0]->fops.read_iter(NULL) == 111);
 }
 
+static const struct file_operations *g_ext_wrapped_orig;
+
+static int sim_ext_fop_open(struct inode *inode, struct file *file)
+{
+	/* Mirror kasumi_shadow_open: file->f_op is outer wrapper, chains to orig->open. */
+	return g_ext_wrapped_orig->open(inode, file);
+}
+
+static const struct file_operations sim_ext_fops = {
+	.open = sim_ext_fop_open,
+	.read_iter = read_a,
+};
+
 /* A file that comes back after being dropped is given a table of its own, and that
  * table has to chain to the file's own open -- chaining to this module's would call
  * itself until the stack is gone. */
@@ -398,8 +423,17 @@ static void scenario_readd(void)
 	setup_a(1);
 	assert(shadow_arm(dev, 100, 10123) == 0);
 	assert(tosya_apk_stream_finish() == 1);
+	/* Simulate Kasumi wrapping inode->i_fop on top of Tosya's shadow fops:
+	 * opening through outer wrapper must NOT infinitely recurse! */
+	g_ext_wrapped_orig = g_a->i_fop;
+	g_a->i_fop = &sim_ext_fops;
+	assert(open_through(&sim_ext_fops, g_a) == 11);
+	/* Even after DEL removes the record from tosya_index_get, outer wrapper
+	 * chaining to parked &s->fops must still reach open_a via g_shadow_dev_open! */
 	shadow_drop_id(dev, 100);
 	assert(tosya_apk_stream_finish() == 0);
+	assert(open_through(&sim_ext_fops, g_a) == 11);
+	g_a->i_fop = g_ext_wrapped_orig;
 	/* DEL parks the record. The cached inode still uses its table. */
 	assert(g_a->i_fop == &g_shadow[0]->fops);
 	assert(shadow_arm(dev, 100, 10456) == 0);
@@ -425,6 +459,22 @@ static void scenario_remove(void)
 	tosya_apk_remove();
 	assert(g_shadow_n == 0);
 	assert(g_a->i_fop == &ops_a);
+
+	/* Outer i_fop wrapper still active at tosya_apk_remove() time: must keep
+	 * the wrapped shadow table valid for in-flight / outer delegation. */
+	assert(shadow_arm(tosya_encode_dev(g_sb.s_dev), 100, 10123) == 0);
+	tosya_index_rebuild_locked();
+	tosya_apk_shadow_apply(g_a);
+	g_ext_wrapped_orig = g_a->i_fop;
+	g_a->i_fop = &sim_ext_fops;
+	tosya_apk_remove();
+	assert(g_shadow_n == 0);
+	assert(g_a->i_fop == &sim_ext_fops);
+	assert(open_through(&sim_ext_fops, g_a) == 11);
+	assert(g_ext_wrapped_orig->read_iter(NULL) == 111);
+	g_a->i_fop = &ops_a;
+	g_ext_wrapped_orig = NULL;
+	tosya_apk_release_pinned_for_test();
 }
 
 /* Without drop_super the sweep leaves records alone; once both helpers resolve,

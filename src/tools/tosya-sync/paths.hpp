@@ -22,15 +22,18 @@ struct WatchTarget {
     bool is_dir_only = false;                // react only to IN_ISDIR events
     bool is_app_root = false;                // /data/app
     bool is_users_dir = false;               // /data/system/users
+    bool is_storage_dir = false;             // /data/media[/<uid>[/Android]]
 };
 
 [[nodiscard]] bool leaf_matches(std::string_view name, std::string_view pattern);
+[[nodiscard]] bool leaf_matches_ci(std::string_view name, std::string_view pattern);
 
 [[nodiscard]] std::optional<DiscoveredConfig> discover_active_config(
     const std::filesystem::path& override_path = {});
 
 [[nodiscard]] std::vector<WatchTarget> build_watch_targets(
     const std::filesystem::path& override_config, const std::filesystem::path& packages_xml,
-    const std::filesystem::path& users_dir, const std::filesystem::path& app_root);
+    const std::filesystem::path& users_dir, const std::filesystem::path& app_root,
+    const std::filesystem::path& media_root = "/data/media");
 
 }  // namespace tosya_sync

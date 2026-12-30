@@ -51,7 +51,10 @@ VFS callbacks and the eviction tracepoint provide the fallback paths described b
 | `unlock_new_inode` | shadow newly instantiated APK/lib inodes and rebind dormant directory guards |
 | `evict` / `inode_wait_for_writeback` | reclaim shadow and directory guard records on inode eviction before unhash |
 | `generic_shutdown_super` | retire dormant directory and stat guards on superblock unmount (falls back to `android_vh_put_super`) |
-| `d_splice_alias` | rebind dormant directory guards before alias publication in the VFS fallback |
+| `d_splice_alias` | rebind dormant directory guards, refresh dentry-only resplices, and restore live FUSE-BPF guards before alias publication (falls back to `d_splice_alias_ops` on `>= 6.18`) |
+| `iterate_dir` | filter `getdents`/`readdir` directory streams (including pre-opened `fd`s) without mutating `inode->i_fop` (falls back to VFS `i_fop` when partially inlined) |
+| `filename_create` | block `mkdir` / `mknod` / `symlink` / `link` against hidden or mask names when an external wrapper owns `inode->i_op` |
+| `security_inode_create` | block `open(..., O_CREAT)` against hidden or mask names when an external wrapper owns `inode->i_op` (falls back to `may_o_create` or open-create `inode_permission`) |
 
 The original function bodies are never modified or relocated: no displaced-prefix trampoline,
 no PAC/BTI prologue re-signing, no syscall table patching, and no LSM hook list patching.
@@ -98,11 +101,19 @@ and cold section before publishing the batch.
 | General inode reclaim | Use `evict` when reachable across all active eviction roots (`iput` and batch reclaimers); otherwise try `android_vh_evict`, then verified pre-unhash `inode_wait_for_writeback` (`I_FREEING`-gated). |
 | Directory VFS fallback | When direct fast-walk coverage is unavailable, verify all supplemental REF/alias paths and required installed hooks before enabling `DIR_COMPAT`. |
 
-The directory fallback is automatic by default; `dir_compat=0` disables it for diagnosis.
-Its current prerequisites include separate `__d_lookup` calls in `walk_component`,
-`path_lookupat` and `path_openat`, plus `f2fs_lookup` calling `d_splice_alias`. The latter
-covers alias publication when inode initialization inlines `unlock_new_inode`. Required UID,
-lookup, allocation, rename and inode-initialization hooks must also install successfully.
+The directory fallback is automatic by default; `dir_compat=0` disables it for diagnosis,
+`fast_walk=0` forces it for testing, and `pure_vfs=1` additionally suppresses dcache-walk and
+`iterate_dir` callsite hooks to exercise pure VFS callback coverage. Its prerequisites verify
+that present `f2fs_lookup` / `ext4_lookup` / `fuse_lookup` / `kernfs_iop_lookup` symbols reach
+`d_splice_alias` (or `d_splice_alias_ops`), and that required UID, rename (`security_inode_rename`
+or `vfs_rename`), and splice-alias hooks install successfully. When `d_lookup` / `__d_lookup` /
+`d_alloc_parallel` remain patchable and all three `fs/namei.c` REF-walk roots (`link_path_walk`,
+`path_lookupat`, and `path_openat`) reach `__d_lookup`, REF-walk dcache masking is installed as
+an accelerator; when those helpers are inlined, `i_op->permission` (`-ECHILD`), parent
+`d_op->d_compare`, `i_op->lookup` / `atomic_open`, and `i_fop` provide complete VFS coverage.
+`filename_create` and `security_inode_create` (falling back to `may_o_create` or open-create
+`inode_permission`) enforce `open(O_CREAT)` / `mkdir` / `mknod` / `symlink` / `link` write
+blocking when an outer VFS owner wraps `inode->i_op`.
 
 For ruled lookups, the guarded `i_op->permission` callback converts an RCU walk to a REF walk
 with `-ECHILD`. Native permission checks remain in force. A parent `d_compare` callback rejects
@@ -182,21 +193,36 @@ under `/data/app/` (`KAUX_NAME_F_DATA_APP`, `app_hidden`). Cgroup parents (`/sys
 
 External storage `Android/{data,obb,media}` parents use `DIR_SCOPE_PACKAGE` (`DIR_STAT_NONE`)
 with lookup masking, write blocking (`-EACCES` on `create`/`mkdir`/`mknod`/`symlink`/`link`/`rename`
-and `O_CREAT`), and `i_fop->iterate_shared` (`iterate` on `< 6.5`) `readdir` filtering. While
-the underlying filesystem's `iterate_shared` runs, `tosya_dir_iterate_common()` sets per-task
-`TOSYA_TAG_IN_READDIR` (bit 54 of `thread_info.flags`) after snapshotting the caller's app ID so
-internal FUSE `READDIRPLUS` (`fuse_direntplus_link`) `d_lookup` calls do not bind real inodes
-onto negative mask dentries. External-storage and `DCACHE_OP_HASH` (`FS_CASEFOLD_FL`) parents
-route lookups through an ASCII case-insensitive package table (`pkg_ci_pair`) and compute mask
-VFS hashes through `dir_vfs_hash_live()` (`parent->d_op->d_hash`), while case-sensitive parents
-keep the single-cacheline `dir_index` fast path.
+and `O_CREAT`), and `iterate_dir` callsite `readdir` filtering (falling back to native-verified
+`i_fop->iterate_shared` / `iterate` in immutable shared callback slots when `iterate_dir` is partially inlined). Storage
+daemons holding supplementary group `AID_MEDIA_RW` (`1023`, e.g. `MediaProvider` running under an
+app UID) are exempted selectively on external-storage parents (`filter_readdir != 0`) so backing
+FUSE operations always see and mutate real package directories without granting a global `/data`
+exemption. While the underlying directory iteration runs, `tosya_dir_iterate_file()` (or
+`tosya_dir_iterate_common()`) sets per-task `TOSYA_TAG_IN_READDIR` (bit 54 of `thread_info.flags`)
+after snapshotting the caller's app ID so internal FUSE `READDIRPLUS` (`fuse_direntplus_link`)
+`d_lookup` calls do not bind real inodes onto negative mask dentries. External-storage and
+`DCACHE_OP_HASH` (`FS_CASEFOLD_FL`) parents route lookups through an ASCII case-insensitive
+package table (`pkg_ci_pair`) and compute mask VFS hashes through `dir_vfs_hash_live()`
+(`parent->d_op->d_hash`), while case-sensitive parents keep the single-cacheline `dir_index`
+fast path.
 
 Unprotectable or non-directory paths encountered during discovery are skipped and logged rather
-than rejecting the entire transaction. Each `g_dir_pool` parent receives an embedded per-parent
-copy of `inode_operations` at offset 0 (and `file_operations` when `filter_readdir` is set) so
-hot-path checks identify protected parents with a single address-range test, with no long-term
-`igrab()`/`dget()` pin and automatic dormant/rebind handling across `evict`, `unlock_new_inode`,
-and superblock unmount.
+than rejecting the entire transaction. Each guarded inode records its `g_dir_pool` one-based slot
+and active capabilities in free high bits `46..59` of `inode->i_data.flags` (`TOSYA_IDATA_*`,
+disjoint from Linux `AS_*` `0..25`, SuSFS `33..39`, and Kasumi `40..45`), so hot-path assembly
+stubs resolve `g = &g_dir_pool[slot]` in `O(1)` and `evict` / `iterate_dir` remain reliable even
+if an external module later wraps `inode->i_op` or `inode->i_fop`. Before copying any `i_op`,
+`i_fop`, `d_op`, or `s_op` vector, Tosya verifies that the table and callbacks belong to core
+`vmlinux` or `sb->s_type->owner`, splices below `Kasumi` directory wrappers via its exported
+lower-layer `i_op` helpers when `Kasumi` wrapped the parent first, and degrades cleanly to
+tag-only fast-walk/`d_lookup`/`d_alloc_parallel`/`iterate_dir` coverage when an un-spliceable
+wrapper (e.g. `NoMount`) already owns `inode->i_op`. No long-term `igrab()`/`dget()` pin is held,
+with automatic dormant/rebind handling across `evict`, `unlock_new_inode`, `d_splice_alias` (with
+automatic `d_splice_alias_ops` 3-argument fallback on `>= 6.18` LTO builds, seqlock-verified
+superblock-relative dentry-path matching for FUSE-BPF `i_ino == 0` directories, and
+`cmpxchg`-guarded restoration restricted strictly to FUSE-BPF `fuse_init_dir()` resets back to
+`g->orig` so external stacked VFS wrappers never cycle), and superblock unmount.
 
 At module initialization (`tosya_dir_init()`), the kernel generates a per-boot 128-bit random seed
 via `get_random_bytes()` to derive synthetic mask names (`~...` / `uid_~...`, syntactically
@@ -228,9 +254,11 @@ An isolated process gets its uid at birth and nothing else says which app it cam
 
 `tosya-sync` (built under `src/tools/tosya-sync/`) watches HMA and HMA-OSS configuration files,
 preset caches, `/data/system/packages.xml` (ABX binary and text XML), `/data/system/users`,
-`/data/app`, and `/proc/self/mountinfo` (`POLLPRI` for late per-user FUSE storage mounts), then
-pushes the resolved UID pairs, hidden package names (with `KAUX_NAME_F_DATA_APP` flags), and
-tracked APK `(dev, ino)` records to `tosya.ko` over Generic Netlink v12.
+`/data/app`, `/data/media[/<u>[/Android]]` (for late creation or recreation of
+`Android/{data,obb,media}` parents), and `/proc/self/mountinfo` (`POLLPRI` for late per-user FUSE
+storage mounts), then pushes the resolved UID pairs, hidden package names (with
+`KAUX_NAME_F_DATA_APP` flags), and tracked APK `(dev, ino)` records to `tosya.ko` over Generic
+Netlink v12.
 
 A readable, empty ruleset clears the active rules. UID policy, the package-name dictionary,
 and package relations are submitted together in one `RULES` transaction. The kernel validates

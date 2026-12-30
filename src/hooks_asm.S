@@ -27,7 +27,33 @@
 #define OFF_ORIG(idx)		(OFF_FAST_ORIG + (idx) * 8)
 
 #define TOSYA_APP_SPAN		10000
+#define TOSYA_DIR_MAX		1024
 #define TOSYA_SHADOW_DEV_MAX	4
+#define TOSYA_IDATA_SLOT_SHIFT	46
+#define TOSYA_IDATA_SLOT_BITS	11
+#define TOSYA_IDATA_READDIR_BIT	58
+#define TOSYA_IDATA_ANY_BITS	14
+
+/*
+ * Resolve g = &g_dir_pool[slot] in \out_reg from \dir_reg->i_data.flags in O(1),
+ * branching to \miss_lbl when unguarded or when g->inode != \dir_reg.
+ * Clobbers \tmp0 and \tmp1.
+ */
+.macro TOSYA_RESOLVE_DIR_GUARD dir_reg, out_reg, tmp0, tmp1, miss_lbl
+	ldr	\tmp0, [\dir_reg, #OFF_INODE_IDATA_FLAGS]
+	ubfx	\tmp0, \tmp0, #TOSYA_IDATA_SLOT_SHIFT, #TOSYA_IDATA_SLOT_BITS
+	cbz	\tmp0, \miss_lbl
+	sub	\tmp0, \tmp0, #1
+	cmp	\tmp0, #TOSYA_DIR_MAX
+	b.hs	\miss_lbl
+	adrp	\out_reg, g_dir_pool
+	add	\out_reg, \out_reg, :lo12:g_dir_pool
+	mov	\tmp1, #SIZEOF_DIR_GUARD
+	madd	\out_reg, \tmp0, \tmp1, \out_reg
+	ldr	\tmp1, [\out_reg, #OFF_DIR_GUARD_INODE]
+	cmp	\tmp1, \dir_reg
+	b.ne	\miss_lbl
+.endm
 
 	.section .text.hot, "ax", @progbits
 
@@ -132,18 +158,12 @@ SYM_FUNC_START(tosya_lookup_fast_asm)
 	cbz	x11, .Llf_orig
 	ldr	x12, [x11, #OFF_DENTRY_INODE]	// dir = parent->d_inode
 	cbz	x12, .Llf_orig
-	ldr	x14, [x12, #OFF_INODE_IOP]	// iop = dir->i_op
-	adrp	x9, g_dir_pool
-	add	x9, x9, :lo12:g_dir_pool
-	sub	x14, x14, x9
-	ldr	x16, [x15, #OFF_FAST_DIR_POOL_BYTES]
-	cmp	x14, x16
-	b.hs	.Llf_orig
+	TOSYA_RESOLVE_DIR_GUARD x12, x9, x14, x16, .Llf_orig
 	ldr	x12, [x13, #OFF_TASK_CRED]
 	cbz	x12, .Llf_orig
 	ldr	w12, [x12, #OFF_CRED_FSUID]
 	cbz	w12, .Llf_orig
-	add	x3, x14, x9			// g = (struct dir_guard *)iop
+	mov	x3, x9				// g = &g_dir_pool[slot]
 	mov	w4, w10				// app
 	b	tosya_lookup_fast_slow
 .Llf_check_pending:
@@ -189,20 +209,12 @@ SYM_FUNC_START(tosya_d_lookup_rcu_asm)
 .Ldlr_check_parent:
 	ldr	x12, [x0, #OFF_DENTRY_INODE]	// dir = parent->d_inode
 	cbz	x12, .Ldlr_orig
-	ldr	x14, [x12, #OFF_INODE_IOP]	// iop = dir->i_op
-	adrp	x9, g_dir_pool
-	add	x9, x9, :lo12:g_dir_pool
-	sub	x14, x14, x9
-	adrp	x15, tosya_fast
-	add	x15, x15, :lo12:tosya_fast
-	ldr	x16, [x15, #OFF_FAST_DIR_POOL_BYTES]
-	cmp	x14, x16
-	b.hs	.Ldlr_orig
+	TOSYA_RESOLVE_DIR_GUARD x12, x9, x14, x16, .Ldlr_orig
 	ldr	x12, [x13, #OFF_TASK_CRED]
 	cbz	x12, .Ldlr_orig
 	ldr	w12, [x12, #OFF_CRED_FSUID]
 	cbz	w12, .Ldlr_orig
-	add	x3, x14, x9			// g = (struct dir_guard *)iop
+	mov	x3, x9				// g = &g_dir_pool[slot]
 	mov	w4, w10				// app
 	b	tosya_d_lookup_rcu_slow
 .Ldlr_check_pending:
@@ -249,20 +261,12 @@ SYM_FUNC_START(\sym)
 .Ldl_check_parent_\@:
 	ldr	x12, [x0, #OFF_DENTRY_INODE]	// dir = parent->d_inode
 	cbz	x12, .Ldl_orig_\@
-	ldr	x14, [x12, #OFF_INODE_IOP]	// iop = dir->i_op
-	adrp	x9, g_dir_pool
-	add	x9, x9, :lo12:g_dir_pool
-	sub	x14, x14, x9
-	adrp	x15, tosya_fast
-	add	x15, x15, :lo12:tosya_fast
-	ldr	x16, [x15, #OFF_FAST_DIR_POOL_BYTES]
-	cmp	x14, x16
-	b.hs	.Ldl_orig_\@
+	TOSYA_RESOLVE_DIR_GUARD x12, x9, x14, x16, .Ldl_orig_\@
 	ldr	x12, [x13, #OFF_TASK_CRED]
 	cbz	x12, .Ldl_orig_\@
 	ldr	w12, [x12, #OFF_CRED_FSUID]
 	cbz	w12, .Ldl_orig_\@
-	add	x2, x14, x9			// g = (struct dir_guard *)iop
+	mov	x2, x9				// g = &g_dir_pool[slot]
 	mov	w3, w10				// app
 	b	\slow_fn
 .Ldl_check_pending_\@:
@@ -318,20 +322,12 @@ SYM_FUNC_START(tosya_d_alloc_parallel_asm)
 .Ldap_check_parent:
 	ldr	x12, [x0, #OFF_DENTRY_INODE]	// dir = parent->d_inode
 	cbz	x12, .Ldap_orig
-	ldr	x14, [x12, #OFF_INODE_IOP]	// iop = dir->i_op
-	adrp	x9, g_dir_pool
-	add	x9, x9, :lo12:g_dir_pool
-	sub	x14, x14, x9
-	adrp	x15, tosya_fast
-	add	x15, x15, :lo12:tosya_fast
-	ldr	x16, [x15, #OFF_FAST_DIR_POOL_BYTES]
-	cmp	x14, x16
-	b.hs	.Ldap_orig
+	TOSYA_RESOLVE_DIR_GUARD x12, x9, x14, x16, .Ldap_orig
 	ldr	x12, [x13, #OFF_TASK_CRED]
 	cbz	x12, .Ldap_orig
 	ldr	w12, [x12, #OFF_CRED_FSUID]
 	cbz	w12, .Ldap_orig
-	add	x3, x14, x9			// g = (struct dir_guard *)iop
+	mov	x3, x9				// g = &g_dir_pool[slot]
 	mov	w4, w10				// app
 	b	tosya_d_alloc_parallel_slow
 .Ldap_check_pending:
@@ -365,12 +361,18 @@ SYM_FUNC_START(tosya_security_rename_asm)
 	adrp	x10, g_dir_pool
 	add	x10, x10, :lo12:g_dir_pool
 	cbz	x0, .Lsr_check_new
+	ldr	x11, [x0, #OFF_INODE_IDATA_FLAGS]
+	ubfx	x11, x11, #TOSYA_IDATA_SLOT_SHIFT, #TOSYA_IDATA_SLOT_BITS
+	cbnz	x11, .Lsr_slow
 	ldr	x11, [x0, #OFF_INODE_IOP]
 	sub	x11, x11, x10
 	cmp	x11, x9
 	b.lo	.Lsr_slow
 .Lsr_check_new:
 	cbz	x2, .Lsr_orig
+	ldr	x11, [x2, #OFF_INODE_IDATA_FLAGS]
+	ubfx	x11, x11, #TOSYA_IDATA_SLOT_SHIFT, #TOSYA_IDATA_SLOT_BITS
+	cbnz	x11, .Lsr_slow
 	ldr	x11, [x2, #OFF_INODE_IOP]
 	sub	x11, x11, x10
 	cmp	x11, x9
@@ -391,6 +393,9 @@ SYM_FUNC_END(tosya_security_rename_asm)
 SYM_FUNC_START(tosya_evict_asm)
 	bti	c
 	cbz	x0, .Lev_orig
+	ldr	x9, [x0, #OFF_INODE_IDATA_FLAGS]
+	ubfx	x9, x9, #TOSYA_IDATA_SLOT_SHIFT, #TOSYA_IDATA_ANY_BITS
+	cbnz	x9, .Lev_slow
 	ldr	x9, [x0, #OFF_INODE_IFOP]
 	cbz	x9, .Lev_check_dir
 	ldr	x10, [x9, #OFF_FOP_OPEN]
@@ -472,3 +477,120 @@ SYM_FUNC_START(tosya_unlock_inode_asm)
 .Lui_slow:
 	b	tosya_unlock_inode_slow
 SYM_FUNC_END(tosya_unlock_inode_asm)
+
+/*
+ * tosya_splice_alias_asm(struct inode *inode, struct dentry *dentry,
+ *                        const struct dentry_operations *ops)
+ * Rebinds dormant directory guards, restores live FUSE-BPF guards reset by
+ * fuse_init_dir(), and backs up S_IFREG APK shadow installation when
+ * unlock_new_inode has no patchable BL call sites. Preserves x0..x7.
+ */
+	.balign 16
+SYM_FUNC_START(tosya_splice_alias_asm)
+	bti	c
+	cbz	x0, .Lsa_orig
+	cmn	x0, #0x1, lsl #12
+	b.hs	.Lsa_orig
+	ldrh	w9, [x0, #OFF_INODE_IMODE]
+	and	w9, w9, #0xf000			// S_IFMT
+	cmp	w9, #0x4000			// S_IFDIR
+	b.ne	.Lsa_not_dir
+	adrp	x15, tosya_fast
+	add	x15, x15, :lo12:tosya_fast
+	ldr	x11, [x15, #OFF_FAST_DIR_POOL_BYTES]
+	cbnz	x11, .Lsa_slow
+	adrp	x10, g_stat_pool_bytes
+	ldr	x11, [x10, :lo12:g_stat_pool_bytes]
+	cbnz	x11, .Lsa_slow
+	b	.Lsa_orig
+.Lsa_not_dir:
+	cmp	w9, #0x8000			// S_IFREG
+	b.ne	.Lsa_orig
+	adrp	x15, tosya_fast
+	add	x15, x15, :lo12:tosya_fast
+	ldr	x16, [x15, #OFF_ORIG(HOOK_UNLOCK_NEW_INODE)]
+	cbnz	x16, .Lsa_orig
+	adrp	x10, g_shadow_dev_n
+	ldr	w11, [x10, :lo12:g_shadow_dev_n]
+	cbz	w11, .Lsa_orig
+	cmp	w11, #TOSYA_SHADOW_DEV_MAX
+	b.hi	.Lsa_slow
+	ldr	x12, [x0, #OFF_INODE_ISB]
+	ldr	w12, [x12, #OFF_SB_DEV]
+	adrp	x13, g_shadow_devs
+	add	x13, x13, :lo12:g_shadow_devs
+.Lsa_reg_loop:
+	ldr	w14, [x13], #4
+	cmp	w14, w12
+	b.eq	.Lsa_slow
+	subs	w11, w11, #1
+	b.ne	.Lsa_reg_loop
+.Lsa_orig:
+	adrp	x16, tosya_orig_splice_alias
+	ldr	x16, [x16, :lo12:tosya_orig_splice_alias]
+	br	x16
+.Lsa_slow:
+	b	tosya_splice_alias_slow
+SYM_FUNC_END(tosya_splice_alias_asm)
+
+/*
+ * tosya_iterate_dir_asm(struct file *file, struct dir_context *ctx)
+ * Filters getdents/readdir on external-storage parents without modifying
+ * inode->i_fop or file->f_op. Unguarded directories exit in 5 instructions.
+ */
+	.balign 16
+SYM_FUNC_START(tosya_iterate_dir_asm)
+	bti	c
+	cbz	x0, .Lid_orig
+	ldr	x12, [x0, #OFF_FILE_INODE]
+	cbz	x12, .Lid_orig
+	ldr	x15, [x12, #OFF_INODE_IDATA_FLAGS]
+	tbz	x15, #TOSYA_IDATA_READDIR_BIT, .Lid_orig
+	get_current_task x13
+	ldr	x14, [x13]
+	tbnz	x14, #54, .Lid_orig
+	ubfx	x9, x14, #40, #14
+	cbz	x9, .Lid_check_pending
+	sub	w10, w9, #1
+	mov	w11, #TOSYA_APP_SPAN
+	cmp	w10, w11
+	b.hs	.Lid_orig
+	adrp	x11, g_dir_callers
+	add	x11, x11, :lo12:g_dir_callers
+	lsr	x16, x10, #6
+	ldr	x11, [x11, x16, lsl #3]
+	lsr	x11, x11, x10
+	tbz	x11, #0, .Lid_orig
+.Lid_resolve:
+	ubfx	x14, x15, #TOSYA_IDATA_SLOT_SHIFT, #TOSYA_IDATA_SLOT_BITS
+	cbz	x14, .Lid_orig
+	sub	x14, x14, #1
+	cmp	x14, #TOSYA_DIR_MAX
+	b.hs	.Lid_orig
+	adrp	x9, g_dir_pool
+	add	x9, x9, :lo12:g_dir_pool
+	mov	x16, #SIZEOF_DIR_GUARD
+	madd	x9, x14, x16, x9
+	ldr	x16, [x9, #OFF_DIR_GUARD_INODE]
+	cmp	x16, x12
+	b.ne	.Lid_orig
+	ldr	x12, [x13, #OFF_TASK_CRED]
+	cbz	x12, .Lid_orig
+	ldr	w12, [x12, #OFF_CRED_FSUID]
+	cbz	w12, .Lid_orig
+	mov	x2, x9				// g = &g_dir_pool[slot]
+	mov	w3, w10				// app
+	b	tosya_iterate_dir_slow
+.Lid_check_pending:
+	tbz	x14, #55, .Lid_orig
+	adrp	x16, tosya_fast
+	add	x16, x16, :lo12:tosya_fast
+	ldr	w11, [x16, #OFF_FAST_DIR_HAS_WILD]
+	cbz	w11, .Lid_orig
+	mov	w10, #TOSYA_APP_SPAN
+	b	.Lid_resolve
+.Lid_orig:
+	adrp	x16, tosya_orig_iterate_dir
+	ldr	x16, [x16, :lo12:tosya_orig_iterate_dir]
+	br	x16
+SYM_FUNC_END(tosya_iterate_dir_asm)

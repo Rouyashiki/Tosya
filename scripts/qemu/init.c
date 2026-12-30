@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -23,11 +24,42 @@
 #include <dirent.h>
 #include <linux/genetlink.h>
 #include <linux/netlink.h>
+#include <sys/inotify.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include "../../src/include/kaux.h"
+
+#ifndef __NR_openat2
+#define __NR_openat2 437
+#endif
+#ifndef RESOLVE_CACHED
+#define RESOLVE_CACHED 0x20ULL
+#endif
+
+struct tosya_open_how {
+	uint64_t flags;
+	uint64_t mode;
+	uint64_t resolve;
+};
+
+static int probe_openat2_cached(const char *path, int *err_out)
+{
+	struct tosya_open_how how = {
+		.flags = O_PATH | O_CLOEXEC,
+		.mode = 0,
+		.resolve = RESOLVE_CACHED,
+	};
+	long fd;
+
+	errno = 0;
+	fd = syscall(__NR_openat2, AT_FDCWD, path, &how, sizeof(how));
+	*err_out = errno;
+	if (fd >= 0)
+		close((int)fd);
+	return fd >= 0 ? 0 : -1;
+}
 
 #define NFILES 64
 #define NTHREADS 8
@@ -857,6 +889,10 @@ static void join_workers(pthread_t *threads, int started)
 
 static void load(const char *path)
 {
+	const char *params =
+		cmdline_has("tosya.pure_vfs") ?
+			"pure_vfs=1" :
+			(cmdline_has("tosya.dir_compat") ? "fast_walk=0" : "");
 	int fd, rc;
 
 	fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -864,8 +900,8 @@ static void load(const char *path)
 		printf("init: open %s: %s\n", path, strerror(errno));
 		return;
 	}
-	rc = syscall(__NR_finit_module, fd, "", 0);
-	printf("init: finit_module -> %d %s\n", rc,
+	rc = syscall(__NR_finit_module, fd, params, 0);
+	printf("init: finit_module(%s) -> %d %s\n", params, rc,
 	       rc ? strerror(errno) : "(loaded)");
 	close(fd);
 }
@@ -1152,6 +1188,34 @@ load_module:
 			atomic_fetch_add(&g_errors, 1);
 		printf("init: no family, stopping\n");
 		goto out;
+	}
+	if (cmdline_has("tosya.pure_vfs")) {
+		struct kaux_status cst = { 0 };
+
+		if (status_read(&cst) != 0 ||
+		    (cst.flags & KAUX_F_DIR_COMPAT) == 0u ||
+		    (cst.flags & KAUX_F_LOOKUP_FAST) != 0u ||
+		    (cst.flags & KAUX_F_D_LOOKUP) != 0u) {
+			printf("init: pure_vfs mode expected KAUX_F_DIR_COMPAT without KAUX_F_LOOKUP_FAST/KAUX_F_D_LOOKUP, got flags=0x%x\n",
+			       cst.flags);
+			atomic_fetch_add(&g_errors, 1);
+		} else {
+			printf("init: pure_vfs forced fallback active (flags=0x%x)\n",
+			       cst.flags);
+		}
+	} else if (cmdline_has("tosya.dir_compat")) {
+		struct kaux_status cst = { 0 };
+
+		if (status_read(&cst) != 0 ||
+		    (cst.flags & KAUX_F_DIR_COMPAT) == 0u ||
+		    (cst.flags & KAUX_F_LOOKUP_FAST) != 0u) {
+			printf("init: dir_compat mode expected KAUX_F_DIR_COMPAT without KAUX_F_LOOKUP_FAST, got flags=0x%x\n",
+			       cst.flags);
+			atomic_fetch_add(&g_errors, 1);
+		} else {
+			printf("init: dir_compat forced fallback active (flags=0x%x)\n",
+			       cst.flags);
+		}
 	}
 	if (!sc_mode) {
 		if (check_rules_roundtrip())
@@ -1600,6 +1664,7 @@ load_module:
 				 k);
 			mkdir(p, 0755);
 		}
+		mkdir("/data/user/0/com.app.h1", 0755);
 		mkdir("/data/misc/profiles/cur/0/com.hidden.one", 0755);
 		mkdir("/data/misc/profiles/cur/0/com.visible.one", 0755);
 		mkdir("/data/misc/profiles/ref/com.hidden.one", 0755);
@@ -1625,12 +1690,43 @@ load_module:
 		mkdir("/data/media/0/Android/media/com.hidden.one", 0755);
 		mkdir("/data/media/0/Android/media/com.visible.one", 0755);
 
+		/*
+		 * Pre-open /data/media/0/Android/data BEFORE the target rule set
+		 * hides com.hidden.one, and warm positive hidden dentries while
+		 * masks remain cold. In normal/dir_compat mode (iterate_dir hooked),
+		 * open before any guard exists; in pure_vfs mode (iterate_dir hook
+		 * disabled -> inode->i_fop fallback), arm the guard with an
+		 * unrelated package first so pre_ext_fd exercises live rule updates
+		 * across an already-open directory fd.
+		 */
+		if (cmdline_has("tosya.pure_vfs")) {
+			static const char *const seed_names[] = {
+				"com.seed.only"
+			};
+			static const unsigned int seed_callers[] = { 10199u };
+
+			if (push_rule_snapshot(NULL, 0u, seed_names,
+					       seed_callers, 1u) != 0) {
+				printf("init: pure_vfs seed rules push failed\n");
+				atomic_fetch_add(&g_errors, 1);
+			}
+		}
+		int pre_ext_fd = open("/data/media/0/Android/data",
+				      O_RDONLY | O_DIRECTORY);
+		if (pre_ext_fd < 0) {
+			printf("init: pre_ext_fd open failed\n");
+			atomic_fetch_add(&g_errors, 1);
+		}
+
 		if (push_rule_snapshot_flags(mod_uids, 2u, mod_names,
 					     mod_callers, mod_flags,
 					     12u) != 0) {
 			printf("init: v12 module A/B/C rules push failed\n");
 			atomic_fetch_add(&g_errors, 1);
 		}
+		(void)stat("/data/user/0/com.hidden.one", &real_ext);
+		(void)stat("/data/media/0/Android/data/com.hidden.one",
+			   &real_ext);
 		if (stat("/data/app", &real_app) != 0 ||
 		    stat("/data/user/0", &real_user) != 0 ||
 		    stat("/data/user_de/0", &real_de) != 0 ||
@@ -1677,6 +1773,133 @@ load_module:
 
 				if (setuid(10123u) != 0)
 					_exit(2);
+				/*
+				 * Probe openat2(RESOLVE_CACHED) FIRST while target dentries
+				 * are warm positive and mask dentries are still cold (-EAGAIN
+				 * parity with cold absent name), then probe openat(O_RDONLY)
+				 * to warm negative mask dentries and re-check RESOLVE_CACHED
+				 * (-ENOENT parity), plus pre-opened dir fd getdents64.
+				 */
+				{
+					int hfd, rc_h, rc_a, eh_c = 0, ea_c = 0,
+							     eh_w = 0, ea_w = 0;
+					const int is_compat =
+						cmdline_has("tosya.dir_compat");
+					const int is_pure =
+						cmdline_has("tosya.pure_vfs");
+
+					rc_h = probe_openat2_cached(
+						"/data/user/0/com.app.h1",
+						&eh_c);
+					rc_a = probe_openat2_cached(
+						"/data/user/0/com.absent.rcached.cold",
+						&ea_c);
+					if (rc_h == 0 || rc_a == 0 ||
+					    eh_c != EAGAIN || ea_c != EAGAIN) {
+						printf("init: cold openat2(RESOLVE_CACHED) FAILED rh=%d(e=%d) ra=%d(e=%d)\n",
+						       rc_h, eh_c, rc_a, ea_c);
+						_exit(25);
+					}
+
+					errno = 0;
+					hfd = openat(AT_FDCWD,
+						     "/data/user/0/com.app.h1",
+						     O_RDONLY | O_DIRECTORY);
+					if (hfd >= 0 || errno != ENOENT) {
+						printf("init: warm openat /data/user/0/com.app.h1 FAILED fd=%d errno=%d\n",
+						       hfd, errno);
+						_exit(15);
+					}
+					errno = 0;
+					hfd = openat(
+						AT_FDCWD,
+						"/data/user/0/com.hidden.one",
+						O_RDONLY | O_DIRECTORY);
+					if (hfd >= 0 || errno != ENOENT) {
+						printf("init: warm openat /data/user/0/com.hidden.one FAILED fd=%d errno=%d\n",
+						       hfd, errno);
+						_exit(15);
+					}
+					errno = 0;
+					hfd = openat(
+						AT_FDCWD,
+						"/data/user/0/com.absent.rcached.cold",
+						O_RDONLY | O_DIRECTORY);
+					if (hfd >= 0 || errno != ENOENT) {
+						printf("init: warm openat absent control FAILED fd=%d errno=%d\n",
+						       hfd, errno);
+						_exit(26);
+					}
+					rc_h = probe_openat2_cached(
+						"/data/user/0/com.app.h1",
+						&eh_w);
+					rc_a = probe_openat2_cached(
+						"/data/user/0/com.absent.rcached.cold",
+						&ea_w);
+					if (rc_h == 0 || rc_a == 0 ||
+					    (!is_compat && !is_pure &&
+					     (eh_w != ENOENT ||
+					      ea_w != ENOENT)) ||
+					    (is_compat && (eh_w != ea_w ||
+							   (ea_w != ENOENT &&
+							    ea_w != EAGAIN))) ||
+					    (is_pure && ((eh_w != EAGAIN &&
+							  eh_w != ENOENT) ||
+							 (ea_w != EAGAIN &&
+							  ea_w != ENOENT)))) {
+						printf("init: warm openat2(RESOLVE_CACHED) FAILED compat=%d pure=%d rh=%d(e=%d) ra=%d(e=%d)\n",
+						       is_compat, is_pure, rc_h,
+						       eh_w, rc_a, ea_w);
+						_exit(27);
+					}
+
+					errno = 0;
+					hfd = openat(
+						AT_FDCWD,
+						"/data/media/0/Android/data/com.hidden.one",
+						O_RDONLY | O_DIRECTORY);
+					if (hfd >= 0 || errno != ENOENT) {
+						printf("init: warm openat Android/data/com.hidden.one FAILED fd=%d errno=%d\n",
+						       hfd, errno);
+						_exit(16);
+					}
+					if (pre_ext_fd >= 0) {
+						int dfd = dup(pre_ext_fd);
+						DIR *pdd =
+							dfd >= 0 ?
+								fdopendir(dfd) :
+								NULL;
+						int psh = 0, psv = 0;
+
+						if (pdd == NULL)
+							_exit(17);
+						rewinddir(pdd);
+						for (;;) {
+							struct dirent *de =
+								readdir(pdd);
+							if (de == NULL)
+								break;
+							if (strcmp(de->d_name,
+								   "com.hidden.one") ==
+								    0 ||
+							    strcmp(de->d_name,
+								   "COM.HIDDEN.ONE") ==
+								    0)
+								psh = 1;
+							if (strcmp(de->d_name,
+								   "com.visible.one") ==
+							    0)
+								psv = 1;
+						}
+						closedir(pdd);
+						if (psh || !psv) {
+							printf("init: pre-opened fd readdir FAILED psh=%d psv=%d\n",
+							       psh, psv);
+							_exit(18);
+						}
+					}
+					printf("init: openat2(RESOLVE_CACHED) cold/warm + warm openat + pre-opened fd readdir PASS\n");
+				}
 				if (stat("/data/app", &sa) != 0 ||
 				    stat("/data/user/0", &su) != 0 ||
 				    stat("/data/user_de/0", &sde) != 0 ||
@@ -1829,12 +2052,123 @@ load_module:
 					       errno);
 					_exit(11);
 				}
+				/* Additional write/unlink/open(O_CREAT) anti-penetration checks. */
+				{
+					char src_f[96];
+					int sfd, cfd;
+
+					snprintf(
+						src_f, sizeof(src_f),
+						"/data/media/0/Android/data/com.new.ok/f");
+					sfd = open(src_f, O_CREAT | O_RDWR,
+						   0600);
+					if (sfd < 0)
+						_exit(19);
+					close(sfd);
+					errno = 0;
+					cfd = open(
+						"/data/media/0/Android/data/com.hidden.one",
+						O_CREAT | O_RDWR, 0600);
+					if (cfd >= 0 || errno != EACCES) {
+						printf("init: modC open(O_CREAT) expected EACCES got fd=%d errno=%d\n",
+						       cfd, errno);
+						_exit(20);
+					}
+					errno = 0;
+					if (symlink("/data/user/0",
+						    "/data/media/0/Android/data/com.hidden.one") ==
+						    0 ||
+					    errno != EACCES) {
+						printf("init: modC symlink expected EACCES got errno=%d\n",
+						       errno);
+						_exit(21);
+					}
+					errno = 0;
+					if (link(src_f,
+						 "/data/media/0/Android/data/com.hidden.one") ==
+						    0 ||
+					    errno != EACCES) {
+						printf("init: modC link expected EACCES got errno=%d\n",
+						       errno);
+						_exit(22);
+					}
+					errno = 0;
+					if (rmdir("/data/media/0/Android/data/com.hidden.one") ==
+						    0 ||
+					    errno != ENOENT) {
+						printf("init: modC rmdir expected ENOENT got errno=%d\n",
+						       errno);
+						_exit(23);
+					}
+					errno = 0;
+					if (unlink("/data/media/0/Android/data/com.hidden.one") ==
+						    0 ||
+					    errno != ENOENT) {
+						printf("init: modC unlink expected ENOENT got errno=%d\n",
+						       errno);
+						_exit(24);
+					}
+#ifdef O_TMPFILE
+					{
+						int tfd = open(
+							"/data/media/0/Android/data",
+							O_TMPFILE | O_RDWR,
+							0600);
+
+						if (tfd >= 0) {
+							char fd_path[64];
+
+							snprintf(
+								fd_path,
+								sizeof(fd_path),
+								"/proc/self/fd/%d",
+								tfd);
+							errno = 0;
+							if (linkat(AT_FDCWD,
+								   fd_path,
+								   AT_FDCWD,
+								   "/data/media/0/Android/data/com.hidden.one",
+								   AT_SYMLINK_FOLLOW) ==
+								    0 ||
+							    errno != EACCES) {
+								printf("init: modC O_TMPFILE linkat expected EACCES got errno=%d\n",
+								       errno);
+								close(tfd);
+								_exit(25);
+							}
+							close(tfd);
+						}
+					}
+#endif
+					(void)unlink(src_f);
+				}
 				(void)rmdir(
 					"/data/media/0/Android/data/com.new.ok");
 				printf("init: modC ext lookup+mkdir+readdir+casefold PASS\n");
 				_exit(0);
 			}
 			check_child(kid);
+			if (pre_ext_fd >= 0)
+				close(pre_ext_fd);
+			/* Verify root sees zero ~mask entries created on disk. */
+			{
+				DIR *md = opendir("/data/media/0/Android/data");
+				int mask_polluted = 0;
+
+				if (md != NULL) {
+					struct dirent *de;
+
+					while ((de = readdir(md)) != NULL) {
+						if (de->d_name[0] == '~')
+							mask_polluted = 1;
+					}
+					closedir(md);
+				}
+				if (mask_polluted) {
+					printf("init: ~mask entry leaked onto disk!\n");
+					atomic_fetch_add(&g_errors, 1);
+				}
+			}
 
 			/* Caller 10124: distinct per-caller delta (2 /data/app, 2 user/user_de). */
 			kid = fork();
@@ -1875,6 +2209,307 @@ load_module:
 				_exit(0);
 			}
 			check_child(kid);
+
+			/*
+			 * MediaProvider / storage daemon exemption (AID_MEDIA_RW = 1023):
+			 * a ruled app UID holding supplementary group 1023 must see and mutate
+			 * external-storage parents (filter_readdir != 0) while remaining hidden
+			 * on internal /data/user/0 and /data/app.
+			 */
+			if (chown("/data/media/0/Android/data", 0, 1023) != 0 ||
+			    chmod("/data/media/0/Android/data", 0775) != 0) {
+				printf("init: chmod/chown Android/data for media_rw failed\n");
+				atomic_fetch_add(&g_errors, 1);
+			}
+			kid = fork();
+			if (kid == 0) {
+				const gid_t media_rw_grp = 1023u;
+				struct stat sa, su, tmp;
+				DIR *dd;
+				int sh = 0;
+
+				if (setgroups(1, &media_rw_grp) != 0 ||
+				    setgid(1078u) != 0 || setuid(10123u) != 0)
+					_exit(2);
+				if (stat("/data/media/0/Android/data/com.hidden.one",
+					 &tmp) != 0)
+					_exit(3);
+				if (mkdir("/data/media/0/Android/data/com.hidden.two",
+					  0770) != 0)
+					_exit(4);
+				(void)rmdir(
+					"/data/media/0/Android/data/com.hidden.two");
+				errno = 0;
+				if (mkdir("/data/media/0/Android/data/~badmask",
+					  0770) == 0 ||
+				    errno != EACCES)
+					_exit(5);
+				dd = opendir("/data/media/0/Android/data");
+				if (dd == NULL)
+					_exit(6);
+				for (;;) {
+					struct dirent *de = readdir(dd);
+					if (de == NULL)
+						break;
+					if (strcmp(de->d_name,
+						   "com.hidden.one") == 0)
+						sh = 1;
+				}
+				closedir(dd);
+				if (!sh)
+					_exit(7);
+				/* Internal /data/user/0 and /data/app must NOT be exempted by GID 1023. */
+				errno = 0;
+				if (stat("/data/user/0/com.hidden.one", &tmp) ==
+					    0 ||
+				    errno != ENOENT)
+					_exit(8);
+				if (stat("/data/app", &sa) != 0 ||
+				    stat("/data/user/0", &su) != 0 ||
+				    sa.st_nlink != real_app.st_nlink - 6u ||
+				    su.st_nlink != real_user.st_nlink - 10u)
+					_exit(9);
+				printf("init: AID_MEDIA_RW storage-only exemption PASS\n");
+				_exit(0);
+			}
+			check_child(kid);
+
+			/*
+			 * Guard eviction + cold rebind (unlock_new_inode / d_splice_alias) +
+			 * interleaved REFRESH / RULES transaction regression: drop dcache/icache,
+			 * probe cold lookups immediately without a prior REFRESH, then interleave
+			 * REFRESH and RULES commits while parents are pinned and evicted.
+			 */
+			for (int round = 0; round < 6; round++) {
+				int pin_fd = -1;
+				struct kaux_status rst = { 0 };
+
+				drop_caches();
+				if ((round & 1) != 0) {
+					pin_fd = open(
+						"/data/media/0/Android/data",
+						O_RDONLY | O_DIRECTORY |
+							O_CLOEXEC);
+					if (pin_fd < 0) {
+						printf("init: rebind pin open failed\n");
+						atomic_fetch_add(&g_errors, 1);
+						break;
+					}
+					if (read_ack(send_cmd_attrs(
+						    KAUX_CMD_REFRESH,
+						    NLM_F_REQUEST | NLM_F_ACK,
+						    NULL, 0)) != 0 ||
+					    push_rule_snapshot_flags(
+						    mod_uids, 2u, mod_names,
+						    mod_callers, mod_flags,
+						    12u) != 0) {
+						printf("init: rebind refresh/rules push failed\n");
+						close(pin_fd);
+						atomic_fetch_add(&g_errors, 1);
+						break;
+					}
+				}
+				kid = fork();
+				if (kid == 0) {
+					struct stat sa, su, tmp;
+					char cold_abs[96];
+					DIR *dd;
+					int sh = 0, sv = 0;
+
+					if (setuid(10123u) != 0)
+						_exit(2);
+					snprintf(
+						cold_abs, sizeof(cold_abs),
+						"/data/media/0/Android/data/com.cold.miss.%d",
+						round);
+					if (stat("/data/app", &sa) != 0 ||
+					    stat("/data/user/0", &su) != 0 ||
+					    sa.st_nlink !=
+						    real_app.st_nlink - 6u ||
+					    su.st_nlink !=
+						    real_user.st_nlink - 10u)
+						_exit(3);
+					errno = 0;
+					if (stat("/data/media/0/Android/data/com.hidden.one",
+						 &tmp) == 0 ||
+					    errno != ENOENT)
+						_exit(4);
+					errno = 0;
+					if (stat("/data/media/0/Android/data/COM.HIDDEN.ONE",
+						 &tmp) == 0 ||
+					    errno != ENOENT)
+						_exit(5);
+					if (stat("/data/media/0/Android/data/com.visible.one",
+						 &tmp) != 0)
+						_exit(6);
+					errno = 0;
+					if (stat(cold_abs, &tmp) == 0 ||
+					    errno != ENOENT)
+						_exit(7);
+					dd = opendir(
+						"/data/media/0/Android/data");
+					if (dd == NULL)
+						_exit(8);
+					for (;;) {
+						struct dirent *de = readdir(dd);
+						if (de == NULL)
+							break;
+						if (strcmp(de->d_name,
+							   "com.hidden.one") ==
+							    0 ||
+						    strcmp(de->d_name,
+							   "COM.HIDDEN.ONE") ==
+							    0)
+							sh = 1;
+						if (strcmp(de->d_name,
+							   "com.visible.one") ==
+						    0)
+							sv = 1;
+					}
+					closedir(dd);
+					if (sh || !sv)
+						_exit(9);
+					_exit(0);
+				}
+				if (pin_fd >= 0)
+					close(pin_fd);
+				if (check_child(kid) != 0) {
+					printf("init: rebind/race round %d FAILED\n",
+					       round);
+					break;
+				}
+				if (status_read(&rst) != 0 ||
+				    rst.rules_errno != 0 ||
+				    rst.hidden_failed != 0u) {
+					printf("init: rebind status round %d FAILED errno=%d failed=%u\n",
+					       round, rst.rules_errno,
+					       rst.hidden_failed);
+					atomic_fetch_add(&g_errors, 1);
+					break;
+				}
+			}
+			printf("init: eviction + cold rebind + refresh/rules race PASS\n");
+			/*
+			 * Dentry-only eviction while parent inodes remain pinned in icache
+			 * by inotify watches: root re-splices fresh parent dentries via
+			 * d_splice_alias(live_inode, new_dentry), and ruled callers must
+			 * immediately observe hidden entries masked (including dir_compat
+			 * d_compare re-attachment on the new parent dentry alias).
+			 */
+			{
+				int ifd = inotify_init1(IN_CLOEXEC);
+				int w1 = -1, w2 = -1;
+
+				if (ifd >= 0) {
+					w1 = inotify_add_watch(
+						ifd, "/data/user/0",
+						IN_CREATE | IN_DELETE);
+					w2 = inotify_add_watch(
+						ifd,
+						"/data/media/0/Android/data",
+						IN_CREATE | IN_DELETE);
+				}
+				if (ifd < 0 || w1 < 0 || w2 < 0) {
+					printf("init: inotify watch setup skipped/failed (%d,%d,%d)\n",
+					       ifd, w1, w2);
+					if (ifd >= 0)
+						close(ifd);
+					atomic_fetch_add(&g_errors, 1);
+				} else {
+					struct stat rtmp;
+
+					drop_caches();
+					if (stat("/data/user/0/com.visible.one",
+						 &rtmp) != 0 ||
+					    stat("/data/media/0/Android/data/com.visible.one",
+						 &rtmp) != 0) {
+						printf("init: root resplice stat failed\n");
+						atomic_fetch_add(&g_errors, 1);
+					}
+					kid = fork();
+					if (kid == 0) {
+						struct stat stmp;
+
+						if (setuid(10123u) != 0)
+							_exit(2);
+						errno = 0;
+						if (stat("/data/user/0/com.hidden.one",
+							 &stmp) == 0 ||
+						    errno != ENOENT)
+							_exit(3);
+						errno = 0;
+						if (stat("/data/media/0/Android/data/com.hidden.one",
+							 &stmp) == 0 ||
+						    errno != ENOENT)
+							_exit(4);
+						if (stat("/data/user/0/com.visible.one",
+							 &stmp) != 0 ||
+						    stat("/data/media/0/Android/data/com.visible.one",
+							 &stmp) != 0)
+							_exit(5);
+						_exit(0);
+					}
+					close(ifd);
+					if (check_child(kid) == 0)
+						printf("init: pinned-inode dentry-only resplice PASS\n");
+				}
+			}
+			/*
+			 * Verify an open directory fd whose file->f_op points to an
+			 * immutable g_dir_fops slot continues to enumerate all entries
+			 * cleanly after active rules are cleared.
+			 */
+			{
+				int hold_fd = open("/data/media/0/Android/data",
+						   O_RDONLY | O_DIRECTORY |
+							   O_CLOEXEC);
+
+				if (hold_fd < 0 ||
+				    push_rule_snapshot(NULL, 0u, NULL, NULL,
+						       0u) != 0) {
+					printf("init: hold_fd clear rules setup failed\n");
+					if (hold_fd >= 0)
+						close(hold_fd);
+					atomic_fetch_add(&g_errors, 1);
+				} else {
+					kid = fork();
+					if (kid == 0) {
+						int dfd = dup(hold_fd);
+						DIR *dd =
+							dfd >= 0 ?
+								fdopendir(dfd) :
+								NULL;
+						int sh = 0, sv = 0;
+
+						if (setuid(10123u) != 0 ||
+						    dd == NULL)
+							_exit(2);
+						rewinddir(dd);
+						for (;;) {
+							struct dirent *de =
+								readdir(dd);
+							if (de == NULL)
+								break;
+							if (strcmp(de->d_name,
+								   "com.hidden.one") ==
+							    0)
+								sh = 1;
+							if (strcmp(de->d_name,
+								   "com.visible.one") ==
+							    0)
+								sv = 1;
+						}
+						closedir(dd);
+						_exit((sh && sv) ? 0 : 3);
+					}
+					close(hold_fd);
+					if (check_child(kid) == 0)
+						printf("init: open dir fd f_op passthrough after rule clear PASS\n");
+					(void)push_rule_snapshot_flags(
+						mod_uids, 2u, mod_names,
+						mod_callers, mod_flags, 12u);
+				}
+			}
 		}
 	}
 

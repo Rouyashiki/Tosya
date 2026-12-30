@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/preempt.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -36,9 +37,59 @@ u32 tosya_encode_dev(dev_t s_dev)
 struct tosya_shadow *g_shadow[TOSYA_APK_MAX]; // installed, in use
 u32 g_shadow_n;
 static u32 g_shadow_stream_base;
+static struct tosya_shadow *g_shadow_pinned_head;
+#ifdef __KERNEL__
+static bool g_shadow_pinned;
+#endif
 dev_t g_shadow_devs[TOSYA_SHADOW_DEV_MAX];
+static int (*g_shadow_dev_open[TOSYA_SHADOW_DEV_MAX])(struct inode *,
+						      struct file *);
 u32 g_shadow_dev_n;
 DEFINE_MUTEX(g_shadow_lock);
+
+#ifdef __KERNEL__
+#define shadow_fop_cmpxchg(ptr, old, new) cmpxchg((ptr), (old), (new))
+
+static inline void shadow_idata_set(struct inode *inode)
+{
+	unsigned long old_f, new_f;
+
+	old_f = READ_ONCE(inode->i_data.flags);
+	for (;;) {
+		new_f = old_f | TOSYA_IDATA_SHADOW;
+		if (new_f == old_f)
+			break;
+		if (cmpxchg(&inode->i_data.flags, old_f, new_f) == old_f)
+			break;
+		old_f = READ_ONCE(inode->i_data.flags);
+	}
+}
+
+static inline void shadow_idata_clear(struct inode *inode)
+{
+	unsigned long old_f, new_f;
+
+	old_f = READ_ONCE(inode->i_data.flags);
+	for (;;) {
+		if ((old_f & TOSYA_IDATA_SHADOW) == 0ul)
+			break;
+		new_f = old_f & ~TOSYA_IDATA_SHADOW;
+		if (cmpxchg(&inode->i_data.flags, old_f, new_f) == old_f)
+			break;
+		old_f = READ_ONCE(inode->i_data.flags);
+	}
+}
+#else
+static inline const struct file_operations *
+shadow_fop_cmpxchg(const struct file_operations **ptr,
+		   const struct file_operations *expected,
+		   const struct file_operations *desired)
+{
+	__atomic_compare_exchange_n(ptr, &expected, desired, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	return expected;
+}
+#endif
 
 static void shadow_dev_add(u32 enc_dev)
 {
@@ -50,30 +101,75 @@ static void shadow_dev_add(u32 enc_dev)
 	for (i = 0; i < n; i++)
 		if (g_shadow_devs[i] == kdev)
 			return;
-	if (n < TOSYA_SHADOW_DEV_MAX)
+	if (n < TOSYA_SHADOW_DEV_MAX) {
+		WRITE_ONCE(g_shadow_dev_open[n], NULL);
 		WRITE_ONCE(g_shadow_devs[n], kdev);
-	smp_wmb();
-	WRITE_ONCE(g_shadow_dev_n, n + 1u);
+	}
+	smp_store_release(&g_shadow_dev_n, n + 1u);
+}
+
+int tosya_shadow_open(struct inode *inode, struct file *file);
+
+static void shadow_dev_record_open(u32 enc_dev, int (*open_fn)(struct inode *,
+							       struct file *))
+{
+	const dev_t kdev = new_decode_dev(enc_dev);
+	const u32 n = READ_ONCE(g_shadow_dev_n);
+	u32 i;
+
+	if (open_fn == NULL || open_fn == tosya_shadow_open)
+		return;
+	for (i = 0; i < n && i < TOSYA_SHADOW_DEV_MAX; i++) {
+		if (READ_ONCE(g_shadow_devs[i]) == kdev) {
+			if (READ_ONCE(g_shadow_dev_open[i]) == NULL)
+				WRITE_ONCE(g_shadow_dev_open[i], open_fn);
+			return;
+		}
+	}
 }
 
 int tosya_shadow_open(struct inode *inode, struct file *file)
 {
-	const struct file_operations *op = READ_ONCE(inode->i_fop);
-	struct tosya_shadow *s;
+	const struct file_operations *op;
+	struct tosya_shadow *s = NULL;
+	u32 dev, i, n;
 
-	if (op == NULL)
-		return 0;
-	if (op->open != tosya_shadow_open)
-		return op->open != NULL ? op->open(inode, file) : 0;
-	s = container_of(op, struct tosya_shadow, fops);
-
-	if (tosya_tag_pending()) {
-		// Verify (dev, ino) in case an inode reused a shadowed table.
-		if (s->dev == tosya_encode_dev(inode->i_sb->s_dev) &&
-		    s->ino == inode->i_ino)
-			tosya_tag_name(s->app);
+	op = file != NULL ? READ_ONCE(file->f_op) : NULL;
+	if (op != NULL && op->open == tosya_shadow_open) {
+		s = container_of(op, struct tosya_shadow, fops);
+	} else {
+		op = READ_ONCE(inode->i_fop);
+		if (op != NULL && op->open == tosya_shadow_open)
+			s = container_of(op, struct tosya_shadow, fops);
 	}
-	return s->orig_open ? s->orig_open(inode, file) : 0;
+
+	dev = tosya_encode_dev(inode->i_sb->s_dev);
+	if (s == NULL)
+		s = tosya_index_get(dev, inode->i_ino);
+	if (s != NULL) {
+		if (tosya_tag_pending()) {
+			// Verify (dev, ino) in case an inode reused a shadowed table.
+			if (s->dev == dev && s->ino == inode->i_ino)
+				tosya_tag_name(s->app);
+		}
+		return s->orig_open ? s->orig_open(inode, file) : 0;
+	}
+
+	/*
+	 * External wrapper (e.g. Kasumi) chained down to a parked shadow table
+	 * whose record left the active cuckoo index; never call inode->i_fop->open
+	 * here or execution will recurse back through the outer wrapper.
+	 */
+	n = smp_load_acquire(&g_shadow_dev_n);
+	for (i = 0; i < n && i < TOSYA_SHADOW_DEV_MAX; i++) {
+		if (READ_ONCE(g_shadow_devs[i]) == inode->i_sb->s_dev) {
+			int (*fn)(struct inode *, struct file *) =
+				READ_ONCE(g_shadow_dev_open[i]);
+
+			return fn != NULL ? fn(inode, file) : 0;
+		}
+	}
+	return 0;
 }
 
 static struct tosya_shadow *shadow_find(u32 dev, u64 ino)
@@ -133,6 +229,7 @@ static bool shadow_build(struct tosya_shadow *s,
 	copy.open = tosya_shadow_open;
 	copy.owner = THIS_MODULE;
 	WRITE_ONCE(s->orig_open, cur->open);
+	shadow_dev_record_open(s->dev, cur->open);
 	s->fops = copy;
 	smp_wmb();
 	WRITE_ONCE(s->orig_fops, cur);
@@ -158,11 +255,21 @@ static int shadow_arm(u32 dev, u64 ino, u32 uid)
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (s == NULL)
 		return -ENOMEM;
+#ifdef __KERNEL__
+	if (!g_shadow_pinned) {
+		if (!try_module_get(THIS_MODULE)) {
+			kfree(s);
+			return -ENODEV;
+		}
+		g_shadow_pinned = true;
+	}
+#endif
 	s->app = app - TOSYA_APP_MIN;
 	s->dev = dev;
 	s->ino = ino;
 	shadow_dev_add(dev);
-	g_shadow[g_shadow_n++] = s;
+	WRITE_ONCE(g_shadow[g_shadow_n], s);
+	smp_store_release(&g_shadow_n, g_shadow_n + 1u);
 	return 0;
 }
 
@@ -188,7 +295,7 @@ __maybe_unused static void shadow_drop_id(u32 dev, u64 ino)
 void tosya_apk_shadow_reclaim(struct inode *inode)
 {
 	const struct file_operations *op;
-	struct tosya_shadow *s;
+	struct tosya_shadow *s = NULL;
 
 	if (inode == NULL)
 		return;
@@ -200,6 +307,25 @@ void tosya_apk_shadow_reclaim(struct inode *inode)
 		smp_wmb();
 		WRITE_ONCE(s->reclaimed, true);
 	}
+#ifdef __KERNEL__
+	else if ((READ_ONCE(inode->i_data.flags) & TOSYA_IDATA_SHADOW) != 0ul &&
+		 inode->i_sb != NULL) {
+		const u32 dev = tosya_encode_dev(inode->i_sb->s_dev);
+		u32 i = smp_load_acquire(&g_shadow_n);
+
+		while (i-- > 0) {
+			struct tosya_shadow *cand = READ_ONCE(g_shadow[i]);
+
+			if (cand == NULL || cand->dev != dev ||
+			    cand->ino != inode->i_ino)
+				continue;
+			WRITE_ONCE(cand->parked, true);
+			smp_wmb();
+			WRITE_ONCE(cand->reclaimed, true);
+		}
+	}
+	shadow_idata_clear(inode);
+#endif
 	rcu_read_unlock();
 }
 
@@ -221,11 +347,22 @@ static bool shadow_apply(struct inode *inode, bool locked)
 	cur = READ_ONCE(inode->i_fop);
 	if (cur == NULL || cur == &s->fops)
 		return false;
+#ifdef __KERNEL__
+	if (cur->open != tosya_shadow_open &&
+	    (!tosya_is_native_vfs_table(inode->i_sb, cur) ||
+	     !tosya_is_native_vfs_code(inode->i_sb, (unsigned long)cur->open)))
+		return false;
+#endif
 	if (READ_ONCE(s->orig_fops) == NULL) {
 		bool ready;
 
-		if (!locked)
+		if (!locked) {
+#ifdef __KERNEL__
+			if (in_atomic() || irqs_disabled())
+				return false;
+#endif
 			mutex_lock(&g_shadow_lock);
+		}
 		if (READ_ONCE(s->orig_fops) == NULL)
 			ready = shadow_build(s, cur);
 		else
@@ -237,7 +374,11 @@ static bool shadow_apply(struct inode *inode, bool locked)
 	} else if (cur != READ_ONCE(s->orig_fops)) {
 		return false;
 	}
-	WRITE_ONCE(inode->i_fop, &s->fops);
+	if (shadow_fop_cmpxchg(&inode->i_fop, cur, &s->fops) != cur)
+		return false;
+#ifdef __KERNEL__
+	shadow_idata_set(inode);
+#endif
 	return true;
 }
 
@@ -372,6 +513,7 @@ static u32 shadow_detach_reclaimed_locked(struct tosya_shadow **reap)
 
 	for (i = 0; i < g_shadow_n;) {
 		struct tosya_shadow *s = g_shadow[i];
+		u32 last;
 
 		if (!READ_ONCE(s->reclaimed)) {
 			i++;
@@ -380,7 +522,9 @@ static u32 shadow_detach_reclaimed_locked(struct tosya_shadow **reap)
 		WRITE_ONCE(s->parked, true);
 		s->reap_next = *reap;
 		*reap = s;
-		g_shadow[i] = g_shadow[--g_shadow_n];
+		last = g_shadow_n - 1u;
+		WRITE_ONCE(g_shadow[i], g_shadow[last]);
+		smp_store_release(&g_shadow_n, last);
 		detached++;
 	}
 	return detached;
@@ -449,6 +593,7 @@ u32 tosya_apk_stream_finish(void)
 void __nocfi tosya_apk_remove(void)
 {
 	bool have_super = shadow_super_symbols_ready();
+	bool keep_pinned = false;
 	u32 i, unresolved = 0;
 
 	mutex_lock(&g_shadow_lock);
@@ -457,10 +602,16 @@ void __nocfi tosya_apk_remove(void)
 		struct tosya_shadow *s = g_shadow[i];
 		struct super_block *sb;
 		struct inode *inode;
+		bool still_wrapped = false;
 
 		orig = READ_ONCE(s->orig_fops);
-		if (orig == NULL || !have_super) {
+		if (orig == NULL) {
 			unresolved++;
+			continue;
+		}
+		if (!have_super) {
+			unresolved++;
+			keep_pinned = true;
 			continue;
 		}
 		sb = g_user_get_super(new_decode_dev(s->dev), false);
@@ -470,16 +621,40 @@ void __nocfi tosya_apk_remove(void)
 		}
 		inode = ilookup(sb, s->ino);
 		if (inode != NULL) {
-			if (READ_ONCE(inode->i_fop) == &s->fops)
-				WRITE_ONCE(inode->i_fop, orig);
+			const struct file_operations *prev;
+
+#ifdef __KERNEL__
+			shadow_idata_clear(inode);
+#endif
+			prev = shadow_fop_cmpxchg(&inode->i_fop, &s->fops,
+						  orig);
+			if (prev != &s->fops && prev != orig)
+				still_wrapped = true;
 			iput(inode);
 		}
 		g_drop_super(sb);
+		if (still_wrapped) {
+			WRITE_ONCE(s->parked, true);
+			WRITE_ONCE(s->ino, 0ull);
+			s->reap_next = g_shadow_pinned_head;
+			g_shadow_pinned_head = s;
+			g_shadow[i] = NULL;
+			keep_pinned = true;
+		}
 	}
 	if (unresolved != 0)
 		pr_info("tosya: %u apk record(s) had no inode to put back at unload\n",
 			unresolved);
-	WRITE_ONCE(g_shadow_dev_n, 0);
+	if (!keep_pinned && g_shadow_pinned_head == NULL) {
+		WRITE_ONCE(g_shadow_dev_n, 0);
+		memset(g_shadow_dev_open, 0, sizeof(g_shadow_dev_open));
+#ifdef __KERNEL__
+		if (g_shadow_pinned) {
+			module_put(THIS_MODULE);
+			g_shadow_pinned = false;
+		}
+#endif
+	}
 	tosya_index_free_locked();
 	for (i = 0; i < g_shadow_n; i++) {
 		kfree(g_shadow[i]);
@@ -489,5 +664,22 @@ void __nocfi tosya_apk_remove(void)
 	g_shadow_stream_base = 0;
 	mutex_unlock(&g_shadow_lock);
 }
+
+#ifndef __KERNEL__
+void tosya_apk_release_pinned_for_test(void)
+{
+	mutex_lock(&g_shadow_lock);
+	while (g_shadow_pinned_head != NULL) {
+		struct tosya_shadow *s = g_shadow_pinned_head;
+
+		g_shadow_pinned_head = s->reap_next;
+		s->reap_next = NULL;
+		kfree(s);
+	}
+	WRITE_ONCE(g_shadow_dev_n, 0);
+	memset(g_shadow_dev_open, 0, sizeof(g_shadow_dev_open));
+	mutex_unlock(&g_shadow_lock);
+}
+#endif
 /* TOSYA_SHADOW_END */
 #endif

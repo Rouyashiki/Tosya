@@ -25,6 +25,7 @@ struct SyncOptions {
     std::filesystem::path packages_xml = kDefaultPackagesXml;
     std::filesystem::path users_dir = kDefaultUsersDir;
     std::filesystem::path app_root = "/data/app";
+    std::filesystem::path media_root = "/data/media";
     std::filesystem::path state_dir = "/data/adb/modules/tosya/state";
     std::filesystem::path log_path;
     std::filesystem::path status_prop_path;

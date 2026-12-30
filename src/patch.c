@@ -10,8 +10,11 @@
  */
 #include <linux/atomic.h>
 #include <linux/cpu.h>
+#include <linux/fs.h>
 #include <linux/kprobes.h>
+#include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/stop_machine.h>
 #include <linux/string.h>
 #include <linux/version.h>
@@ -400,9 +403,42 @@ int noinline __nocfi tosya_symbol_range(const char *name, unsigned long *addr,
 
 static struct tosya_text_span g_text_spans[TOSYA_TEXT_MAX_SPANS];
 static size_t g_text_span_count;
+static unsigned long g_core_text_start;
+static unsigned long g_core_text_end;
+static unsigned long g_core_image_start;
+static unsigned long g_core_image_end;
 static unsigned long g_copy_from_nofault_addr;
 static unsigned long g_patch_insn_addr;
+static unsigned long g_module_address_addr;
 static DEFINE_MUTEX(g_patch_mutex);
+
+static const char *const g_known_ext_sym_names[] = {
+	"nm_dops",
+	"nm_d_revalidate_wrapper",
+	"nm_d_revalidate_common",
+	"nm_hijacked_lookup",
+	"nm_hijacked_iterate_dir",
+	"nm_hijacked_put_super",
+	"nm_hijacked_evict_inode",
+	"nm_file_fops",
+	"nm_file_fops_mmap_prepare",
+	"nm_file_iops",
+	"nm_dir_fops",
+	"nm_dir_iops",
+	"nm_open",
+	"nm_dir_lookup",
+	"kasumi_dh_lookup",
+	"kasumi_dh_getattr",
+	"kasumi_vnode_dir_iops",
+	"kasumi_vnode_dir_fops",
+	"kasumi_vnode_file_iops",
+	"kasumi_vnode_file_fops",
+	"kasumi_vnode_special_fops",
+	"kasumi_shadow_dname",
+	"kasumi_sop_evict_inode",
+};
+static unsigned long g_known_ext_addrs[ARRAY_SIZE(g_known_ext_sym_names) * 2u];
+static unsigned long g_ksm_dh_lookup_addrs[2];
 
 struct text_excl_spec {
 	const char *start_sym;
@@ -508,6 +544,101 @@ bool tosya_text_spans(const struct tosya_text_span **spans, size_t *count)
 	return true;
 }
 
+static int resolve_known_ext_cb(void *data, const char *name,
+				unsigned long addr)
+{
+	size_t i;
+
+	(void)data;
+	if (!name || !addr || (name[0] != 'n' && name[0] != 'k'))
+		return 0;
+	if (name[0] == 'n' && (name[1] != 'm' || name[2] != '_'))
+		return 0;
+	if (name[0] == 'k' && strncmp(name, "kasumi_", 7) != 0)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(g_known_ext_sym_names); i++) {
+		const char *sym = g_known_ext_sym_names[i];
+		const size_t len = strlen(sym);
+
+		if (g_known_ext_addrs[2u * i] == 0ul &&
+		    (strcmp(name, sym) == 0 ||
+		     tosya_is_lto_alias(name, sym, len)))
+			g_known_ext_addrs[2u * i] = addr;
+#if !TOSYA_USE_KCFI
+		if (g_known_ext_addrs[2u * i + 1u] == 0ul &&
+		    ((strncmp(name, sym, len) == 0 &&
+		      strcmp(name + len, ".cfi_jt") == 0) ||
+		     tosya_is_lto_cfi_jt_alias(name, sym, len)))
+			g_known_ext_addrs[2u * i + 1u] = addr;
+#endif
+	}
+	if (g_ksm_dh_lookup_addrs[0] == 0ul &&
+	    (strcmp(name, "kasumi_dh_lookup") == 0 ||
+	     tosya_is_lto_alias(name, "kasumi_dh_lookup", 16)))
+		g_ksm_dh_lookup_addrs[0] = addr;
+#if !TOSYA_USE_KCFI
+	if (g_ksm_dh_lookup_addrs[1] == 0ul &&
+	    (strcmp(name, "kasumi_dh_lookup.cfi_jt") == 0 ||
+	     tosya_is_lto_cfi_jt_alias(name, "kasumi_dh_lookup", 16)))
+		g_ksm_dh_lookup_addrs[1] = addr;
+#endif
+	return 0;
+}
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+static int resolve_known_ext_cb_mod(void *data, const char *name,
+				    struct module *mod, unsigned long addr)
+{
+	(void)mod;
+	return resolve_known_ext_cb(data, name, addr);
+}
+#endif
+
+static noinline void __nocfi resolve_known_ext_syms(void)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(g_known_ext_sym_names); i++) {
+		const char *sym = g_known_ext_sym_names[i];
+
+		g_known_ext_addrs[2u * i] = lookup_exact_symbol(sym);
+#if !TOSYA_USE_KCFI
+		{
+			char cfi[KSYM_NAME_LEN + 16];
+
+			if (snprintf(cfi, sizeof(cfi), "%s.cfi_jt", sym) <
+			    (int)sizeof(cfi))
+				g_known_ext_addrs[2u * i + 1u] =
+					lookup_exact_symbol(cfi);
+		}
+#endif
+	}
+	g_ksm_dh_lookup_addrs[0] = lookup_exact_symbol("kasumi_dh_lookup");
+#if !TOSYA_USE_KCFI
+	g_ksm_dh_lookup_addrs[1] =
+		lookup_exact_symbol("kasumi_dh_lookup.cfi_jt");
+#endif
+	if (!g_kallsyms_walk_addr)
+		return;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+	{
+		int (*walk)(int (*)(void *, const char *, unsigned long),
+			    void *) = (void *)g_kallsyms_walk_addr;
+
+		walk(resolve_known_ext_cb, NULL);
+	}
+#else
+	{
+		int (*walk)(int (*)(void *, const char *, struct module *,
+				    unsigned long),
+			    void *) = (void *)g_kallsyms_walk_addr;
+
+		walk(resolve_known_ext_cb_mod, NULL);
+	}
+#endif
+}
+
 int tosya_patch_init(void)
 {
 	struct tosya_text_exclusion excl[TOSYA_TEXT_MAX_EXCLUSIONS];
@@ -517,8 +648,15 @@ int tosya_patch_init(void)
 	int nspans;
 
 	g_text_span_count = 0;
+	g_core_text_start = 0;
+	g_core_text_end = 0;
+	g_core_image_start = 0;
+	g_core_image_end = 0;
 	g_copy_from_nofault_addr = 0;
 	g_patch_insn_addr = 0;
+	g_module_address_addr = 0;
+	memset(g_known_ext_addrs, 0, sizeof(g_known_ext_addrs));
+	memset(g_ksm_dh_lookup_addrs, 0, sizeof(g_ksm_dh_lookup_addrs));
 
 	text_start = lookup_exact_symbol("_stext");
 	core_text_end = lookup_exact_symbol("_etext");
@@ -566,8 +704,14 @@ int tosya_patch_init(void)
 		       nspans);
 		return nspans;
 	}
+	g_core_text_start = text_start;
+	g_core_text_end = core_text_end;
+	g_core_image_start = image_start;
+	g_core_image_end = image_limit;
 	g_copy_from_nofault_addr = nofault_addr;
 	g_patch_insn_addr = patch_addr;
+	g_module_address_addr = tosya_sym("__module_address");
+	resolve_known_ext_syms();
 	g_text_span_count = (size_t)nspans;
 
 	if (TOSYA_DEBUG_ON())
@@ -656,4 +800,187 @@ int tosya_patch_insns(const struct tosya_insn_patch *patches, size_t count)
 	ret = stop_machine(patch_insns_stopped, &req, cpu_online_mask);
 	mutex_unlock(&g_patch_mutex);
 	return ret ? ret : req.result;
+}
+
+static bool tosya_is_known_ext_addr(unsigned long addr)
+{
+	size_t i;
+
+	if (addr == 0ul)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(g_known_ext_addrs); i++) {
+		if (g_known_ext_addrs[i] != 0ul && g_known_ext_addrs[i] == addr)
+			return true;
+	}
+	return false;
+}
+
+bool tosya_is_native_vfs_table(const struct super_block *sb,
+			       const void *ops_table)
+{
+	const unsigned long addr = (unsigned long)ops_table;
+	struct module *fs_owner;
+
+	if (addr == 0ul || tosya_is_known_ext_addr(addr))
+		return false;
+	if (g_core_image_start != 0ul && addr >= g_core_image_start &&
+	    addr < g_core_image_end)
+		return true;
+	fs_owner = (sb != NULL && sb->s_type != NULL) ? sb->s_type->owner :
+							NULL;
+	if (fs_owner != NULL && fs_owner != THIS_MODULE)
+		return within_module(addr, fs_owner);
+	return false;
+}
+
+bool tosya_is_native_vfs_code(const struct super_block *sb,
+			      unsigned long fn_addr)
+{
+	struct module *fs_owner;
+
+	if (fn_addr == 0ul)
+		return true;
+	if (tosya_is_known_ext_addr(fn_addr))
+		return false;
+	if (g_core_text_start != 0ul && fn_addr >= g_core_text_start &&
+	    fn_addr < g_core_text_end)
+		return true;
+	fs_owner = (sb != NULL && sb->s_type != NULL) ? sb->s_type->owner :
+							NULL;
+	if (fs_owner != NULL && fs_owner != THIS_MODULE)
+		return within_module(fn_addr, fs_owner);
+	return false;
+}
+
+typedef struct module *(*tosya_mod_addr_fn)(unsigned long);
+typedef const struct inode_operations *(*tosya_ksm_orig_fn)(
+	const struct inode *);
+typedef int (*tosya_ksm_repl_fn)(struct inode *,
+				 const struct inode_operations *,
+				 const struct inode_operations *);
+
+static noinline struct module *__nocfi
+call_module_address(unsigned long fn_addr, unsigned long addr)
+{
+	return fn_addr ? ((tosya_mod_addr_fn)fn_addr)(addr) : NULL;
+}
+
+static noinline const struct inode_operations *__nocfi
+call_ksm_orig_iops(unsigned long fn_addr, const struct inode *inode)
+{
+	return ((tosya_ksm_orig_fn)fn_addr)(inode);
+}
+
+static noinline int __nocfi
+call_ksm_repl_iops(unsigned long fn_addr, struct inode *inode,
+		   const struct inode_operations *expected,
+		   const struct inode_operations *replacement)
+{
+	return ((tosya_ksm_repl_fn)fn_addr)(inode, expected, replacement);
+}
+
+static unsigned long lookup_exact_callable(const char *name)
+{
+#if !TOSYA_USE_KCFI
+	char cfi[KSYM_NAME_LEN + 16];
+	unsigned long addr;
+
+	if (snprintf(cfi, sizeof(cfi), "%s.cfi_jt", name) < (int)sizeof(cfi)) {
+		addr = lookup_exact_symbol(cfi);
+		if (addr)
+			return addr;
+	}
+#endif
+	return lookup_exact_symbol(name);
+}
+
+static bool tosya_pin_kasumi_bridge(const struct inode *inode,
+				    unsigned long *orig_fn_out,
+				    unsigned long *repl_fn_out,
+				    struct module **mod_out)
+{
+	const struct inode_operations *cur;
+	unsigned long cur_lookup, orig_fn, repl_fn;
+	struct module *mod = NULL;
+
+	*orig_fn_out = 0ul;
+	*repl_fn_out = 0ul;
+	*mod_out = NULL;
+	if (inode == NULL)
+		return false;
+
+	cur = READ_ONCE(inode->i_op);
+	if (cur == NULL || cur->lookup == NULL)
+		return false;
+	cur_lookup = (unsigned long)cur->lookup;
+
+	orig_fn = lookup_exact_callable("kasumi_dirhijack_original_iops");
+	repl_fn = lookup_exact_callable("kasumi_dirhijack_replace_iops");
+	if (orig_fn == 0ul || repl_fn == 0ul)
+		return false;
+
+	if (g_core_text_start != 0ul && orig_fn >= g_core_text_start &&
+	    orig_fn < g_core_text_end) {
+		if (repl_fn < g_core_text_start || repl_fn >= g_core_text_end)
+			return false;
+		if (cur_lookup != g_ksm_dh_lookup_addrs[0] &&
+		    cur_lookup != g_ksm_dh_lookup_addrs[1])
+			return false;
+	} else {
+		if (g_module_address_addr == 0ul)
+			return false;
+		rcu_read_lock_sched();
+		mod = call_module_address(g_module_address_addr, orig_fn);
+		if (mod == NULL || mod == THIS_MODULE ||
+		    !within_module(cur_lookup, mod) ||
+		    !within_module(orig_fn, mod) ||
+		    !within_module(repl_fn, mod) || !try_module_get(mod))
+			mod = NULL;
+		rcu_read_unlock_sched();
+		if (mod == NULL)
+			return false;
+	}
+	*orig_fn_out = orig_fn;
+	*repl_fn_out = repl_fn;
+	*mod_out = mod;
+	return true;
+}
+
+const struct inode_operations *tosya_ext_iop_original(const struct inode *inode)
+{
+	const struct inode_operations *cur, *orig;
+	unsigned long orig_fn, repl_fn;
+	struct module *mod;
+
+	if (inode == NULL)
+		return NULL;
+	cur = READ_ONCE(inode->i_op);
+	if (!tosya_pin_kasumi_bridge(inode, &orig_fn, &repl_fn, &mod))
+		return NULL;
+	orig = call_ksm_orig_iops(orig_fn, inode);
+	if (mod != NULL)
+		module_put(mod);
+	return orig != cur ? orig : NULL;
+}
+
+int tosya_ext_iop_replace(struct inode *inode,
+			  const struct inode_operations *expected,
+			  const struct inode_operations *replacement)
+{
+	unsigned long orig_fn, repl_fn;
+	struct module *mod;
+	int rc;
+
+	if (inode == NULL || expected == NULL || replacement == NULL ||
+	    READ_ONCE(inode->i_op) == expected)
+		return -EINVAL;
+	if (!tosya_pin_kasumi_bridge(inode, &orig_fn, &repl_fn, &mod))
+		return -EOPNOTSUPP;
+	if (call_ksm_orig_iops(orig_fn, inode) != expected)
+		rc = -EAGAIN;
+	else
+		rc = call_ksm_repl_iops(repl_fn, inode, expected, replacement);
+	if (mod != NULL)
+		module_put(mod);
+	return rc;
 }

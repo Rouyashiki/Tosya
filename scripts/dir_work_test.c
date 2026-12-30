@@ -62,10 +62,14 @@ struct inode_operations {
 };
 struct super_block {
 	dev_t s_dev;
+	unsigned long s_magic;
 };
 struct inode {
 	const struct inode_operations *i_op;
 	struct super_block *i_sb;
+	struct {
+		unsigned long flags;
+	} i_data;
 	unsigned long i_ino;
 	unsigned int i_mode;
 	unsigned int i_nlink;
@@ -262,6 +266,12 @@ static u32 current_fsuid(void)
 static bool tosya_tag_pending(void)
 {
 	return g_test_pending;
+}
+#define KGIDT_INIT(v) ((u32)(v))
+static int in_group_p(u32 gid)
+{
+	(void)gid;
+	return 0;
 }
 
 static const u32 g_test_token[4] = { 0x11111111u, 0x22222222u, 0x33333333u,

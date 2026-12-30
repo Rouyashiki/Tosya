@@ -778,6 +778,198 @@ static void test_dlookup_plan(void)
 	      "dlookup plan fails closed on self_bl -E2BIG");
 }
 
+static void test_splice_alias_plan(void)
+{
+	/* Pre-6.18 GKI: d_splice_alias_ops absent, filesystems BL d_splice_alias. */
+	check(tosya_plan_splice_alias(1, -ENOENT, -ENOENT) ==
+		      TOSYA_SPLICE_PLAN_SPLICE_ALIAS,
+	      "splice plan selects d_splice_alias on < 6.18");
+
+	/* Standard 6.18 GKI: filesystems BL d_splice_alias, /proc BL d_splice_alias_ops. */
+	check(tosya_plan_splice_alias(1, 0, 1) ==
+		      TOSYA_SPLICE_PLAN_SPLICE_ALIAS,
+	      "splice plan keeps d_splice_alias on 6.18 when FS lookups do not inline it");
+
+	/* 6.18+ LTO: all FS lookups inline d_splice_alias into BL d_splice_alias_ops. */
+	check(tosya_plan_splice_alias(0, 1, 0) ==
+		      TOSYA_SPLICE_PLAN_SPLICE_ALIAS_OPS,
+	      "splice plan falls back to d_splice_alias_ops when d_splice_alias is fully inlined");
+
+	/* 6.18+ partial LTO: mixed FS callers while d_splice_alias still BLs d_splice_alias_ops. */
+	check(tosya_plan_splice_alias(1, 1, 1) ==
+		      TOSYA_SPLICE_PLAN_SPLICE_ALIAS_OPS,
+	      "splice plan selects d_splice_alias_ops on mixed inlining when wrapper BLs ops");
+
+	/* Fail-closed if mixed FS callers exist and wrapper tail-branched without BL. */
+	check(tosya_plan_splice_alias(1, 1, 0) == TOSYA_SPLICE_PLAN_NONE,
+	      "splice plan fails closed on mixed callers without wrapper BL");
+	check(tosya_plan_splice_alias(0, 0, 0) == TOSYA_SPLICE_PLAN_NONE,
+	      "splice plan fails closed when neither target has FS BL sites");
+	check(tosya_plan_splice_alias(-EFAULT, 0, 0) == TOSYA_SPLICE_PLAN_NONE,
+	      "splice plan fails closed on probe error");
+}
+
+static void test_ref_walk_covered(void)
+{
+	struct tosya_refwalk_probes p;
+
+	check(!tosya_ref_walk_covered(NULL), "ref_walk rejects NULL");
+
+	/* Real GKI 5.10..6.18 topology: path_lookupat -> walk_component +
+	 * link_path_walk, path_openat -> link_path_walk + lookup_fast,
+	 * walk_component -> lookup_fast, link_path_walk -> lookup_fast +
+	 * walk_component, lookup_fast -> BL __d_lookup. */
+	memset(&p, 0, sizeof(p));
+	p.lf_bl_dl = 1;
+	p.wc_br_lf = 1;
+	p.lpw_br_lf = 1;
+	p.lpw_br_wc = 1;
+	p.pl_br_lpw = 1;
+	p.pl_br_wc = 1;
+	p.po_br_lpw = 1;
+	p.po_br_lf = 1;
+	p.po_bl_dl = 1; /* 5.10/5.15 lookup_open inlined d_lookup */
+	check(tosya_ref_walk_covered(&p),
+	      "ref_walk accepts real GKI 5.10..6.18 call graph");
+
+	/* Partial/broken lookup_fast: path_openat has BL __d_lookup from
+	 * lookup_open, but still branches to lookup_fast whose __d_lookup was
+	 * inlined away -> must fail closed. */
+	p.lf_bl_dl = 0;
+	check(!tosya_ref_walk_covered(&p),
+	      "ref_walk rejects uncovered lookup_fast even when path_openat has lookup_open BL __d_lookup");
+
+	/* Heavily LTO-inlined kernel: lookup_fast and __d_lookup_rcu inlined
+	 * into walk_component, link_path_walk, and path_openat. */
+	memset(&p, 0, sizeof(p));
+	p.wc_bl_dl = 1;
+	p.lpw_bl_dl = 1;
+	p.lpw_br_wc = 1;
+	p.pl_br_lpw = 1;
+	p.pl_br_wc = 1;
+	p.po_br_lpw = 1;
+	p.po_bl_dl = 1;
+	check(tosya_ref_walk_covered(&p),
+	      "ref_walk accepts heavily LTO-inlined lookup_fast + __d_lookup_rcu topology");
+
+	/* Extreme LTO-inlined kernel: walk_component and open_last_lookups also
+	 * inlined directly into link_path_walk, path_lookupat, path_openat. */
+	memset(&p, 0, sizeof(p));
+	p.lpw_bl_dl = 1;
+	p.pl_bl_dl = 1;
+	p.pl_br_lpw = 1;
+	p.po_bl_dl = 1;
+	p.po_br_lpw = 1;
+	check(tosya_ref_walk_covered(&p),
+	      "ref_walk accepts extreme LTO-inlined 3-root BL __d_lookup topology");
+
+	/* Non-inlined open_last_lookups -> lookup_fast_for_open -> lookup_fast. */
+	memset(&p, 0, sizeof(p));
+	p.lf_bl_dl = 1;
+	p.wc_br_lf = 1;
+	p.lfo_br_lf = 1;
+	p.oll_br_lfo = 1;
+	p.lpw_br_wc = 1;
+	p.pl_br_lpw = 1;
+	p.pl_br_wc = 1;
+	p.po_br_lpw = 1;
+	p.po_br_oll = 1;
+	check(tosya_ref_walk_covered(&p),
+	      "ref_walk accepts open_last_lookups -> lookup_fast_for_open -> lookup_fast chain");
+
+	/* Probe error must fail closed. */
+	p.oll_br_lfo = -EFAULT;
+	check(!tosya_ref_walk_covered(&p),
+	      "ref_walk fails closed on probe error");
+}
+
+static void test_iterate_covered(void)
+{
+	struct tosya_iterate_probes p;
+
+	check(!tosya_iterate_covered(NULL), "iterate rejects NULL");
+
+	/* GKI 5.10/5.15 topology: __arm64_sys_getdents* -> __do_* -> BL iterate_dir,
+	 * compat old_readdir direct BL iterate_dir. */
+	memset(&p, 0, sizeof(p));
+	p.iterate_present = true;
+	p.gd64_br_do = 1;
+	p.do_gd64_bl = 1;
+	p.gd_range_rc = 0;
+	p.gd_br_do = 1;
+	p.do_gd_bl = 1;
+	p.cgd_range_rc = 0;
+	p.cgd_br_do = 1;
+	p.do_cgd_bl = 1;
+	p.cold_range_rc = 0;
+	p.cold_bl = 1;
+	p.cgd64_range_rc = -ENOENT;
+	check(tosya_iterate_covered(&p),
+	      "iterate accepts GKI 5.10/5.15 __do_sys_getdents* topology");
+
+	/* GKI 6.1..6.18 topology: all four syscall entrypoints direct BL iterate_dir. */
+	memset(&p, 0, sizeof(p));
+	p.iterate_present = true;
+	p.gd64_bl = 1;
+	p.gd_range_rc = 0;
+	p.gd_bl = 1;
+	p.cgd_range_rc = 0;
+	p.cgd_bl = 1;
+	p.cold_range_rc = 0;
+	p.cold_bl = 1;
+	p.cgd64_range_rc = -ENOENT;
+	check(tosya_iterate_covered(&p),
+	      "iterate accepts GKI 6.1..6.18 direct BL iterate_dir topology");
+
+	/* 64-bit-only kernel without compat syscalls (-ENOENT). */
+	p.cgd_range_rc = -ENOENT;
+	p.cold_range_rc = -ENOENT;
+	check(tosya_iterate_covered(&p),
+	      "iterate accepts 64-bit-only kernel with -ENOENT compat syscalls");
+
+	/* Partial inlining of iterate_dir into getdents64 must return false so
+	 * Tosya disables HOOK_ITERATE_DIR and falls back cleanly to i_fop. */
+	p.gd64_bl = 0;
+	check(!tosya_iterate_covered(&p),
+	      "iterate rejects partial inlining when getdents64 lacks BL iterate_dir");
+}
+
+static void test_security_create_plan(void)
+{
+	/* GKI 5.15..6.18 ThinLTO topology: may_o_create inlined into path_openat,
+	 * emitting direct BL security_inode_create. */
+	check(tosya_plan_security_create(1, -ENOENT, -ENOENT, 1) ==
+		      TOSYA_CREATE_PLAN_SECURITY_CREATE,
+	      "create plan selects security_inode_create when may_o_create is inlined");
+
+	/* Non-inlined may_o_create that itself emits BL security_inode_create. */
+	check(tosya_plan_security_create(0, 1, 1, 0) ==
+		      TOSYA_CREATE_PLAN_SECURITY_CREATE,
+	      "create plan selects security_inode_create via out-of-line may_o_create");
+
+	/* Non-inlined may_o_create that tail-branches B security_inode_create
+	 * or omits it under CONFIG_SECURITY=n. */
+	check(tosya_plan_security_create(0, 0, 1, 0) ==
+		      TOSYA_CREATE_PLAN_MAY_O_CREATE,
+	      "create plan falls back to may_o_create on tail-branch");
+	check(tosya_plan_security_create(-ENOENT, -ENOENT, 1, 0) ==
+		      TOSYA_CREATE_PLAN_MAY_O_CREATE,
+	      "create plan falls back to may_o_create when security_inode_create is absent");
+
+	/* GKI 5.10 Full-LTO topology: both may_o_create and security_inode_create
+	 * inlined into path_openat, leaving caller-scoped BL inode_permission. */
+	check(tosya_plan_security_create(0, -ENOENT, -ENOENT, 1) ==
+		      TOSYA_CREATE_PLAN_OPEN_PERM,
+	      "create plan falls back to path_openat inode_permission on 5.10 Full-LTO");
+
+	/* Missing coverage or probe error fails closed to NONE. */
+	check(tosya_plan_security_create(0, 0, 0, 0) == TOSYA_CREATE_PLAN_NONE,
+	      "create plan rejects missing BL coverage");
+	check(tosya_plan_security_create(-EFAULT, 0, 1, 1) ==
+		      TOSYA_CREATE_PLAN_NONE,
+	      "create plan fails closed on probe error");
+}
+
 int main(void)
 {
 	test_veneer();
@@ -787,6 +979,10 @@ int main(void)
 	test_text_spans();
 	test_evict_plan();
 	test_dlookup_plan();
+	test_splice_alias_plan();
+	test_ref_walk_covered();
+	test_iterate_covered();
+	test_security_create_plan();
 	if (failures) {
 		fprintf(stderr, "callsite_test: %d failure(s)\n", failures);
 		return 1;

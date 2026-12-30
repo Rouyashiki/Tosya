@@ -83,12 +83,17 @@ struct Transport final : TosyaTransport {
     bool pause_manual = false;
     bool after_refresh = false;
     bool delay_repeat_refresh = false;
+    std::size_t refresh_calls = 0;
+    std::size_t stop_at_refresh = 0;
 
     bool ping() override { return !error; }
     bool refresh() override {
         if (delay_repeat_refresh && after_refresh)
             ::usleep(200000);
         after_refresh = true;
+        ++refresh_calls;
+        if (stop_at_refresh != 0 && refresh_calls >= stop_at_refresh)
+            std::raise(SIGTERM);
         return !error;
     }
     int last_errno() const override { return error ? error : operation_errno; }
@@ -1151,9 +1156,27 @@ bool check_status_prop_formatting(SyncOptions opts, Logger& log) {
     transport.st.flags |= KAUX_F_CONFLICT_BLOCKED;
     const bool blocked_ok = degraded.sync_now("manual", true);
     const auto blocked_desc = read_file(opts.status_prop_path);
+
+    // Pure-VFS extreme-inlining mode sets KAUX_F_DIR_COMPAT without KAUX_F_D_LOOKUP
+    // or KAUX_F_LOOKUP_FAST; directory updates are covered by VFS callbacks.
+    transport.st.flags =
+        KAUX_F_FIND_USER | KAUX_F_COMMIT_CREDS | KAUX_F_UNLOCK_INODE | KAUX_F_EVICT;
+    const bool missing_dl_ok = degraded.sync_now("manual", true);
+    const auto missing_dl_desc = read_file(opts.status_prop_path);
+    transport.st.flags |= KAUX_F_DIR_COMPAT;
+    const bool pure_vfs_ok = degraded.sync_now("manual", true);
+    const auto pure_vfs_desc = read_file(opts.status_prop_path);
+
     return deg_ok && compat_ok && compat_match && blocked_ok &&
            blocked_desc.find("kernel✅ sync✅ | HMA-OSS: 1 target app, 1 hidden pkg · dir-compat · "
-                             "conflict blocked") != std::string::npos;
+                             "conflict blocked") != std::string::npos &&
+           missing_dl_ok &&
+           missing_dl_desc.find("kernel⚠️ (missing fast lookup, dir updates)") !=
+               std::string::npos &&
+           pure_vfs_ok &&
+           pure_vfs_desc.find(
+               "kernel✅ sync✅ | HMA-OSS: 1 target app, 1 hidden pkg · dir-compat") !=
+               std::string::npos;
 }
 
 bool check_status_prop_disabled_guard(SyncOptions opts, Logger& log) {
@@ -1241,6 +1264,70 @@ bool check_status_prop_startup_and_app_dirs(SyncOptions opts, Logger& log) {
            read_file(opts.status_prop_path).find("kernel✅ sync✅") != std::string::npos &&
            read_file(opts.status_prop_path).find("apk retry pending") == std::string::npos;
 }
+
+bool check_storage_dir_watch(SyncOptions opts, Logger& log) {
+    const auto dir = opts.status_prop_path.parent_path() / "storage-watch";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "state");
+    std::filesystem::create_directories(dir / "media" / "0");
+    std::filesystem::create_directories(dir / "bin");
+    std::filesystem::create_symlink("/proc/self/exe", dir / "bin/tosya-sync");
+    opts.state_dir = dir / "state";
+    opts.media_root = dir / "media";
+    opts.status_prop_path = dir / "module.prop";
+    std::ofstream(opts.status_prop_path) << "id=tosya\ndescription=test\n";
+    std::ofstream(opts.config_override) << "{}";
+
+    int ready_pipe[2] = {-1, -1};
+    if (::pipe(ready_pipe) != 0)
+        return false;
+
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::close(ready_pipe[0]);
+        ::alarm(8);
+        Transport transport;
+        transport.st.flags = KAUX_F_FIND_USER | KAUX_F_COMMIT_CREDS | KAUX_F_LOOKUP_FAST |
+                             KAUX_F_D_LOOKUP | KAUX_F_UNLOCK_INODE | KAUX_F_EVICT;
+        transport.stop_at_refresh = 2;
+        // Signal readiness once initial startup status() runs inside run_daemon().
+        const auto ready_marker = dir / "ready";
+        transport.marker_on_status = ready_marker;
+        ::close(ready_pipe[1]);
+        Syncer daemon(opts, transport, log);
+        const int rc = daemon.run_daemon();
+        ::_exit(rc == 0 && transport.refresh_calls == 2 ? 0 : 1);
+    }
+    ::close(ready_pipe[1]);
+    ::close(ready_pipe[0]);
+    if (child < 0)
+        return false;
+
+    for (int i = 0; i < 100 && !std::filesystem::exists(dir / "ready"); ++i)
+        ::usleep(20000);
+    if (!std::filesystem::exists(dir / "ready")) {
+        ::kill(child, SIGKILL);
+        ::waitpid(child, nullptr, 0);
+        return false;
+    }
+
+    // Unrelated /data/media/0/DCIM directory must not trigger KAUX_CMD_REFRESH.
+    std::filesystem::create_directories(opts.media_root / "0" / "DCIM");
+    // Late creation of Android + case-variant OBB triggers refresh #1 (after 300ms debounce).
+    std::filesystem::create_directories(opts.media_root / "0" / "Android" / "OBB");
+    ::usleep(550000);
+    // Package-level child creation inside Android/OBB must NOT fire parent watch.
+    std::filesystem::create_directories(opts.media_root / "0" / "Android" / "OBB" /
+                                        "com.hidden.pkg");
+    ::usleep(400000);
+    if (::waitpid(child, nullptr, WNOHANG) == child)
+        return false;
+
+    // Creating Android/media triggers refresh #2, which raises SIGTERM and exits cleanly.
+    std::filesystem::create_directories(opts.media_root / "0" / "Android" / "media");
+    int status = 0;
+    return ::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1252,6 +1339,7 @@ int main(int argc, char** argv) {
     opts.packages_xml = root / "packages.xml";
     opts.users_dir = root / "users";
     opts.app_root = root / "app";
+    opts.media_root = root / "media";
     opts.state_dir = root / "state";
     opts.log_path = root / "sync.log";
     opts.status_prop_path = root / "module.prop";
@@ -1309,6 +1397,9 @@ int main(int argc, char** argv) {
            "status prop skips updates while disabled, resumes, and refreshes external overrides");
     report(check_status_prop_startup_and_app_dirs(opts, log),
            "status prop reports early daemon startup failure and handle_app_dirs APK retry state");
+    report(
+        check_storage_dir_watch(opts, log),
+        "watcher refreshes guards on late Android/{data,obb,media} creation without child noise");
     report(check_rules_retry(opts, log),
            "rules retry after changes, pause on capacity, recover and reconcile lost ACK");
     report(check_input_failure(opts, log),

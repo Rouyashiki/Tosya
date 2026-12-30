@@ -9,6 +9,7 @@
 #include <linux/namei.h>
 #include <linux/pagemap.h>
 #include <linux/rcupdate.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 
 #include "tosya.h"
@@ -49,6 +50,81 @@ static struct compat_sop g_sops[COMPAT_CALLBACK_SLOTS];
 static unsigned int g_sops_used;
 static bool g_sops_pinned;
 static DEFINE_MUTEX(g_sops_lock);
+
+#define COMPAT_COVERED_SB_MAX 64u
+struct compat_covered_sb {
+	const struct super_block *sb;
+	dev_t dev;
+	unsigned long magic;
+};
+static struct compat_covered_sb g_covered_sbs[COMPAT_COVERED_SB_MAX];
+static DEFINE_SPINLOCK(g_covered_sbs_lock);
+
+static bool compat_sb_is_covered(const struct super_block *sb)
+{
+	unsigned long flags;
+	unsigned int i;
+	bool found = false;
+
+	if (sb == NULL)
+		return false;
+	spin_lock_irqsave(&g_covered_sbs_lock, flags);
+	for (i = 0; i < COMPAT_COVERED_SB_MAX; i++) {
+		if (g_covered_sbs[i].sb == sb &&
+		    g_covered_sbs[i].dev == sb->s_dev &&
+		    g_covered_sbs[i].magic == sb->s_magic) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_covered_sbs_lock, flags);
+	return found;
+}
+
+static void compat_sb_record(const struct super_block *sb)
+{
+	unsigned long flags;
+	unsigned int i;
+	int free_idx = -1;
+
+	if (sb == NULL)
+		return;
+	spin_lock_irqsave(&g_covered_sbs_lock, flags);
+	for (i = 0; i < COMPAT_COVERED_SB_MAX; i++) {
+		if (g_covered_sbs[i].sb == sb) {
+			g_covered_sbs[i].dev = sb->s_dev;
+			g_covered_sbs[i].magic = sb->s_magic;
+			free_idx = -2;
+			break;
+		}
+		if (free_idx == -1 && g_covered_sbs[i].sb == NULL)
+			free_idx = (int)i;
+	}
+	if (free_idx >= 0) {
+		g_covered_sbs[free_idx].sb = sb;
+		g_covered_sbs[free_idx].dev = sb->s_dev;
+		g_covered_sbs[free_idx].magic = sb->s_magic;
+	}
+	spin_unlock_irqrestore(&g_covered_sbs_lock, flags);
+}
+
+void tosya_dir_compat_forget_super(struct super_block *sb)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	if (sb == NULL)
+		return;
+	spin_lock_irqsave(&g_covered_sbs_lock, flags);
+	for (i = 0; i < COMPAT_COVERED_SB_MAX; i++) {
+		if (g_covered_sbs[i].sb == sb) {
+			g_covered_sbs[i].sb = NULL;
+			g_covered_sbs[i].dev = 0;
+			g_covered_sbs[i].magic = 0ul;
+		}
+	}
+	spin_unlock_irqrestore(&g_covered_sbs_lock, flags);
+}
 
 struct compat_dop {
 	struct dentry_operations ops;
@@ -139,6 +215,42 @@ static int (*const g_compare[COMPAT_CALLBACK_SLOTS])(
 #undef COMPAT_COMPARE_ENTRY
 #undef COMPAT_SLOTS
 
+static bool compat_native_dop_ok(const struct super_block *sb,
+				 const struct dentry_operations *dop)
+{
+	if (dop == NULL)
+		return true;
+	return tosya_is_native_vfs_table(sb, dop) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_revalidate) &&
+	       tosya_is_native_vfs_code(
+		       sb, (unsigned long)dop->d_weak_revalidate) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_hash) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_compare) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_delete) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_init) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_release) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_prune) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_iput) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_dname) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_automount) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_manage) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)dop->d_real);
+}
+
+static bool compat_native_sop_ok(const struct super_block *sb,
+				 const struct super_operations *sop)
+{
+	if (sop == NULL)
+		return false;
+	return tosya_is_native_vfs_table(sb, sop) &&
+	       tosya_is_native_vfs_code(sb,
+					(unsigned long)sop->destroy_inode) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)sop->free_inode) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)sop->drop_inode) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)sop->evict_inode) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)sop->put_super);
+}
+
 /* Published copies keep native d_hash/revalidate/release/fsdata semantics. */
 int tosya_dir_compat_attach_dentry(struct dentry *dentry)
 {
@@ -156,8 +268,13 @@ int tosya_dir_compat_attach_dentry(struct dentry *dentry)
 	for (i = 0; i < g_dops_used; i++) {
 		if (native == &g_dops[i].ops)
 			goto out;
-		if (memcmp(snapshot, &g_dops[i].native, sizeof(*snapshot)) == 0)
+		if (compat_native_dop_ok(dentry->d_sb, native) &&
+		    memcmp(snapshot, &g_dops[i].native, sizeof(*snapshot)) == 0)
 			break;
+	}
+	if (!compat_native_dop_ok(dentry->d_sb, native)) {
+		rc = -EBUSY;
+		goto out;
 	}
 	if (i == COMPAT_CALLBACK_SLOTS) {
 		rc = -ENOSPC;
@@ -255,7 +372,7 @@ static bool compat_is_kernfs(const struct super_block *sb,
 }
 
 /* Caller owns a live path and serializes parent registration. */
-int tosya_dir_compat_prepare_reclaim(struct inode *inode)
+int tosya_dir_compat_prepare_reclaim(struct inode *inode, bool wrap_perm)
 {
 	const struct super_operations *native;
 	struct super_block *sb = inode->i_sb;
@@ -264,8 +381,12 @@ int tosya_dir_compat_prepare_reclaim(struct inode *inode)
 
 	if (!tosya_dir_compat_ready())
 		return 0;
-	if (inode->i_op->permission == NULL && g_tasks_sync == 0ul)
+#if IS_ENABLED(CONFIG_TASKS_RCU)
+	if (wrap_perm && inode->i_op->permission == NULL && g_tasks_sync == 0ul)
 		return -EOPNOTSUPP;
+#else
+	(void)wrap_perm;
+#endif
 	if (g_global_evict && g_global_put_super)
 		return 0;
 
@@ -287,11 +408,20 @@ int tosya_dir_compat_prepare_reclaim(struct inode *inode)
 		goto out;
 	}
 	for (i = 0; i < g_sops_used; i++) {
-		if (native == &g_sops[i].ops)
+		if (native == &g_sops[i].ops) {
+			compat_sb_record(sb);
 			goto out;
+		}
 		if (native == g_sops[i].address &&
+		    compat_native_sop_ok(sb, native) &&
 		    memcmp(native, &g_sops[i].native, sizeof(*native)) == 0)
 			break;
+	}
+	if (compat_sb_is_covered(sb))
+		goto out;
+	if (!compat_native_sop_ok(sb, native)) {
+		rc = -EBUSY;
+		goto out;
 	}
 	if (i == COMPAT_CALLBACK_SLOTS) {
 		rc = -ENOSPC;
@@ -325,6 +455,7 @@ int tosya_dir_compat_prepare_reclaim(struct inode *inode)
 	}
 	if (i == g_sops_used)
 		g_sops_used++;
+	compat_sb_record(sb);
 out:
 	mutex_unlock(&g_sops_lock);
 	return rc;
@@ -334,10 +465,9 @@ void __nocfi tosya_dir_compat_drain_readers(void)
 {
 	if (!tosya_dir_compat_ready())
 		return;
-	if (g_tasks_sync != 0ul) {
+	if (g_tasks_sync != 0ul)
 		((void (*)(void))g_tasks_sync)();
-		synchronize_rcu();
-	}
+	synchronize_rcu();
 }
 
 void __nocfi tosya_dir_compat_publish_inode(struct inode *inode, bool drain)

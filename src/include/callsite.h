@@ -167,6 +167,100 @@ struct tosya_dlookup_probes {
 enum tosya_dlookup_plan
 tosya_plan_dlookup(const struct tosya_dlookup_probes *p);
 
+enum tosya_splice_plan {
+	TOSYA_SPLICE_PLAN_NONE = 0,
+	TOSYA_SPLICE_PLAN_SPLICE_ALIAS,
+	TOSYA_SPLICE_PLAN_SPLICE_ALIAS_OPS,
+};
+
+/*
+ * Select d_splice_alias (avoiding /proc d_splice_alias_ops hot paths when
+ * filesystem lookups keep BL d_splice_alias) or fall back to 3-arg
+ * d_splice_alias_ops when >= 6.18 LTO inlines the d_splice_alias wrapper.
+ */
+enum tosya_splice_plan tosya_plan_splice_alias(int dsa_fs_bl, int dsa_ops_fs_bl,
+					       int dsa_self_ops_bl);
+
+enum tosya_create_plan {
+	TOSYA_CREATE_PLAN_NONE = 0,
+	TOSYA_CREATE_PLAN_SECURITY_CREATE,
+	TOSYA_CREATE_PLAN_MAY_O_CREATE,
+	TOSYA_CREATE_PLAN_OPEN_PERM,
+};
+
+/*
+ * Select security_inode_create when open(O_CREAT) paths reach a patchable
+ * BL security_inode_create (directly or through may_o_create), fall back to
+ * may_o_create when may_o_create tail-branches or omits security_inode_create,
+ * or fall back to caller-scoped BL inode_permission when Full-LTO (e.g. 5.10)
+ * inlines both may_o_create and security_inode_create into path_openat.
+ */
+enum tosya_create_plan tosya_plan_security_create(int sc_open_bl, int sc_moc_bl,
+						  int moc_open_bl,
+						  int perm_open_bl);
+
+struct tosya_refwalk_probes {
+	int lf_bl_dl;
+	int wc_bl_dl;
+	int wc_br_lf;
+	int lfo_bl_dl;
+	int lfo_br_lf;
+	int oll_bl_dl;
+	int oll_br_lf;
+	int oll_br_lfo;
+	int lpw_bl_dl;
+	int lpw_br_lf;
+	int lpw_br_wc;
+	int pl_bl_dl;
+	int pl_br_lpw;
+	int pl_br_wc;
+	int pl_br_lf;
+	int po_bl_dl;
+	int po_br_lpw;
+	int po_br_oll;
+	int po_br_lfo;
+	int po_br_lf;
+};
+
+/*
+ * Verify that all three fs/namei.c REF-walk roots (link_path_walk,
+ * path_lookupat, path_openat) and every helper they branch to reach a patchable
+ * BL __d_lookup call site.
+ */
+bool tosya_ref_walk_covered(const struct tosya_refwalk_probes *p);
+
+struct tosya_iterate_probes {
+	bool iterate_present;
+	int gd64_bl;
+	int gd64_br_do;
+	int do_gd64_bl;
+	int gd64_br_ksys;
+	int ksys_gd64_bl;
+	int gd_range_rc;
+	int gd_bl;
+	int gd_br_do;
+	int do_gd_bl;
+	int cgd_range_rc;
+	int cgd_bl;
+	int cgd_br_do;
+	int do_cgd_bl;
+	int cold_range_rc;
+	int cold_bl;
+	int cold_br_do;
+	int do_cold_bl;
+	int cgd64_range_rc;
+	int cgd64_bl;
+	int cgd64_br_do;
+	int do_cgd64_bl;
+	int cgd64_br_ksys;
+};
+
+/*
+ * Verify that every present getdents/readdir syscall entrypoint reaches a
+ * patchable BL iterate_dir call site.
+ */
+bool tosya_iterate_covered(const struct tosya_iterate_probes *p);
+
 #ifdef __KERNEL__
 /* Caller inspection returns 1 for a match, 0 for a completed negative scan,
  * or a negative errno when coverage cannot be established. */

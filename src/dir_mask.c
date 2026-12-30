@@ -275,14 +275,14 @@ void dir_mask_pool_retire_old(u64 live_gen, u8 ***out_ptrs, u32 *out_n)
 
 		if (b->live == 0u)
 			continue;
-		if (b->last_gen >= live_gen) {
+		if (new_tab != NULL && b->last_gen >= live_gen) {
 			const u32 p = dir_mask_tab_pos(
 				new_tab, new_slots, b->key0, b->key1, b->hash,
 				b->bytes + b->len + 1u, b->len);
 
 			new_tab[p] = *b;
 			kept_bytes += b->len * 2u + 1u;
-		} else {
+		} else if (out_i < retire) {
 			retired[out_i++] = b->bytes;
 		}
 	}

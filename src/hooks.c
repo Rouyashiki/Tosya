@@ -39,6 +39,18 @@
 extern char g_dir_pool[];
 extern unsigned long g_dir_pool_bytes;
 
+static bool fast_walk = true;
+module_param(fast_walk, bool, 0444);
+MODULE_PARM_DESC(fast_walk, "allow direct RCU fast-walk hooks (default: true)");
+
+static bool pure_vfs;
+module_param(pure_vfs, bool, 0444);
+MODULE_PARM_DESC(
+	pure_vfs,
+	"force pure-VFS directory fallback without dcache walk hooks (default: false)");
+
+static bool g_iterate_dir_covered;
+
 enum {
 	HOOK_FIND_USER = 0,
 	HOOK_COMMIT_CREDS,
@@ -53,6 +65,9 @@ enum {
 	HOOK_SPLICE_ALIAS,
 	HOOK_SHUTDOWN_SUPER,
 	HOOK_KERNFS_EVICT,
+	HOOK_ITERATE_DIR,
+	HOOK_FILENAME_CREATE,
+	HOOK_SECURITY_CREATE,
 	HOOK_COUNT,
 };
 
@@ -76,6 +91,10 @@ extern int tosya_security_rename_asm(struct inode *old_dir,
 				     unsigned int flags);
 extern void tosya_unlock_inode_asm(struct inode *inode);
 extern void tosya_evict_asm(struct inode *inode);
+extern struct dentry *
+tosya_splice_alias_asm(struct inode *inode, struct dentry *dentry,
+		       const struct dentry_operations *ops);
+extern int tosya_iterate_dir_asm(struct file *file, struct dir_context *ctx);
 
 struct user_struct *tosya_find_user_untagged(kuid_t uid);
 struct user_struct *tosya_find_user_ruled(kuid_t uid, u32 app);
@@ -94,10 +113,16 @@ struct dentry *tosya_d_lookup_raw_slow(const struct dentry *parent,
 				       struct dir_guard *g, u32 app);
 static struct dentry *tosya_ref_lookup(const struct dentry *parent,
 				       const struct qstr *name);
-static struct dentry *tosya_splice_alias(struct inode *inode,
-					 struct dentry *dentry);
+struct dentry *tosya_splice_alias_slow(struct inode *inode,
+				       struct dentry *dentry,
+				       const struct dentry_operations *ops);
 static void tosya_shutdown_super(struct super_block *sb);
 static void tosya_kernfs_clear_inode(struct inode *inode);
+static struct dentry *tosya_filename_create(int dfd, struct filename *name,
+					    struct path *path,
+					    unsigned int lookup_flags);
+static int tosya_security_create(struct inode *dir, struct dentry *dentry,
+				 umode_t mode);
 struct dentry *tosya_d_alloc_parallel_slow(struct dentry *parent,
 					   const struct qstr *name,
 					   wait_queue_head_t *wq,
@@ -105,6 +130,8 @@ struct dentry *tosya_d_alloc_parallel_slow(struct dentry *parent,
 int tosya_security_rename_slow(struct inode *old_dir, struct dentry *old_dentry,
 			       struct inode *new_dir, struct dentry *new_dentry,
 			       unsigned int flags);
+int tosya_iterate_dir_slow(struct file *file, struct dir_context *ctx,
+			   struct dir_guard *g, u32 app);
 void tosya_unlock_inode_slow(struct inode *inode);
 void tosya_evict_slow(struct inode *inode);
 
@@ -124,12 +151,12 @@ static const char *const g_commit_creds_callers[] = {
 	NULL,
 };
 
-/* All three REF-walk entry paths must retain a verified call. */
+/* All REF-walk entry and helper bodies that can emit BL __d_lookup. */
 static const char *const g_ref_lookup_callers[] = {
-	"walk_component",
-	"path_lookupat",
-	"path_openat",
-	NULL,
+	"lookup_fast",	  "lookup_fast_for_open",
+	"walk_component", "open_last_lookups",
+	"link_path_walk", "path_lookupat",
+	"path_openat",	  NULL,
 };
 
 static const char *const g_kernfs_evict_callers[] = {
@@ -141,6 +168,8 @@ struct tosya_fast tosya_fast __aligned(64);
 unsigned long tosya_orig_d_alloc_parallel __aligned(8);
 unsigned long tosya_orig_security_rename __aligned(8);
 unsigned long tosya_orig_d_lookup_raw __aligned(8);
+unsigned long tosya_orig_splice_alias __aligned(8);
+unsigned long tosya_orig_iterate_dir __aligned(8);
 
 struct tosya_callsite_hook tosya_hooks_table[HOOK_COUNT] = {
 	[HOOK_FIND_USER] = {
@@ -185,6 +214,7 @@ struct tosya_callsite_hook tosya_hooks_table[HOOK_COUNT] = {
 	},
 	[HOOK_SPLICE_ALIAS] = {
 		.name = "d_splice_alias",
+		.hook = (unsigned long)tosya_splice_alias_asm,
 	},
 	[HOOK_SHUTDOWN_SUPER] = {
 		.name = "generic_shutdown_super",
@@ -192,6 +222,18 @@ struct tosya_callsite_hook tosya_hooks_table[HOOK_COUNT] = {
 	[HOOK_KERNFS_EVICT] = {
 		.name = "clear_inode",
 		.callers = g_kernfs_evict_callers,
+	},
+	[HOOK_ITERATE_DIR] = {
+		.name = "iterate_dir",
+		.hook = (unsigned long)tosya_iterate_dir_asm,
+	},
+	[HOOK_FILENAME_CREATE] = {
+		.name = "filename_create",
+		.hook = (unsigned long)tosya_filename_create,
+	},
+	[HOOK_SECURITY_CREATE] = {
+		.name = "security_inode_create",
+		.hook = (unsigned long)tosya_security_create,
 	},
 };
 
@@ -208,20 +250,31 @@ typedef struct dentry *(*d_alloc_parallel_fn)(struct dentry *,
 typedef int (*security_rename_fn)(struct inode *, struct dentry *,
 				  struct inode *, struct dentry *,
 				  unsigned int);
+typedef int (*iterate_dir_fn)(struct file *, struct dir_context *);
+typedef struct dentry *(*filename_create_fn)(int, struct filename *,
+					     struct path *, unsigned int);
+typedef int (*security_create_fn)(struct inode *, struct dentry *, umode_t);
+typedef void (*done_path_create_fn)(struct path *, struct dentry *);
+typedef void (*mnt_drop_write_fn)(struct vfsmount *);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 typedef struct mnt_idmap *tosya_ns_t;
 typedef int (*inode_perm_fn)(struct mnt_idmap *, struct inode *, int);
 typedef int (*check_sticky_fn)(struct mnt_idmap *, struct inode *,
 			       struct inode *);
+typedef int (*may_o_create_fn)(struct mnt_idmap *, const struct path *,
+			       struct dentry *, umode_t);
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
 typedef struct user_namespace *tosya_ns_t;
 typedef int (*inode_perm_fn)(struct user_namespace *, struct inode *, int);
 typedef int (*check_sticky_fn)(struct user_namespace *, struct inode *,
 			       struct inode *);
+typedef int (*may_o_create_fn)(struct user_namespace *, const struct path *,
+			       struct dentry *, umode_t);
 #else
 typedef void *tosya_ns_t;
 typedef int (*inode_perm_fn)(struct inode *, int);
 typedef int (*check_sticky_fn)(struct inode *, struct inode *);
+typedef int (*may_o_create_fn)(const struct path *, struct dentry *, umode_t);
 #endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
 typedef int (*vfs_rename_fn)(struct renamedata *);
@@ -233,6 +286,8 @@ typedef void (*inode_fn)(struct inode *);
 
 static unsigned long g_inode_perm_addr;
 static unsigned long g_check_sticky_addr;
+static unsigned long g_done_path_create_addr;
+static unsigned long g_mnt_drop_write_addr;
 
 static struct dentry *__nocfi tosya_ref_lookup(const struct dentry *parent,
 					       const struct qstr *name)
@@ -242,18 +297,131 @@ static struct dentry *__nocfi tosya_ref_lookup(const struct dentry *parent,
 		(d_lookup_fn)tosya_hooks_table[HOOK_REF_LOOKUP].orig);
 }
 
-static struct dentry *__nocfi tosya_splice_alias(struct inode *inode,
-						 struct dentry *dentry)
+noinline __used struct dentry *__nocfi
+tosya_splice_alias_slow(struct inode *inode, struct dentry *dentry,
+			const struct dentry_operations *ops)
 {
-	struct dentry *(*orig)(struct inode *, struct dentry *) =
-		(void *)tosya_hooks_table[HOOK_SPLICE_ALIAS].orig;
+	struct dentry *(*orig)(struct inode *, struct dentry *,
+			       const struct dentry_operations *) =
+		(void *)tosya_orig_splice_alias;
+	const bool is_dir = !IS_ERR_OR_NULL(inode) && S_ISDIR(inode->i_mode);
+	bool rebound = false;
+	struct dentry *res;
 
-	/* Inode initialization can inline unlock_new_inode(). Rebind before the
-	 * filesystem publishes a positive alias and another walk can enter it. */
-	if (tosya_dir_compat_ready() && !IS_ERR_OR_NULL(inode))
-		tosya_dir_rebind_inode(inode);
-	return orig(inode, dentry);
+	/*
+	 * Rebind dormant guards (including FUSE post-unlock_new_inode i_ino and
+	 * FUSE-BPF i_ino == 0 dentry-path matches) and restore live FUSE-BPF
+	 * guards whose i_op/i_fop fuse_init_dir() reset on cached lookup.
+	 * Attach d_compare only after orig() so >= 6.18 d_splice_alias_ops()
+	 * installs @ops cleanly without WARN_ON_ONCE(dentry->d_op) and moved
+	 * existing directory aliases receive d_compare coverage.
+	 */
+	if (is_dir)
+		rebound = tosya_dir_rebind_dentry(inode, dentry);
+	res = orig(inode, dentry, ops);
+	if (rebound && tosya_dir_compat_ready() && !IS_ERR(res)) {
+		struct dentry *alias = res != NULL ? res : dentry;
+
+		if (alias != NULL && !in_atomic() && !irqs_disabled())
+			(void)tosya_dir_compat_attach_dentry(alias);
+	} else if (!is_dir && !IS_ERR_OR_NULL(inode) && !IS_ERR(res) &&
+		   READ_ONCE(
+			   tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched) ==
+			   0u) {
+		tosya_apk_shadow_apply(inode);
+	}
+	return res;
 }
+
+static noinline void __nocfi tosya_teardown_path_create(struct path *path,
+							struct dentry *dentry)
+{
+	if (g_done_path_create_addr != 0ul) {
+		((done_path_create_fn)g_done_path_create_addr)(path, dentry);
+		return;
+	}
+	dput(dentry);
+	inode_unlock(d_backing_inode(path->dentry));
+	((mnt_drop_write_fn)g_mnt_drop_write_addr)(path->mnt);
+	path_put(path);
+}
+
+static struct dentry *__nocfi tosya_filename_create(int dfd,
+						    struct filename *name,
+						    struct path *path,
+						    unsigned int lookup_flags)
+{
+	const filename_create_fn orig =
+		(filename_create_fn)tosya_hooks_table[HOOK_FILENAME_CREATE].orig;
+	struct dentry *dentry = orig(dfd, name, path, lookup_flags);
+
+	if (!IS_ERR_OR_NULL(dentry) && path != NULL &&
+	    tosya_dir_ext_create_forbidden(path->dentry, dentry)) {
+		tosya_teardown_path_create(path, dentry);
+		return ERR_PTR(-EACCES);
+	}
+	return dentry;
+}
+
+static int __nocfi tosya_security_create(struct inode *dir,
+					 struct dentry *dentry, umode_t mode)
+{
+	const security_create_fn orig =
+		(security_create_fn)tosya_hooks_table[HOOK_SECURITY_CREATE].orig;
+
+	if (dentry != NULL &&
+	    tosya_dir_ext_create_forbidden(READ_ONCE(dentry->d_parent), dentry))
+		return -EACCES;
+	return orig(dir, dentry, mode);
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+static int __nocfi tosya_may_o_create(tosya_ns_t ns, const struct path *dir,
+				      struct dentry *dentry, umode_t mode)
+{
+	const may_o_create_fn orig =
+		(may_o_create_fn)tosya_hooks_table[HOOK_SECURITY_CREATE].orig;
+	const int rc = orig(ns, dir, dentry, mode);
+
+	if (rc == 0 && dir != NULL &&
+	    tosya_dir_ext_create_forbidden(dir->dentry, dentry))
+		return -EACCES;
+	return rc;
+}
+
+static int __nocfi tosya_open_perm(tosya_ns_t ns, struct inode *inode, int mask)
+{
+	const inode_perm_fn orig =
+		(inode_perm_fn)tosya_hooks_table[HOOK_SECURITY_CREATE].orig;
+	const bool deny = tosya_dir_ext_open_perm_denied(inode, mask);
+	const int rc = orig(ns, inode, mask);
+
+	return (rc == 0 && deny) ? -EACCES : rc;
+}
+#else
+static int __nocfi tosya_may_o_create(const struct path *dir,
+				      struct dentry *dentry, umode_t mode)
+{
+	const may_o_create_fn orig =
+		(may_o_create_fn)tosya_hooks_table[HOOK_SECURITY_CREATE].orig;
+	const int rc = orig(dir, dentry, mode);
+
+	if (rc == 0 && dir != NULL &&
+	    tosya_dir_ext_create_forbidden(dir->dentry, dentry))
+		return -EACCES;
+	return rc;
+}
+
+static int __nocfi tosya_open_perm(struct inode *inode, int mask)
+{
+	const inode_perm_fn orig =
+		(inode_perm_fn)tosya_hooks_table[HOOK_SECURITY_CREATE].orig;
+	const bool deny = tosya_dir_ext_open_perm_denied(inode, mask);
+	const int rc = orig(inode, mask);
+
+	return (rc == 0 && deny) ? -EACCES : rc;
+}
+#endif
 
 static void __nocfi tosya_shutdown_super(struct super_block *sb)
 {
@@ -422,6 +590,21 @@ noinline __used int __nocfi tosya_security_rename_slow(
 		return -EACCES;
 	return ((security_rename_fn)tosya_hooks_table[HOOK_SECURITY_RENAME]
 			.orig)(old_dir, old_dentry, new_dir, new_dentry, flags);
+}
+
+noinline __used int __nocfi tosya_iterate_dir_slow(struct file *file,
+						   struct dir_context *ctx,
+						   struct dir_guard *g, u32 app)
+{
+	return tosya_dir_iterate_file(
+		file, ctx, g, app,
+		(iterate_dir_fn)tosya_hooks_table[HOOK_ITERATE_DIR].orig);
+}
+
+bool tosya_iterate_dir_ready(void)
+{
+	return READ_ONCE(g_iterate_dir_covered) &&
+	       READ_ONCE(tosya_hooks_table[HOOK_ITERATE_DIR].patched) > 0u;
 }
 
 static noinline int __nocfi tosya_call_inode_perm(tosya_ns_t ns,
@@ -682,6 +865,7 @@ static const char *const g_d_lookup_probes[] = {
 	"lookup_one_unlocked",
 	"__lookup_hash",
 	"lookup_open",
+	"open_last_lookups",
 	"path_openat",
 	"lookup_dcache",
 	"try_lookup_noperm",
@@ -693,10 +877,20 @@ static const char *const g_d_lookup_probes[] = {
 };
 
 static const char *const g_d_lookup_direct_callers[] = {
-	"lookup_one_qstr_excl", "lookup_one_len",  "lookup_one_unlocked",
-	"__lookup_hash",	"lookup_open",	   "lookup_dcache",
-	"try_lookup_noperm",	"filename_create", "do_rmdir",
-	"do_unlinkat",		"do_renameat2",	   NULL,
+	"lookup_one_qstr_excl",
+	"lookup_one_len",
+	"lookup_one_unlocked",
+	"__lookup_hash",
+	"lookup_open",
+	"open_last_lookups",
+	"path_openat",
+	"lookup_dcache",
+	"try_lookup_noperm",
+	"filename_create",
+	"do_rmdir",
+	"do_unlinkat",
+	"do_renameat2",
+	NULL,
 };
 
 static const char *const g_security_rename_probes[] = {
@@ -712,8 +906,31 @@ static const char *const g_vfs_rename_probes[] = {
 	NULL,
 };
 
+static const char *const g_open_create_probes[] = {
+	"lookup_open",
+	"open_last_lookups",
+	"path_openat",
+	NULL,
+};
+
+static const char *const g_may_o_create_self[] = {
+	"may_o_create",
+	NULL,
+};
+
 static const char *const g_d_lookup_self[] = {
 	"d_lookup",
+	NULL,
+};
+
+static const char *const g_splice_fs_probes[] = {
+	"f2fs_lookup",		"ext4_lookup",	"fuse_lookup",
+	"fuse_lookup_finalize", "fuse_readdir", "create_new_entry",
+	"kernfs_iop_lookup",	NULL,
+};
+
+static const char *const g_splice_alias_self[] = {
+	"d_splice_alias",
 	NULL,
 };
 
@@ -727,26 +944,63 @@ static const char *const g_lookup_fast_callers[] = {
 	NULL,
 };
 
+static const char *const g_lookup_fast_ref_probes[] = {
+	"lookup_fast",	     "walk_component",
+	"path_lookupat",     "path_openat",
+	"open_last_lookups", "lookup_fast_for_open",
+	"link_path_walk",    NULL,
+};
+
+static int tosya_single_bl(const char *callee, const char *caller)
+{
+	const char *const callers[] = { caller, NULL };
+
+	return tosya_has_bl_to(callee, callers);
+}
+
+static int tosya_single_branch(const char *callee, const char *caller)
+{
+	const char *const callers[] = { caller, NULL };
+
+	return tosya_has_branch_to(callee, callers);
+}
+
+/* Every REF entry must be reachable; a symbol alone does not prove coverage. */
+static bool tosya_caller_has_bl(const char *callee, const char *caller)
+{
+	return tosya_single_bl(callee, caller) == 1;
+}
+
 static bool tosya_select_lookup_fast(void)
 {
 	bool lookup_fast_usable = false;
-	int fast_probe, rcu_probe;
+	int fast_probe, rcu_probe, lf_rcu;
+
+	if (!fast_walk || pure_vfs) {
+		pr_info("tosya: direct fast-walk disabled by %s\n",
+			pure_vfs ? "pure_vfs=1" : "fast_walk=0");
+		tosya_hooks_table[HOOK_LOOKUP_FAST].hook = 0ul;
+		return false;
+	}
 
 	rcu_probe = tosya_has_bl_to("__d_lookup_rcu", g_lookup_fast_callers);
 	fast_probe = tosya_has_bl_to("lookup_fast", g_lookup_fast_callers);
+	lf_rcu = tosya_single_bl("__d_lookup_rcu", "lookup_fast");
 	if ((rcu_probe == 0 || rcu_probe == -ENOENT) && fast_probe > 0 &&
 	    tosya_nd_layout_scan(&g_nd_dentry_off, &g_nd_last_off,
 				 &g_nd_flags_off)) {
 		lookup_fast_usable = true;
 		WRITE_ONCE(tosya_fast.nd_dentry_off, g_nd_dentry_off);
-	} else if (rcu_probe > 0) {
+	} else if ((rcu_probe > 0 && (fast_probe == 0 ||
+				      fast_probe == -ENOENT || lf_rcu == 1)) ||
+		   (fast_probe > 0 && lf_rcu == 1)) {
 		tosya_hooks_table[HOOK_LOOKUP_FAST].name = "__d_lookup_rcu";
 		tosya_hooks_table[HOOK_LOOKUP_FAST].hook =
 			(unsigned long)tosya_d_lookup_rcu_asm;
 		pr_info("tosya: using confirmed __d_lookup_rcu call sites\n");
 	} else {
-		pr_warn("tosya: fast walk coverage unavailable (lookup_fast=%d, __d_lookup_rcu=%d)\n",
-			fast_probe, rcu_probe);
+		pr_warn("tosya: fast walk coverage unavailable (lookup_fast=%d, __d_lookup_rcu=%d, lf_rcu=%d)\n",
+			fast_probe, rcu_probe, lf_rcu);
 		tosya_hooks_table[HOOK_LOOKUP_FAST].hook = 0;
 	}
 	return lookup_fast_usable;
@@ -770,13 +1024,20 @@ static void tosya_select_d_lookup(bool lookup_fast_usable, bool *need_raw_out)
 				tosya_has_bl_to("__d_lookup",
 						g_d_lookup_direct_callers) :
 				-ENOENT,
-		.ref_raw_bl = (!lookup_fast_usable && raw_present) ?
-				      tosya_has_bl_to("__d_lookup",
-						      g_lookup_fast_callers) :
-				      0,
+		.ref_raw_bl =
+			(!lookup_fast_usable && raw_present) ?
+				tosya_has_bl_to("__d_lookup",
+						g_lookup_fast_ref_probes) :
+				0,
 	};
 
 	*need_raw_out = false;
+	if (pure_vfs) {
+		pr_info("tosya: dcache walk hooks disabled by pure_vfs=1\n");
+		tosya_hooks_table[HOOK_D_LOOKUP].hook = 0ul;
+		tosya_hooks_table[HOOK_D_ALLOC_PARALLEL].hook = 0ul;
+		return;
+	}
 	switch (tosya_plan_dlookup(&p)) {
 	case TOSYA_DLOOKUP_PLAN_D_LOOKUP:
 		break;
@@ -799,65 +1060,209 @@ static void tosya_select_d_lookup(bool lookup_fast_usable, bool *need_raw_out)
 	}
 }
 
-static int tosya_single_bl(const char *callee, const char *caller)
+static void tosya_select_splice_alias(void)
 {
-	const char *const callers[] = { caller, NULL };
+	const bool ops_present = tosya_lookup_raw("d_splice_alias_ops") != 0ul;
+	const int dsa_fs_bl =
+		tosya_has_bl_to("d_splice_alias", g_splice_fs_probes);
+	const int dsa_ops_fs_bl = ops_present ?
+					  tosya_has_bl_to("d_splice_alias_ops",
+							  g_splice_fs_probes) :
+					  -ENOENT;
+	const int dsa_self_ops_bl =
+		(ops_present && tosya_lookup_raw("d_splice_alias") != 0ul) ?
+			tosya_has_bl_to("d_splice_alias_ops",
+					g_splice_alias_self) :
+			-ENOENT;
 
-	return tosya_has_bl_to(callee, callers);
+	switch (tosya_plan_splice_alias(dsa_fs_bl, dsa_ops_fs_bl,
+					dsa_self_ops_bl)) {
+	case TOSYA_SPLICE_PLAN_SPLICE_ALIAS:
+		break;
+	case TOSYA_SPLICE_PLAN_SPLICE_ALIAS_OPS:
+		tosya_hooks_table[HOOK_SPLICE_ALIAS].name =
+			"d_splice_alias_ops";
+		pr_info("tosya: using d_splice_alias_ops callsite hook\n");
+		break;
+	case TOSYA_SPLICE_PLAN_NONE:
+	default:
+		pr_warn("tosya: d_splice_alias coverage unavailable (dsa=%d, ops=%d, self=%d)\n",
+			dsa_fs_bl, dsa_ops_fs_bl, dsa_self_ops_bl);
+		tosya_hooks_table[HOOK_SPLICE_ALIAS].hook = 0ul;
+		break;
+	}
 }
 
-static int tosya_single_branch(const char *callee, const char *caller)
+static bool tosya_fs_lookup_reaches_splice(const char *fs_lookup)
 {
-	const char *const callers[] = { caller, NULL };
+	unsigned long addr = 0ul, size = 0ul;
+	const int range_rc = tosya_symbol_range(fs_lookup, &addr, &size);
+	const char *splice_sym = tosya_hooks_table[HOOK_SPLICE_ALIAS].name;
 
-	return tosya_has_branch_to(callee, callers);
-}
-
-/* Every REF entry must be reachable; a symbol alone does not prove coverage. */
-static bool tosya_caller_has_bl(const char *callee, const char *caller)
-{
-	return tosya_single_bl(callee, caller) == 1;
-}
-
-static bool tosya_probe_dir_path(const char *callee, const char *caller)
-{
-	int rc = tosya_single_bl(callee, caller);
-
-	if (rc == 1)
+	if (range_rc == -ENOENT)
 		return true;
-	pr_warn("tosya: directory VFS coverage unavailable: %s -> %s (%d)\n",
-		caller, callee, rc);
-	return false;
+	if (range_rc != 0)
+		return false;
+	if (tosya_caller_has_bl(splice_sym, fs_lookup))
+		return true;
+	return strcmp(splice_sym, "d_splice_alias_ops") == 0 &&
+	       tosya_caller_has_bl("d_splice_alias", fs_lookup) &&
+	       tosya_caller_has_bl("d_splice_alias_ops", "d_splice_alias");
+}
+
+static void tosya_select_iterate_dir(void)
+{
+	unsigned long addr = 0ul, size = 0ul;
+	struct tosya_iterate_probes p = { 0 };
+
+	WRITE_ONCE(g_iterate_dir_covered, false);
+	if (pure_vfs) {
+		pr_info("tosya: iterate_dir hook disabled by pure_vfs=1; using VFS i_fop\n");
+		tosya_hooks_table[HOOK_ITERATE_DIR].hook = 0ul;
+		return;
+	}
+	p.iterate_present = tosya_lookup_raw("iterate_dir") != 0ul;
+	if (!p.iterate_present) {
+		tosya_hooks_table[HOOK_ITERATE_DIR].hook = 0ul;
+		return;
+	}
+
+	p.gd64_bl = tosya_single_bl("iterate_dir", "__arm64_sys_getdents64");
+	p.gd64_br_do = tosya_single_branch("__do_sys_getdents64",
+					   "__arm64_sys_getdents64");
+	p.do_gd64_bl = tosya_single_bl("iterate_dir", "__do_sys_getdents64");
+	p.gd64_br_ksys = tosya_single_branch("ksys_getdents64",
+					     "__arm64_sys_getdents64");
+	p.ksys_gd64_bl = tosya_single_bl("iterate_dir", "ksys_getdents64");
+
+	p.gd_range_rc =
+		tosya_symbol_range("__arm64_sys_getdents", &addr, &size);
+	if (p.gd_range_rc == 0) {
+		p.gd_bl =
+			tosya_single_bl("iterate_dir", "__arm64_sys_getdents");
+		p.gd_br_do = tosya_single_branch("__do_sys_getdents",
+						 "__arm64_sys_getdents");
+		p.do_gd_bl =
+			tosya_single_bl("iterate_dir", "__do_sys_getdents");
+	}
+
+	p.cgd_range_rc =
+		tosya_symbol_range("__arm64_compat_sys_getdents", &addr, &size);
+	if (p.cgd_range_rc == 0) {
+		p.cgd_bl = tosya_single_bl("iterate_dir",
+					   "__arm64_compat_sys_getdents");
+		p.cgd_br_do =
+			tosya_single_branch("__do_compat_sys_getdents",
+					    "__arm64_compat_sys_getdents");
+		p.do_cgd_bl = tosya_single_bl("iterate_dir",
+					      "__do_compat_sys_getdents");
+	}
+
+	p.cold_range_rc = tosya_symbol_range("__arm64_compat_sys_old_readdir",
+					     &addr, &size);
+	if (p.cold_range_rc == 0) {
+		p.cold_bl = tosya_single_bl("iterate_dir",
+					    "__arm64_compat_sys_old_readdir");
+		p.cold_br_do =
+			tosya_single_branch("__do_compat_sys_old_readdir",
+					    "__arm64_compat_sys_old_readdir");
+		p.do_cold_bl = tosya_single_bl("iterate_dir",
+					       "__do_compat_sys_old_readdir");
+	}
+
+	p.cgd64_range_rc = tosya_symbol_range("__arm64_compat_sys_getdents64",
+					      &addr, &size);
+	if (p.cgd64_range_rc == 0) {
+		p.cgd64_bl = tosya_single_bl("iterate_dir",
+					     "__arm64_compat_sys_getdents64");
+		p.cgd64_br_do =
+			tosya_single_branch("__do_compat_sys_getdents64",
+					    "__arm64_compat_sys_getdents64");
+		p.do_cgd64_bl = tosya_single_bl("iterate_dir",
+						"__do_compat_sys_getdents64");
+		p.cgd64_br_ksys = tosya_single_branch(
+			"ksys_getdents64", "__arm64_compat_sys_getdents64");
+	}
+
+	if (tosya_iterate_covered(&p)) {
+		WRITE_ONCE(g_iterate_dir_covered, true);
+		return;
+	}
+	pr_info("tosya: iterate_dir callsite coverage incomplete; falling back to VFS i_fop\n");
+	tosya_hooks_table[HOOK_ITERATE_DIR].hook = 0ul;
 }
 
 static bool tosya_prepare_dir_compat(bool evict_tp_ok)
 {
-	bool covered = true;
-	size_t i;
+	struct tosya_refwalk_probes rp = { 0 };
+	bool global_raw_dl;
 
-	/* Prefer direct fast-walk coverage; the VFS backend supplements d_lookup. */
+	/*
+	 * Prefer direct fast-walk coverage; when unavailable, pure VFS
+	 * callbacks (i_op->permission -ECHILD + d_op->d_compare + i_op->lookup
+	 * / atomic_open + d_splice_alias) cover even fully inlined dcache walks,
+	 * while REF-walk __d_lookup hooks remain an opportunistic accelerator.
+	 */
 	if (!tosya_dir_compat_allowed() ||
 	    tosya_hooks_table[HOOK_LOOKUP_FAST].hook != 0ul ||
-	    tosya_hooks_table[HOOK_D_LOOKUP].hook == 0ul ||
-	    strcmp(tosya_hooks_table[HOOK_D_LOOKUP].name, "d_lookup") != 0)
+	    tosya_hooks_table[HOOK_SPLICE_ALIAS].hook == 0ul)
 		return false;
 
-	for (i = 0; g_ref_lookup_callers[i] != NULL; i++) {
-		if (!tosya_probe_dir_path("__d_lookup",
-					  g_ref_lookup_callers[i]))
-			covered = false;
+	if (!tosya_fs_lookup_reaches_splice("f2fs_lookup") ||
+	    !tosya_fs_lookup_reaches_splice("ext4_lookup") ||
+	    !tosya_fs_lookup_reaches_splice("fuse_lookup") ||
+	    !tosya_fs_lookup_reaches_splice("kernfs_iop_lookup")) {
+		pr_warn("tosya: directory VFS coverage unavailable: fs_lookup -> %s\n",
+			tosya_hooks_table[HOOK_SPLICE_ALIAS].name);
+		return false;
 	}
-	/* Cover alias publication when F2FS inode initialization is inlined. */
-	if (!tosya_probe_dir_path("d_splice_alias", "f2fs_lookup"))
-		covered = false;
-	if (!covered)
-		return false;
 
-	if (tosya_hooks_table[HOOK_D_LOOKUP_RAW].hook == 0ul)
-		tosya_hooks_table[HOOK_REF_LOOKUP].hook =
-			(unsigned long)tosya_ref_lookup;
-	tosya_hooks_table[HOOK_SPLICE_ALIAS].hook =
-		(unsigned long)tosya_splice_alias;
+	if (tosya_hooks_table[HOOK_D_LOOKUP].hook != 0ul) {
+		rp.lf_bl_dl = tosya_single_bl("__d_lookup", "lookup_fast");
+		rp.wc_bl_dl = tosya_single_bl("__d_lookup", "walk_component");
+		rp.wc_br_lf =
+			tosya_single_branch("lookup_fast", "walk_component");
+		rp.lfo_bl_dl =
+			tosya_single_bl("__d_lookup", "lookup_fast_for_open");
+		rp.lfo_br_lf = tosya_single_branch("lookup_fast",
+						   "lookup_fast_for_open");
+		rp.oll_bl_dl =
+			tosya_single_bl("__d_lookup", "open_last_lookups");
+		rp.oll_br_lf =
+			tosya_single_branch("lookup_fast", "open_last_lookups");
+		rp.oll_br_lfo = tosya_single_branch("lookup_fast_for_open",
+						    "open_last_lookups");
+		rp.lpw_bl_dl = tosya_single_bl("__d_lookup", "link_path_walk");
+		rp.lpw_br_lf =
+			tosya_single_branch("lookup_fast", "link_path_walk");
+		rp.lpw_br_wc =
+			tosya_single_branch("walk_component", "link_path_walk");
+		rp.pl_bl_dl = tosya_single_bl("__d_lookup", "path_lookupat");
+		rp.pl_br_lpw =
+			tosya_single_branch("link_path_walk", "path_lookupat");
+		rp.pl_br_wc =
+			tosya_single_branch("walk_component", "path_lookupat");
+		rp.pl_br_lf =
+			tosya_single_branch("lookup_fast", "path_lookupat");
+		rp.po_bl_dl = tosya_single_bl("__d_lookup", "path_openat");
+		rp.po_br_lpw =
+			tosya_single_branch("link_path_walk", "path_openat");
+		rp.po_br_oll =
+			tosya_single_branch("open_last_lookups", "path_openat");
+		rp.po_br_lfo = tosya_single_branch("lookup_fast_for_open",
+						   "path_openat");
+		rp.po_br_lf = tosya_single_branch("lookup_fast", "path_openat");
+
+		global_raw_dl = strcmp(tosya_hooks_table[HOOK_D_LOOKUP].name,
+				       "__d_lookup") == 0 ||
+				tosya_hooks_table[HOOK_D_LOOKUP_RAW].hook !=
+					0ul;
+		if (!global_raw_dl && tosya_ref_walk_covered(&rp))
+			tosya_hooks_table[HOOK_REF_LOOKUP].hook =
+				(unsigned long)tosya_ref_lookup;
+		else if (!global_raw_dl)
+			pr_info("tosya: REF-walk __d_lookup inlined; relying on d_op->d_compare\n");
+	}
 	if (!evict_tp_ok && tosya_hooks_table[HOOK_EVICT].hook == 0ul &&
 	    tosya_caller_has_bl("clear_inode", "kernfs_evict_inode"))
 		tosya_hooks_table[HOOK_KERNFS_EVICT].hook =
@@ -865,20 +1270,10 @@ static bool tosya_prepare_dir_compat(bool evict_tp_ok)
 	return true;
 }
 
-static bool tosya_dir_compat_hooks_ready(bool need_raw_d_lookup)
+static bool tosya_dir_compat_hooks_ready(void)
 {
-	const unsigned int ref_req = ARRAY_SIZE(g_ref_lookup_callers) - 1u;
-	const bool ref_ok =
-		need_raw_d_lookup ?
-			tosya_hooks_table[HOOK_D_LOOKUP_RAW].patched >=
-				ref_req :
-			tosya_hooks_table[HOOK_REF_LOOKUP].patched >= ref_req;
-
-	return ref_ok && tosya_hooks_table[HOOK_SPLICE_ALIAS].patched > 0u &&
-	       tosya_hooks_table[HOOK_D_LOOKUP].patched > 0u &&
-	       tosya_hooks_table[HOOK_D_ALLOC_PARALLEL].patched > 0u &&
+	return tosya_hooks_table[HOOK_SPLICE_ALIAS].patched > 0u &&
 	       tosya_hooks_table[HOOK_SECURITY_RENAME].patched > 0u &&
-	       tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched > 0u &&
 	       tosya_hooks_table[HOOK_FIND_USER].patched > 0u &&
 	       tosya_hooks_table[HOOK_COMMIT_CREDS].patched > 0u;
 }
@@ -960,6 +1355,72 @@ static void tosya_select_security_rename(void)
 	tosya_hooks_table[HOOK_SECURITY_RENAME].hook = 0ul;
 }
 
+static void tosya_select_filename_create(void)
+{
+	g_done_path_create_addr = tosya_sym("done_path_create");
+	if (g_done_path_create_addr == 0ul)
+		g_done_path_create_addr = tosya_sym("end_creating_path");
+	if (g_done_path_create_addr == 0ul)
+		g_mnt_drop_write_addr = tosya_sym("mnt_drop_write");
+	if (g_done_path_create_addr == 0ul && g_mnt_drop_write_addr == 0ul) {
+		pr_warn("tosya: filename_create teardown helper unavailable\n");
+		tosya_hooks_table[HOOK_FILENAME_CREATE].hook = 0ul;
+	}
+}
+
+static void tosya_select_security_create(void)
+{
+	const bool sc_present = tosya_lookup_raw("security_inode_create") !=
+				0ul;
+	const bool moc_present = tosya_lookup_raw("may_o_create") != 0ul;
+	const bool perm_present = tosya_lookup_raw("inode_permission") != 0ul;
+	const int sc_open_bl = sc_present ?
+				       tosya_has_bl_to("security_inode_create",
+						       g_open_create_probes) :
+				       -ENOENT;
+	const int sc_moc_bl = (sc_present && moc_present) ?
+				      tosya_has_bl_to("security_inode_create",
+						      g_may_o_create_self) :
+				      -ENOENT;
+	const int moc_open_bl =
+		moc_present ?
+			tosya_has_bl_to("may_o_create", g_open_create_probes) :
+			-ENOENT;
+	const int perm_open_bl = perm_present ?
+					 tosya_has_bl_to("inode_permission",
+							 g_open_create_probes) :
+					 -ENOENT;
+
+	tosya_dir_set_ext_open_perm(false);
+	switch (tosya_plan_security_create(sc_open_bl, sc_moc_bl, moc_open_bl,
+					   perm_open_bl)) {
+	case TOSYA_CREATE_PLAN_SECURITY_CREATE:
+		break;
+	case TOSYA_CREATE_PLAN_MAY_O_CREATE:
+		tosya_hooks_table[HOOK_SECURITY_CREATE].name = "may_o_create";
+		tosya_hooks_table[HOOK_SECURITY_CREATE].hook =
+			(unsigned long)tosya_may_o_create;
+		pr_info("tosya: using may_o_create callsite hook\n");
+		break;
+	case TOSYA_CREATE_PLAN_OPEN_PERM:
+		tosya_hooks_table[HOOK_SECURITY_CREATE].name =
+			"inode_permission";
+		tosya_hooks_table[HOOK_SECURITY_CREATE].callers =
+			g_open_create_probes;
+		tosya_hooks_table[HOOK_SECURITY_CREATE].hook =
+			(unsigned long)tosya_open_perm;
+		tosya_dir_set_ext_open_perm(true);
+		pr_info("tosya: using path_openat inode_permission callsite hook\n");
+		break;
+	case TOSYA_CREATE_PLAN_NONE:
+	default:
+		pr_warn("tosya: external O_CREAT guard unavailable (sc_open=%d, sc_moc=%d, moc_open=%d, perm_open=%d)\n",
+			sc_open_bl, sc_moc_bl, moc_open_bl, perm_open_bl);
+		tosya_hooks_table[HOOK_SECURITY_CREATE].hook = 0ul;
+		break;
+	}
+}
+
 /* Assembly fast paths can run as soon as the callsite batch is published. */
 static void tosya_prepare_originals(void)
 {
@@ -980,6 +1441,10 @@ static void tosya_prepare_originals(void)
 			tosya_orig_security_rename = sym;
 		else if (i == HOOK_D_LOOKUP_RAW)
 			tosya_orig_d_lookup_raw = sym;
+		else if (i == HOOK_SPLICE_ALIAS)
+			tosya_orig_splice_alias = sym;
+		else if (i == HOOK_ITERATE_DIR)
+			tosya_orig_iterate_dir = sym;
 		if (sym == 0ul)
 			tosya_hooks_table[i].hook = 0ul;
 	}
@@ -1187,6 +1652,7 @@ int hooks_install(void)
 	BUILD_BUG_ON(sizeof(kuid_t) != 4);
 	BUILD_BUG_ON(sizeof(struct tosya_fast) != 64);
 	BUILD_BUG_ON(TOSYA_APP_MIN != 10000u || TOSYA_APP_SPAN != 10000u);
+	BUILD_BUG_ON(TOSYA_DIR_MAX >= (1u << TOSYA_IDATA_SLOT_BITS));
 	BUILD_BUG_ON(TOSYA_SHADOW_DEV_MAX != 4u);
 
 	installed = tosya_patch_init();
@@ -1201,6 +1667,10 @@ int hooks_install(void)
 	lookup_fast_usable = tosya_select_lookup_fast();
 	tosya_select_d_lookup(lookup_fast_usable, &need_raw_d_lookup);
 	tosya_select_security_rename();
+	tosya_select_filename_create();
+	tosya_select_security_create();
+	tosya_select_splice_alias();
+	tosya_select_iterate_dir();
 	tosya_select_evict(&evict_tp_ok);
 	if (tosya_caller_has_bl("generic_shutdown_super", "kill_anon_super") &&
 	    tosya_caller_has_bl("generic_shutdown_super", "kill_block_super"))
@@ -1259,7 +1729,10 @@ int hooks_install(void)
 				tosya_hooks_table[HOOK_SECURITY_RENAME].name);
 	}
 
-	if (tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched > 0) {
+	if (tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched == 0u)
+		WRITE_ONCE(tosya_fast.orig[HOOK_UNLOCK_NEW_INODE], 0ul);
+	if (tosya_hooks_table[HOOK_UNLOCK_NEW_INODE].patched > 0u ||
+	    tosya_hooks_table[HOOK_SPLICE_ALIAS].patched > 0u) {
 		tosya_status_add_flags(KAUX_F_UNLOCK_INODE);
 	} else {
 		pr_warn("tosya: the inode unlock hook is not in place; names are not shadowed\n");
@@ -1270,8 +1743,7 @@ int hooks_install(void)
 	if (tosya_hooks_table[HOOK_SHUTDOWN_SUPER].patched == 0u &&
 	    tosya_install_put_super_tracepoint())
 		installed++;
-	if (compat_selected &&
-	    tosya_dir_compat_hooks_ready(need_raw_d_lookup)) {
+	if (compat_selected && tosya_dir_compat_hooks_ready()) {
 		const bool put_super_ok =
 			tosya_hooks_table[HOOK_SHUTDOWN_SUPER].patched > 0u ||
 			g_put_super_tp.registered;
@@ -1295,6 +1767,7 @@ int hooks_install(void)
 
 void hooks_remove(void)
 {
+	tosya_dir_set_ext_open_perm(false);
 	tosya_dir_set_evict_ready(false);
 	tosya_remove_tracepoints();
 	tosya_apk_remove();

@@ -1008,6 +1008,592 @@ static void casefold_and_custom_hash(void)
 	puts("capacity casefold and custom d_hash checked");
 }
 
+/* Simulate external stacked VFS module (e.g. Kasumi) chaining over Tosya's i_op. */
+static const struct inode_operations *g_stacked_next_iop;
+static int g_stacked_lookup_calls;
+
+static struct dentry *
+stacked_ext_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
+{
+	g_stacked_lookup_calls++;
+	if (g_stacked_lookup_calls > 4 || g_stacked_next_iop == NULL ||
+	    g_stacked_next_iop->lookup == NULL)
+		return ERR_PTR(-ELOOP);
+	return g_stacked_next_iop->lookup(dir, dentry, flags);
+}
+
+static void fuse_dual_slot_and_splice_rebind(void)
+{
+	struct inode fuse_old = {
+		.i_op = &g_orig[0],
+		.i_sb = &g_sb,
+		.i_ino = 10349u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct inode filler = {
+		.i_op = &g_orig[1],
+		.i_sb = &g_sb,
+		.i_ino = 10399u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct inode fuse_new = {
+		.i_op = &g_orig[0],
+		.i_sb = &g_sb,
+		.i_ino = 10349u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct inode fuse_splice = {
+		.i_op = &g_orig[0],
+		.i_sb = &g_sb,
+		.i_ino = 0u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct inode dup_a = {
+		.i_op = &g_orig[0],
+		.i_sb = &g_sb,
+		.i_ino = 10351u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct inode dup_b = {
+		.i_op = &g_orig[0],
+		.i_sb = &g_sb,
+		.i_ino = 10351u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct inode dup_rebound = {
+		.i_op = &g_orig[0],
+		.i_sb = &g_sb,
+		.i_ino = 10351u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct inode_operations foreign_tosya_iop = g_orig[0];
+	struct inode rogue = {
+		.i_op = &foreign_tosya_iop,
+		.i_sb = &g_sb,
+		.i_ino = 10401u,
+		.i_mode = S_IFDIR | 0755u,
+		.i_nlink = 2u,
+	};
+	struct dentry d_old = { .d_inode = &fuse_old };
+	struct dentry d_filler = { .d_inode = &filler };
+	struct dentry d_new = { .d_inode = &fuse_new };
+	struct dentry d_splice = { .d_inode = &fuse_splice };
+	struct dentry d_dup_a = { .d_inode = &dup_a };
+	struct dentry d_dup_b = { .d_inode = &dup_b };
+	struct dentry d_rogue = { .d_inode = &rogue };
+	struct dir_parent parents[2] = {
+		{ .inode = &fuse_new,
+		  .dentry = &d_new,
+		  .scope = DIR_SCOPE_PACKAGE,
+		  .stat_kind = DIR_STAT_NONE,
+		  .filter_readdir = 1u },
+		{ .inode = &rogue,
+		  .dentry = &d_rogue,
+		  .scope = DIR_SCOPE_PACKAGE,
+		  .stat_kind = DIR_STAT_NONE,
+		  .filter_readdir = 1u },
+	};
+	const u32 pairs[2] = { 10391u, 10500u };
+	struct dir_transaction *tx = NULL;
+	u32 live = 0u, dormant = 0u;
+	const u8 *mb = NULL;
+	u32 mh = 0u;
+
+	dir_guard_remove_all();
+	dir_stage_reset();
+
+	/*
+	 * 1. Exact FUSE dual-slot (sb, dev, ino) race:
+	 *    - fuse_old (nodeid_1, ino=10349) occupies slot 0 (DIR_SCOPE_ALL).
+	 *    - filler occupies slot 1.
+	 *    - fuse_new (nodeid_2, same ino=10349 before fuse_old evicts)
+	 *      occupies slot 2 (LIVE, fuse_new.i_op == &g_dir_pool[2].iop).
+	 *    - fuse_old evicts -> slot 0 becomes DORMANT (ino=10349) while
+	 *      slot 2 > 0 remains LIVE on fuse_new.
+	 */
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode_ex(&fuse_old, &d_old, DIR_SCOPE_ALL,
+				     DIR_STAT_NONE, true) == 0,
+	      "register initial FUSE Android/data inode in slot 0");
+	CHECK(dir_guard_add_inode_ex(&filler, &d_filler, DIR_SCOPE_PACKAGE,
+				     DIR_STAT_NONE, false) == 0,
+	      "register filler parent in slot 1");
+	CHECK(dir_guard_add_inode_ex(&fuse_new, &d_new, DIR_SCOPE_PACKAGE,
+				     DIR_STAT_NONE, true) == 0,
+	      "register replacement FUSE nodeid inode in slot 2");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+
+	CHECK(fuse_old.i_op == &g_dir_pool[0].iop &&
+		      fuse_new.i_op == &g_dir_pool[2].iop,
+	      "distinct FUSE nodeids occupy slots 0 and 2");
+	tosya_dir_evict_inode(&fuse_old);
+	dir_guard_counts(&live, &dormant);
+	CHECK(live == 2u && dormant == 1u &&
+		      g_dir_pool[0].state == DIR_GUARD_DORMANT &&
+		      g_dir_pool[2].state == DIR_GUARD_LIVE,
+	      "evicting older nodeid leaves DORMANT slot 0 < LIVE slot 2");
+
+	/* Prepare + abort must leave both slots and counts untouched. */
+	CHECK(tosya_dir_name_add(10391u, (const u8 *)"com.hidden.target",
+				 17u) == 0,
+	      "stage hidden package for abort check");
+	test_collect = parents;
+	test_collect_n = 1u;
+	CHECK(tosya_dir_rules_prepare(pairs, 1u, &tx) == 0,
+	      "prepare rules across DORMANT slot 0 + LIVE slot 2");
+	test_collect = NULL;
+	test_collect_n = 0u;
+	CHECK(g_dir_pool[0].state == DIR_GUARD_DORMANT &&
+		      g_dir_pool[2].state == DIR_GUARD_LIVE,
+	      "prepare stays read-only on DORMANT and LIVE slots");
+	tosya_dir_rules_abort(tx);
+	dir_guard_counts(&live, &dormant);
+	CHECK(live == 2u && dormant == 1u &&
+		      fuse_new.i_op == &g_dir_pool[2].iop &&
+		      g_dir_pool[2].orig == &g_orig[0],
+	      "aborted transaction leaves dual-slot state unchanged");
+
+	/* Prepare + commit must NOT wrap slot 0 around LIVE slot 2 (and must skip rogue). */
+	foreign_tosya_iop.lookup = tosya_iop_lookup;
+	CHECK(tosya_dir_name_add(10391u, (const u8 *)"com.hidden.target",
+				 17u) == 0,
+	      "stage hidden package for commit check");
+	test_collect = parents;
+	test_collect_n = 2u;
+	CHECK(tosya_dir_rules_prepare(pairs, 1u, &tx) == 0,
+	      "prepare rules with dual-slot parent and already-wrapped rogue");
+	test_collect = NULL;
+	test_collect_n = 0u;
+	tosya_dir_rules_commit(tx);
+
+	dir_guard_counts(&live, &dormant);
+	CHECK(fuse_new.i_op == &g_dir_pool[2].iop &&
+		      g_dir_pool[2].orig == &g_orig[0] &&
+		      !dir_iop_is_tosya(g_dir_pool[2].orig),
+	      "commit keeps LIVE slot 2 and never points orig into g_dir_pool");
+	CHECK(g_dir_pool[0].state == DIR_GUARD_RETIRING && live == 2u &&
+		      dormant == 0u,
+	      "commit retires redundant DORMANT slot 0 sharing (sb, dev, ino)");
+	CHECK(g_dir_pool[2].scope == DIR_SCOPE_ALL,
+	      "commit preserves wider scope from retired DORMANT slot 0");
+	CHECK(rogue.i_op == &foreign_tosya_iop,
+	      "already-wrapped rogue inode is skipped without self-wrapping");
+
+	/* Cold lookup of unhidden com.ss.android.ugc.aweme as UID 10391: 1 call, no recursion. */
+	g_test_app = 392u; /* caller 10391 (app 391) */
+	g_test_fsuid = 10391u;
+	{
+		static const unsigned char vis_name[] =
+			"com.ss.android.ugc.aweme";
+		static const unsigned char hid_name[] = "COM.HIDDEN.TARGET";
+		struct dentry d_vis = {
+			.d_parent = &d_new,
+			.d_name = {
+				.name = vis_name,
+				.len = (u32)sizeof(vis_name) - 1u,
+				.hash = full_name_hash(
+					&d_new, (const char *)vis_name,
+					(unsigned int)sizeof(vis_name) - 1u),
+			},
+		};
+		struct dentry d_hid = {
+			.d_parent = &d_new,
+			.d_name = {
+				.name = hid_name,
+				.len = (u32)sizeof(hid_name) - 1u,
+			},
+		};
+
+		g_orig_calls = 0;
+		CHECK(fuse_new.i_op->lookup(&fuse_new, &d_vis, 0) == NULL &&
+			      g_orig_calls == 1 && d_vis.d_inode == &g_child,
+		      "unhidden lookup delegates once to native orig_lookup without recursion");
+
+		CHECK(tosya_dir_walk_last(&d_new, &d_hid.d_name, &mb, &mh),
+		      "casefold walk masks uppercase hidden target");
+		d_hid.d_name.name = mb;
+		d_hid.d_name.hash = mh;
+		g_orig_calls = 0;
+		g_d_add_calls = 0;
+		CHECK(fuse_new.i_op->lookup(&fuse_new, &d_hid, 0) == NULL &&
+			      g_orig_calls == 1 && g_d_add_calls == 1 &&
+			      d_hid.d_inode == NULL,
+		      "hidden lookup masks cleanly in one call without recursion");
+	}
+
+	/* 2. Refresh path (dir_guard_add_inode_ex) on dual-slot + self-wrap rejection. */
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode_ex(&rogue, &d_rogue, DIR_SCOPE_PACKAGE,
+				     DIR_STAT_NONE, false) == -EOPNOTSUPP,
+	      "dir_guard_add_inode_ex rejects already-wrapped Tosya i_op");
+	g_dir_pool[0].state = DIR_GUARD_FREE;
+	CHECK(dir_guard_add_inode_ex(&fuse_old, &d_old, DIR_SCOPE_ALL,
+				     DIR_STAT_NONE, true) == 0,
+	      "re-populate slot 0 for refresh dual-slot check");
+	tosya_dir_evict_inode(&fuse_old);
+	dir_guard_counts(&live, &dormant);
+	CHECK(dormant == 1u && g_dir_pool[0].state == DIR_GUARD_DORMANT,
+	      "slot 0 DORMANT again alongside LIVE slot 2");
+	CHECK(dir_guard_add_inode_ex(&fuse_new, &d_new, DIR_SCOPE_PACKAGE,
+				     DIR_STAT_NONE, true) == 0,
+	      "refresh on LIVE slot 2 succeeds with DORMANT slot 0 present");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+	dir_guard_counts(&live, &dormant);
+	CHECK(fuse_new.i_op == &g_dir_pool[2].iop &&
+		      g_dir_pool[2].orig == &g_orig[0] &&
+		      g_dir_pool[0].state == DIR_GUARD_RETIRING &&
+		      dormant == 0u,
+	      "refresh retires redundant DORMANT slot 0 without wrapping LIVE slot 2");
+
+	/* 3. FUSE i_ino == 0 at unlock_new_inode -> i_ino = 10349 at d_splice_alias rebind. */
+	tosya_dir_evict_inode(&fuse_new);
+	dir_guard_counts(&live, &dormant);
+	CHECK(live == 1u && dormant == 1u &&
+		      g_dir_pool[2].state == DIR_GUARD_DORMANT,
+	      "evicted FUSE guard enters DORMANT in slot 2");
+	tosya_dir_rebind_inode(&fuse_splice);
+	dir_guard_counts(&live, &dormant);
+	CHECK(fuse_splice.i_op == &g_orig[0] && dormant == 1u,
+	      "unlock_new_inode with FUSE i_ino==0 leaves DORMANT guard waiting");
+	fuse_splice.i_ino = 10349u;
+	tosya_dir_rebind_inode(&fuse_splice);
+	dir_guard_counts(&live, &dormant);
+	CHECK(fuse_splice.i_op == &g_dir_pool[2].iop &&
+		      g_dir_pool[2].orig == &g_orig[0] && live == 2u &&
+		      dormant == 0u,
+	      "d_splice_alias after fuse_change_attributes rebinds DORMANT guard");
+	/* Idempotent second rebind call must never self-wrap. */
+	tosya_dir_rebind_inode(&fuse_splice);
+	CHECK(fuse_splice.i_op == &g_dir_pool[2].iop &&
+		      g_dir_pool[2].orig == &g_orig[0],
+	      "repeated rebind on LIVE inode is a no-op");
+	(void)d_splice;
+
+	/* 4. Two DORMANT slots sharing (sb, dev, ino) collapse to one on rebind. */
+	g_dir_pool[0].state = DIR_GUARD_FREE;
+	down_write(&g_dir_sem);
+	mutex_lock(&g_dir_lock);
+	CHECK(dir_guard_add_inode_ex(&dup_a, &d_dup_a, DIR_SCOPE_ALL,
+				     DIR_STAT_NONE, false) == 0 &&
+		      dir_guard_add_inode_ex(&dup_b, &d_dup_b,
+					     DIR_SCOPE_PACKAGE, DIR_STAT_NONE,
+					     true) == 0,
+	      "register two distinct FUSE nodeids sharing ino=10351");
+	mutex_unlock(&g_dir_lock);
+	up_write(&g_dir_sem);
+	tosya_dir_evict_inode(&dup_a);
+	tosya_dir_evict_inode(&dup_b);
+	dir_guard_counts(&live, &dormant);
+	CHECK(dormant == 2u, "both evicted nodeids enter DORMANT");
+	tosya_dir_rebind_inode(&dup_rebound);
+	dir_guard_counts(&live, &dormant);
+	CHECK(dormant == 0u && dup_rebound.i_op == &g_dir_pool[0].iop &&
+		      g_dir_pool[0].orig == &g_orig[0] &&
+		      g_dir_pool[0].scope == DIR_SCOPE_ALL &&
+		      g_dir_pool[0].filter_readdir == 1u &&
+		      g_dir_pool[3].state == DIR_GUARD_RETIRING,
+	      "rebind merges attributes and retires duplicate DORMANT slot");
+
+	/* 5. Fail-closed recursion breaker if g->orig ever pointed to tosya_iop_lookup. */
+	{
+		static const unsigned char probe_name[] = "com.probe.breaker";
+		struct dentry d_probe = {
+			.d_parent = &d_new,
+			.d_name = {
+				.name = probe_name,
+				.len = (u32)sizeof(probe_name) - 1u,
+				.hash = full_name_hash(
+					&d_new, (const char *)probe_name,
+					(unsigned int)sizeof(probe_name) - 1u),
+			},
+		};
+		const struct inode_operations *saved_orig = g_dir_pool[2].orig;
+		struct dentry *res;
+
+		g_dir_pool[2].orig = &g_dir_pool[0].iop;
+		g_orig_calls = 0;
+		res = fuse_splice.i_op->lookup(&fuse_splice, &d_probe, 0);
+		g_dir_pool[2].orig = saved_orig;
+		CHECK(IS_ERR(res) && PTR_ERR(res) == -EOPNOTSUPP &&
+			      g_orig_calls == 0,
+		      "tosya_iop_lookup breaks hypothetical self-call in 1 frame");
+	}
+
+	/*
+	 * 6. Android FUSE-BPF behaviors & Kasumi coexistence / AID_MEDIA_RW:
+	 *    (a) fuse_iget_backing() leaves i_ino == 0 at d_splice_alias() and
+	 *        only assigns i_ino = 106503 later on stat(); dentry-path rebind
+	 *        distinguishes 0/Android/media from 0/Android/obb without
+	 *        aliasing i_ino == 0 or allocating a duplicate slot.
+	 *    (b) fuse_iget_backing() calls fuse_init_dir() on cached LIVE inodes
+	 *        when only the dentry missed, resetting inode->i_op back to
+	 *        g->orig on FUSE_SUPER_MAGIC; d_splice_alias restores &g->iop.
+	 *    (c) An external module (such as Kasumi) wrapping inode->i_op on top
+	 *        of a LIVE Tosya guard is preserved across rebind, add_inode_ex,
+	 *        rules_commit, and evict without creating an A <-> B cycle.
+	 *    (d) AID_MEDIA_RW (1023) exempts storage daemons strictly on
+	 *        external-storage parents (filter_readdir != 0) while preserving
+	 *        hiding on internal /data/user parents (filter_readdir == 0).
+	 */
+	dir_guard_remove_all();
+	{
+		struct super_block fuse_sb = {
+			.s_dev = 0x7700u,
+			.s_magic = FUSE_SUPER_MAGIC,
+		};
+		struct dentry d_root = {
+			.d_name = { (const u8 *)"/", 1u, 0u },
+		};
+		struct dentry d_u0 = {
+			.d_name = { (const u8 *)"0", 1u, 0u },
+			.d_parent = &d_root,
+		};
+		struct dentry d_android = {
+			.d_name = { (const u8 *)"Android", 7u, 0u },
+			.d_parent = &d_u0,
+		};
+		struct inode bpf_media_1 = {
+			.i_op = &g_orig[0],
+			.i_sb = &fuse_sb,
+			.i_ino = 0u,
+			.i_mode = S_IFDIR | 0755u,
+			.i_nlink = 2u,
+		};
+		struct inode bpf_obb_1 = {
+			.i_op = &g_orig[0],
+			.i_sb = &fuse_sb,
+			.i_ino = 0u,
+			.i_mode = S_IFDIR | 0755u,
+			.i_nlink = 2u,
+		};
+		struct inode bpf_media_2 = {
+			.i_op = &g_orig[0],
+			.i_sb = &fuse_sb,
+			.i_ino = 0u,
+			.i_mode = S_IFDIR | 0755u,
+			.i_nlink = 2u,
+		};
+		struct inode internal_user0 = {
+			.i_op = &g_orig[0],
+			.i_sb = &g_sb,
+			.i_ino = 9001u,
+			.i_mode = S_IFDIR | 0755u,
+			.i_nlink = 2u,
+		};
+		struct dentry d_media = {
+			.d_name = { (const u8 *)"media", 5u, 0u },
+			.d_inode = &bpf_media_1,
+			.d_parent = &d_android,
+		};
+		struct dentry d_obb = {
+			.d_name = { (const u8 *)"obb", 3u, 0u },
+			.d_inode = &bpf_obb_1,
+			.d_parent = &d_android,
+		};
+		struct dentry d_media_cold = {
+			.d_name = { (const u8 *)"media", 5u, 0u },
+			.d_inode = &bpf_media_2,
+			.d_parent = &d_android,
+		};
+		struct dentry d_user0 = {
+			.d_name = { (const u8 *)"0", 1u, 0u },
+			.d_inode = &internal_user0,
+			.d_parent = &d_root,
+		};
+
+		d_root.d_parent = &d_root;
+		down_write(&g_dir_sem);
+		mutex_lock(&g_dir_lock);
+		CHECK(dir_guard_add_inode_ex(&bpf_obb_1, &d_obb,
+					     DIR_SCOPE_PACKAGE, DIR_STAT_NONE,
+					     true) == 0 &&
+			      dir_guard_add_inode_ex(
+				      &bpf_media_1, &d_media, DIR_SCOPE_ALL,
+				      DIR_STAT_NONE, true) == 0 &&
+			      dir_guard_add_inode_ex(&internal_user0, &d_user0,
+						     DIR_SCOPE_PACKAGE,
+						     DIR_STAT_USER_DATA,
+						     false) == 0,
+		      "register FUSE-BPF Android/{obb,media} and internal /data/user/0");
+		mutex_unlock(&g_dir_lock);
+		up_write(&g_dir_sem);
+
+		/* stat() later populates media i_ino=106503; then both FUSE dirs evict. */
+		bpf_media_1.i_ino = 106503u;
+		tosya_dir_evict_inode(&bpf_obb_1);
+		tosya_dir_evict_inode(&bpf_media_1);
+		dir_guard_counts(&live, &dormant);
+		CHECK(live == 1u && dormant == 2u &&
+			      g_dir_pool[1].ino == 106503u,
+		      "eviction refreshes FUSE-BPF media i_ino and retains both DORMANT guards");
+
+		/* unlock_new_inode(i_ino==0) without dentry must NOT alias Android/obb (slot 0, ino==0). */
+		tosya_dir_rebind_inode(&bpf_media_2);
+		dir_guard_counts(&live, &dormant);
+		CHECK(live == 1u && dormant == 2u &&
+			      bpf_media_2.i_op == &g_orig[0],
+		      "unlock_new_inode(i_ino==0) never cross-binds distinct FUSE-BPF directories");
+
+		/* d_splice_alias(bpf_media_2, d_media_cold) matches 0/Android/media (slot 1) despite i_ino==0! */
+		tosya_dir_rebind_dentry(&bpf_media_2, &d_media_cold);
+		dir_guard_counts(&live, &dormant);
+		CHECK(live == 2u && dormant == 1u &&
+			      bpf_media_2.i_op == &g_dir_pool[1].iop &&
+			      g_dir_pool[1].scope == DIR_SCOPE_ALL &&
+			      g_dir_pool[0].state == DIR_GUARD_DORMANT,
+		      "d_splice_alias dentry-path rebind selects Android/media slot 1 even when i_ino==0");
+
+		/* Simulate fuse_iget_backing -> fuse_init_dir resetting i_op on cached LIVE bpf_media_2. */
+		bpf_media_2.i_op = &g_orig[0];
+		tosya_dir_rebind_dentry(&bpf_media_2, &d_media_cold);
+		CHECK(bpf_media_2.i_op == &g_dir_pool[1].iop &&
+			      g_dir_pool[1].orig == &g_orig[0],
+		      "d_splice_alias restores LIVE FUSE-BPF guard i_op after fuse_init_dir reset");
+
+		/* (c) External stacked VFS module (e.g. Kasumi) chaining over Tosya's LIVE i_op. */
+		{
+			struct inode_operations ext_iop = g_orig[0];
+			static const unsigned char ext_name[] =
+				"com.stacked.visible";
+			struct dentry d_ext = {
+				.d_parent = &d_media_cold,
+				.d_name = {
+					.name = ext_name,
+					.len = (u32)sizeof(ext_name) - 1u,
+					.hash = full_name_hash(
+						&d_media_cold,
+						(const char *)ext_name,
+						(unsigned int)sizeof(ext_name) -
+							1u),
+				},
+			};
+			struct dir_transaction *tx = NULL;
+			struct dentry *lres;
+
+			g_stacked_next_iop = bpf_media_2.i_op;
+			ext_iop.lookup = stacked_ext_lookup;
+			bpf_media_2.i_op = &ext_iop;
+
+			/* Rebind, add_inode_ex, and rules_commit must NOT wrap over ext_iop. */
+			tosya_dir_rebind_dentry(&bpf_media_2, &d_media_cold);
+			down_write(&g_dir_sem);
+			mutex_lock(&g_dir_lock);
+			CHECK(dir_guard_add_inode_ex(
+				      &bpf_media_2, &d_media_cold,
+				      DIR_SCOPE_ALL, DIR_STAT_NONE, true) == 0,
+			      "add_inode_ex succeeds without stealing stacked external i_op");
+			mutex_unlock(&g_dir_lock);
+			up_write(&g_dir_sem);
+
+			CHECK(tosya_dir_name_add(10007u,
+						 (const u8 *)"com.hma.hidden",
+						 14u) == 0 &&
+				      tosya_dir_rules_prepare(NULL, 0u, &tx) ==
+					      0,
+			      "prepare rules while external i_op sits above LIVE guard");
+			tosya_dir_rules_commit(tx);
+			CHECK(bpf_media_2.i_op == &ext_iop &&
+				      g_dir_pool[1].orig == &g_orig[0],
+			      "rebind/add/commit preserve external stacked i_op without cycle");
+
+			g_stacked_lookup_calls = 0;
+			g_orig_calls = 0;
+			lres = bpf_media_2.i_op->lookup(&bpf_media_2, &d_ext,
+							0u);
+			CHECK(!IS_ERR(lres) && g_stacked_lookup_calls == 1 &&
+				      g_orig_calls == 1,
+			      "stacked external lookup chains once through Tosya into native fs");
+
+			/* (d) AID_MEDIA_RW (1023) exempts storage parent, NOT internal /data/user/0. */
+			{
+				static const unsigned char hname[] =
+					"com.hma.hidden";
+				static const unsigned char mname[] =
+					"~syntacticmask";
+				struct qstr qh = {
+					.name = hname,
+					.len = (u32)sizeof(hname) - 1u,
+					.hash = full_name_hash(
+						&d_user0, (const char *)hname,
+						(unsigned int)sizeof(hname) -
+							1u),
+				};
+				struct dentry d_wr_ext = {
+					.d_parent = &d_media_cold,
+					.d_name = {
+						.name = hname,
+						.len = (u32)sizeof(hname) - 1u,
+					},
+				};
+				struct dentry d_wr_mask = {
+					.d_parent = &d_media_cold,
+					.d_name = {
+						.name = mname,
+						.len = (u32)sizeof(mname) - 1u,
+					},
+				};
+				struct dentry d_wr_int = {
+					.d_parent = &d_user0,
+					.d_name = qh,
+				};
+				const u8 *mb = NULL;
+				u32 mh = 0u;
+
+				/* Restore Tosya i_op on bpf_media_2 to exercise fast walk & rename guard. */
+				bpf_media_2.i_op = &g_dir_pool[1].iop;
+				g_test_app = 7u + 1u; /* caller 10007 */
+				g_test_media_rw = false;
+				CHECK(tosya_dir_walk_last(&d_media_cold, &qh,
+							  &mb, &mh) &&
+					      tosya_dir_walk_last(&d_user0, &qh,
+								  &mb, &mh),
+				      "normal ruled app without GID 1023 is hidden on both storage and /data/user/0");
+
+				g_test_media_rw = true;
+				CHECK(!tosya_dir_walk_last(&d_media_cold, &qh,
+							   &mb, &mh) &&
+					      !tosya_dir_rename_forbidden(
+						      &d_wr_ext, &d_wr_ext),
+				      "AID_MEDIA_RW (1023) storage daemon sees and mutates real external storage dirs");
+				CHECK(tosya_dir_rename_forbidden(&d_wr_mask,
+								 &d_wr_mask),
+				      "syntactic mask names (~...) stay write-blocked even for AID_MEDIA_RW");
+				CHECK(tosya_dir_walk_last(&d_user0, &qh, &mb,
+							  &mh) &&
+					      tosya_dir_rename_forbidden(
+						      &d_wr_int, &d_wr_int),
+				      "AID_MEDIA_RW (1023) does NOT grant global exemption on internal /data/user/0");
+				g_test_media_rw = false;
+				g_test_app = 0u;
+			}
+
+			/* Evicting while stacked external i_op is still installed must not clobber &ext_iop. */
+			bpf_media_2.i_op = &ext_iop;
+			tosya_dir_evict_inode(&bpf_media_2);
+			CHECK(bpf_media_2.i_op == &ext_iop,
+			      "cmpxchg eviction leaves stacked external i_op intact");
+			bpf_media_2.i_op = &g_orig[0];
+			g_stacked_next_iop = NULL;
+		}
+		dir_guard_remove_all();
+	}
+
+	g_mask_handed = 0u;
+	dir_guard_remove_all();
+	puts("capacity FUSE dual-slot race, d_splice_alias rebind, and recursion breaker checked");
+}
+
 int main(void)
 {
 	setup_parents();
@@ -1028,6 +1614,7 @@ int main(void)
 	dormant_rebind_commit_race();
 	uid_scope_and_stat_features();
 	casefold_and_custom_hash();
+	fuse_dual_slot_and_splice_rebind();
 	dir_guard_remove_all();
 	CHECK(capacity_live_bytes == 0, "all test allocations released");
 	puts(g_fail ? "FAIL capacity" : "PASS capacity");

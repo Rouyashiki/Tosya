@@ -510,10 +510,139 @@ enum tosya_dlookup_plan tosya_plan_dlookup(const struct tosya_dlookup_probes *p)
 	return TOSYA_DLOOKUP_PLAN_SPLIT;
 }
 
+enum tosya_splice_plan tosya_plan_splice_alias(int dsa_fs_bl, int dsa_ops_fs_bl,
+					       int dsa_self_ops_bl)
+{
+	if (probe_err(dsa_fs_bl) || probe_err(dsa_ops_fs_bl))
+		return TOSYA_SPLICE_PLAN_NONE;
+	if (probe_hit(dsa_ops_fs_bl)) {
+		if (!probe_hit(dsa_fs_bl) || probe_hit(dsa_self_ops_bl))
+			return TOSYA_SPLICE_PLAN_SPLICE_ALIAS_OPS;
+		return TOSYA_SPLICE_PLAN_NONE;
+	}
+	if (probe_hit(dsa_fs_bl))
+		return TOSYA_SPLICE_PLAN_SPLICE_ALIAS;
+	return TOSYA_SPLICE_PLAN_NONE;
+}
+
+enum tosya_create_plan tosya_plan_security_create(int sc_open_bl, int sc_moc_bl,
+						  int moc_open_bl,
+						  int perm_open_bl)
+{
+	if (probe_err(sc_open_bl) || probe_err(sc_moc_bl) ||
+	    probe_err(moc_open_bl) || probe_err(perm_open_bl))
+		return TOSYA_CREATE_PLAN_NONE;
+	if (probe_hit(sc_open_bl) && !probe_hit(moc_open_bl))
+		return TOSYA_CREATE_PLAN_SECURITY_CREATE;
+	if (probe_hit(moc_open_bl) && probe_hit(sc_moc_bl))
+		return TOSYA_CREATE_PLAN_SECURITY_CREATE;
+	if (probe_hit(moc_open_bl) && !probe_hit(sc_open_bl))
+		return TOSYA_CREATE_PLAN_MAY_O_CREATE;
+	if (!probe_hit(sc_open_bl) && !probe_hit(moc_open_bl) &&
+	    probe_hit(perm_open_bl))
+		return TOSYA_CREATE_PLAN_OPEN_PERM;
+	return TOSYA_CREATE_PLAN_NONE;
+}
+
+bool tosya_ref_walk_covered(const struct tosya_refwalk_probes *p)
+{
+	bool lf_ok, wc_ok, lfo_ok, oll_ok, lpw_ok, pl_ok, po_ok;
+
+	if (!p)
+		return false;
+	if (probe_err(p->lf_bl_dl) || probe_err(p->wc_bl_dl) ||
+	    probe_err(p->wc_br_lf) || probe_err(p->lfo_bl_dl) ||
+	    probe_err(p->lfo_br_lf) || probe_err(p->oll_bl_dl) ||
+	    probe_err(p->oll_br_lf) || probe_err(p->oll_br_lfo) ||
+	    probe_err(p->lpw_bl_dl) || probe_err(p->lpw_br_lf) ||
+	    probe_err(p->lpw_br_wc) || probe_err(p->pl_bl_dl) ||
+	    probe_err(p->pl_br_lpw) || probe_err(p->pl_br_wc) ||
+	    probe_err(p->pl_br_lf) || probe_err(p->po_bl_dl) ||
+	    probe_err(p->po_br_lpw) || probe_err(p->po_br_oll) ||
+	    probe_err(p->po_br_lfo) || probe_err(p->po_br_lf))
+		return false;
+
+	lf_ok = probe_hit(p->lf_bl_dl);
+	wc_ok = (!probe_hit(p->wc_br_lf) || lf_ok) &&
+		(probe_hit(p->wc_bl_dl) || (probe_hit(p->wc_br_lf) && lf_ok));
+	lfo_ok =
+		(!probe_hit(p->lfo_br_lf) || lf_ok) &&
+		(probe_hit(p->lfo_bl_dl) || (probe_hit(p->lfo_br_lf) && lf_ok));
+	oll_ok = (!probe_hit(p->oll_br_lf) || lf_ok) &&
+		 (!probe_hit(p->oll_br_lfo) || lfo_ok) &&
+		 (probe_hit(p->oll_bl_dl) ||
+		  (probe_hit(p->oll_br_lf) && lf_ok) ||
+		  (probe_hit(p->oll_br_lfo) && lfo_ok));
+
+	lpw_ok = (!probe_hit(p->lpw_br_lf) || lf_ok) &&
+		 (!probe_hit(p->lpw_br_wc) || wc_ok) &&
+		 (probe_hit(p->lpw_bl_dl) ||
+		  (probe_hit(p->lpw_br_lf) && lf_ok) ||
+		  (probe_hit(p->lpw_br_wc) && wc_ok));
+	if (!lpw_ok)
+		return false;
+
+	pl_ok = (!probe_hit(p->pl_br_lpw) || lpw_ok) &&
+		(!probe_hit(p->pl_br_lf) || lf_ok) &&
+		(!probe_hit(p->pl_br_wc) || wc_ok) &&
+		(probe_hit(p->pl_bl_dl) || (probe_hit(p->pl_br_lf) && lf_ok) ||
+		 (probe_hit(p->pl_br_wc) && wc_ok));
+	if (!pl_ok)
+		return false;
+
+	po_ok = (!probe_hit(p->po_br_lpw) || lpw_ok) &&
+		(!probe_hit(p->po_br_lf) || lf_ok) &&
+		(!probe_hit(p->po_br_lfo) || lfo_ok) &&
+		(!probe_hit(p->po_br_oll) || oll_ok) &&
+		((probe_hit(p->po_br_lf) && lf_ok) ||
+		 (probe_hit(p->po_br_lfo) && lfo_ok) ||
+		 (probe_hit(p->po_br_oll) && oll_ok) ||
+		 (!probe_hit(p->po_br_lf) && !probe_hit(p->po_br_lfo) &&
+		  !probe_hit(p->po_br_oll) && probe_hit(p->po_bl_dl)));
+	return po_ok;
+}
+
+static bool iterate_one_covered(int range_rc, int direct_bl, int br_do,
+				int do_bl, int br_ksys, int ksys_bl)
+{
+	if (range_rc == -ENOENT)
+		return true;
+	if (range_rc != 0 || probe_err(direct_bl) || probe_err(br_do) ||
+	    probe_err(do_bl) || probe_err(br_ksys) || probe_err(ksys_bl))
+		return false;
+	if (probe_hit(br_do) && !probe_hit(do_bl))
+		return false;
+	if (probe_hit(br_ksys) && !probe_hit(ksys_bl))
+		return false;
+	return probe_hit(direct_bl) || (probe_hit(br_do) && probe_hit(do_bl)) ||
+	       (probe_hit(br_ksys) && probe_hit(ksys_bl));
+}
+
+bool tosya_iterate_covered(const struct tosya_iterate_probes *p)
+{
+	if (!p || !p->iterate_present)
+		return false;
+	if (!iterate_one_covered(0, p->gd64_bl, p->gd64_br_do, p->do_gd64_bl,
+				 p->gd64_br_ksys, p->ksys_gd64_bl))
+		return false;
+	if (!iterate_one_covered(p->gd_range_rc, p->gd_bl, p->gd_br_do,
+				 p->do_gd_bl, 0, 0))
+		return false;
+	if (!iterate_one_covered(p->cgd_range_rc, p->cgd_bl, p->cgd_br_do,
+				 p->do_cgd_bl, 0, 0))
+		return false;
+	if (!iterate_one_covered(p->cold_range_rc, p->cold_bl, p->cold_br_do,
+				 p->do_cold_bl, 0, 0))
+		return false;
+	return iterate_one_covered(p->cgd64_range_rc, p->cgd64_bl,
+				   p->cgd64_br_do, p->do_cgd64_bl,
+				   p->cgd64_br_ksys, p->ksys_gd64_bl);
+}
+
 #ifdef __KERNEL__
 
 #define TOSYA_CALLSITE_MAX_SITES 4096u
-#define TOSYA_CALLSITE_MAX_HOOKS 16u
+#define TOSYA_CALLSITE_MAX_HOOKS 24u
 
 struct callsite_hit {
 	unsigned long site;

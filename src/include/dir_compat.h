@@ -11,6 +11,7 @@
 struct dentry;
 struct inode;
 struct qstr;
+struct super_block;
 
 /* Select from verified call paths, independently of kernel release or device. */
 bool tosya_dir_compat_allowed(void);
@@ -20,7 +21,8 @@ void tosya_dir_compat_enable(bool global_evict, bool global_put_super,
 
 /* First registration requires reclaim coverage before publishing a guard.
  * Refreshing a live guard retains that coverage and checks only its alias. */
-int tosya_dir_compat_prepare_reclaim(struct inode *inode);
+int tosya_dir_compat_prepare_reclaim(struct inode *inode, bool wrap_perm);
+void tosya_dir_compat_forget_super(struct super_block *sb);
 int tosya_dir_compat_attach_dentry(struct dentry *dentry);
 int tosya_dir_compat_attach_alias(struct inode *inode);
 

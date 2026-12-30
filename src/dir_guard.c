@@ -3,11 +3,13 @@
  * dir_guard.c - VFS i_op guards, RCU-pinned / stack-buffered lookup handlers,
  * no-pin parent lifecycle (evict / unlock_new_inode), and staging/publication.
  */
+#include <linux/cred.h>
 #include <linux/dcache.h>
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
+#include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -15,11 +17,13 @@
 #include <linux/preempt.h>
 #include <linux/rcupdate.h>
 #include <linux/rwsem.h>
+#include <linux/seqlock.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/stat.h>
 #include <linux/string.h>
 #include <linux/stringhash.h>
+#include <linux/uidgid.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
@@ -80,6 +84,22 @@ static DEFINE_SPINLOCK(g_dir_retire_lock);
 static struct dir_mask_retire_batch *g_dir_retire_head;
 static bool g_dir_exiting;
 static bool g_dir_evict_ready;
+static bool g_dir_ext_open_perm;
+
+#ifndef LOOKUP_CACHED
+#define LOOKUP_CACHED 0x200000u
+#endif
+
+#define DIR_FOP_SLOTS 32u
+struct dir_fop_slot {
+	struct file_operations ops;
+	const struct file_operations *native;
+};
+static struct dir_fop_slot g_dir_fops[DIR_FOP_SLOTS];
+static u32 g_dir_fops_used;
+static bool g_dir_fops_pinned;
+static DEFINE_SPINLOCK(g_dir_fops_lock);
+static bool dir_fop_cb_is_tosya(const struct file_operations *fop);
 
 typedef int (*dir_finish_no_open_fn)(struct file *, struct dentry *);
 typedef struct dentry *(*dir_d_find_alias_fn)(struct inode *);
@@ -97,19 +117,141 @@ static DECLARE_WORK(g_dir_rebuild_work, dir_rebuild_workfn);
 
 static void dir_mask_reap_workfn(struct work_struct *work);
 static DECLARE_WORK(g_dir_mask_reap_work, dir_mask_reap_workfn);
+
+#define dir_iop_cmpxchg(ptr, old, new) cmpxchg((ptr), (old), (new))
+#define dir_fop_cmpxchg(ptr, old, new) cmpxchg((ptr), (old), (new))
+#define dir_ulong_cmpxchg(ptr, old, new) cmpxchg((ptr), (old), (new))
+#else
+static inline const struct inode_operations *
+dir_iop_cmpxchg(const struct inode_operations **ptr,
+		const struct inode_operations *expected,
+		const struct inode_operations *desired)
+{
+	__atomic_compare_exchange_n(ptr, &expected, desired, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	return expected;
+}
+
+static inline unsigned long dir_ulong_cmpxchg(unsigned long *ptr,
+					      unsigned long expected,
+					      unsigned long desired)
+{
+	__atomic_compare_exchange_n(ptr, &expected, desired, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	return expected;
+}
 #endif
+
+static inline void dir_idata_set_guard(struct inode *inode, u32 slot,
+				       bool filter_readdir)
+{
+	const unsigned long val =
+		(((unsigned long)(slot + 1u) & TOSYA_IDATA_SLOT_MASK)
+		 << TOSYA_IDATA_SLOT_SHIFT) |
+		(filter_readdir ? TOSYA_IDATA_READDIR : 0ul);
+	unsigned long old_f, new_f;
+
+	if (inode == NULL || slot >= TOSYA_DIR_MAX)
+		return;
+	old_f = READ_ONCE(inode->i_data.flags);
+	for (;;) {
+		new_f = (old_f & ~TOSYA_IDATA_DIR_MASK) | val;
+		if (new_f == old_f)
+			break;
+		if (dir_ulong_cmpxchg(&inode->i_data.flags, old_f, new_f) ==
+		    old_f)
+			break;
+		old_f = READ_ONCE(inode->i_data.flags);
+	}
+}
+
+static inline void dir_idata_clear_guard(struct inode *inode, u32 slot)
+{
+	unsigned long old_f, new_f;
+
+	if (inode == NULL || slot >= TOSYA_DIR_MAX)
+		return;
+	old_f = READ_ONCE(inode->i_data.flags);
+	for (;;) {
+		if (((old_f >> TOSYA_IDATA_SLOT_SHIFT) &
+		     TOSYA_IDATA_SLOT_MASK) != (unsigned long)(slot + 1u))
+			break;
+		new_f = old_f & ~TOSYA_IDATA_DIR_MASK;
+		if (dir_ulong_cmpxchg(&inode->i_data.flags, old_f, new_f) ==
+		    old_f)
+			break;
+		old_f = READ_ONCE(inode->i_data.flags);
+	}
+}
+
+static inline void dir_idata_set_stat(struct inode *inode)
+{
+	unsigned long old_f, new_f;
+
+	if (inode == NULL)
+		return;
+	old_f = READ_ONCE(inode->i_data.flags);
+	for (;;) {
+		new_f = old_f | TOSYA_IDATA_STAT;
+		if (new_f == old_f)
+			break;
+		if (dir_ulong_cmpxchg(&inode->i_data.flags, old_f, new_f) ==
+		    old_f)
+			break;
+		old_f = READ_ONCE(inode->i_data.flags);
+	}
+}
+
+static inline void dir_idata_clear_stat(struct inode *inode)
+{
+	unsigned long old_f, new_f;
+
+	if (inode == NULL)
+		return;
+	old_f = READ_ONCE(inode->i_data.flags);
+	for (;;) {
+		if ((old_f & TOSYA_IDATA_STAT) == 0ul)
+			break;
+		new_f = old_f & ~TOSYA_IDATA_STAT;
+		if (dir_ulong_cmpxchg(&inode->i_data.flags, old_f, new_f) ==
+		    old_f)
+			break;
+		old_f = READ_ONCE(inode->i_data.flags);
+	}
+}
+
+/*
+ * MediaProvider / storage daemons run under an app UID [10000, 19999] with
+ * supplementary group AID_MEDIA_RW (1023); exempt them strictly on external
+ * storage parents (filter_readdir != 0) so backing FUSE lookups and writes
+ * operate on real package directories while internal /data/user hiding remains.
+ */
+static inline bool dir_storage_daemon_exempt(const struct dir_guard *g)
+{
+	return unlikely(READ_ONCE(g->filter_readdir) != 0u) &&
+	       in_group_p(KGIDT_INIT(TOSYA_AID_MEDIA_RW)) != 0;
+}
 
 static inline struct dir_guard *dir_guard_of(struct inode *dir)
 {
 	const struct inode_operations *iop;
-	unsigned long off;
+	unsigned long off, slot;
 
 	if (dir == NULL)
 		return NULL;
 	iop = READ_ONCE(dir->i_op);
 	off = (unsigned long)iop - (unsigned long)g_dir_pool;
-	if (off >= READ_ONCE(g_dir_pool_bytes))
+	if (off >= READ_ONCE(g_dir_pool_bytes)) {
+		slot = (READ_ONCE(dir->i_data.flags) >>
+			TOSYA_IDATA_SLOT_SHIFT) &
+		       TOSYA_IDATA_SLOT_MASK;
+		if (slot == 0ul || slot > TOSYA_DIR_MAX)
+			return NULL;
+		if (READ_ONCE(g_dir_pool[slot - 1ul].state) == DIR_GUARD_LIVE &&
+		    READ_ONCE(g_dir_pool[slot - 1ul].inode) == dir)
+			return &g_dir_pool[slot - 1ul];
 		return NULL;
+	}
 	return (struct dir_guard *)iop;
 }
 
@@ -118,9 +260,9 @@ static inline struct dir_guard *dir_guard_of_chain(struct inode *dir)
 	struct dir_guard *g = dir_guard_of(dir);
 	u32 hwm, i;
 
-	if (g != NULL || dir == NULL)
+	if (g != NULL || dir == NULL || !S_ISDIR(dir->i_mode))
 		return g;
-	/* Fallback when another module wrapped inode->i_op after Tosya. */
+	/* Cold teardown fallback if i_data.flags was just cleared. */
 	hwm = READ_ONCE(g_dir_pool_hwm);
 	for (i = 0u; i < hwm && i < TOSYA_DIR_MAX; i++) {
 		if (READ_ONCE(g_dir_pool[i].state) == DIR_GUARD_LIVE &&
@@ -149,9 +291,12 @@ static inline struct stat_guard *stat_guard_of(struct inode *dir)
 	struct stat_guard *sg = stat_guard_of_fast(dir);
 	u32 hwm, i;
 
-	if (sg != NULL || dir == NULL)
+	if (sg != NULL || dir == NULL || !S_ISDIR(dir->i_mode))
 		return sg;
-	/* Fallback when another module wrapped inode->i_op after Tosya. */
+	/* Fast bit check when another module wrapped inode->i_op. */
+	if ((READ_ONCE(dir->i_data.flags) & TOSYA_IDATA_STAT) == 0ul &&
+	    READ_ONCE(g_stat_live_count) == 0u)
+		return NULL;
 	hwm = READ_ONCE(g_stat_pool_hwm);
 	for (i = 0u; i < hwm && i < TOSYA_STAT_MAX; i++) {
 		if (READ_ONCE(g_stat_pool[i].state) == DIR_GUARD_LIVE &&
@@ -159,6 +304,361 @@ static inline struct stat_guard *stat_guard_of(struct inode *dir)
 			return &g_stat_pool[i];
 	}
 	return NULL;
+}
+
+static struct dentry *tosya_iop_lookup(struct inode *dir, struct dentry *dentry,
+				       unsigned int flags);
+#ifdef __KERNEL__
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+static int __nocfi tosya_iop_getattr(struct mnt_idmap *idmap,
+				     const struct path *path,
+				     struct kstat *stat, u32 request_mask,
+				     unsigned int query_flags);
+static int __nocfi tosya_stat_getattr(struct mnt_idmap *idmap,
+				      const struct path *path,
+				      struct kstat *stat, u32 request_mask,
+				      unsigned int query_flags);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+static int __nocfi tosya_iop_getattr(struct user_namespace *mnt_userns,
+				     const struct path *path,
+				     struct kstat *stat, u32 request_mask,
+				     unsigned int query_flags);
+static int __nocfi tosya_stat_getattr(struct user_namespace *mnt_userns,
+				      const struct path *path,
+				      struct kstat *stat, u32 request_mask,
+				      unsigned int query_flags);
+#else
+static int __nocfi tosya_iop_getattr(const struct path *path,
+				     struct kstat *stat, u32 request_mask,
+				     unsigned int query_flags);
+static int __nocfi tosya_stat_getattr(const struct path *path,
+				      struct kstat *stat, u32 request_mask,
+				      unsigned int query_flags);
+#endif
+#endif
+
+#define DIR_NATIVE_IOP_SLOTS 64u
+struct dir_native_iop_entry {
+	const struct super_block *sb;
+	const struct inode *inode;
+#ifdef __KERNEL__
+	const struct file_system_type *s_type;
+#endif
+	unsigned long s_magic;
+	u64 ino;
+	const struct inode_operations *iop;
+};
+static struct dir_native_iop_entry g_dir_native_iops[DIR_NATIVE_IOP_SLOTS];
+static u32 g_dir_native_iops_n;
+
+static inline bool dir_iop_is_tosya(const struct inode_operations *iop)
+{
+	if (iop == NULL)
+		return false;
+	if ((unsigned long)iop - (unsigned long)g_dir_pool < sizeof(g_dir_pool))
+		return true;
+	if ((unsigned long)iop - (unsigned long)g_stat_pool <
+	    sizeof(g_stat_pool))
+		return true;
+	if (iop->lookup == tosya_iop_lookup)
+		return true;
+#ifdef __KERNEL__
+	if (iop->getattr == tosya_iop_getattr ||
+	    iop->getattr == tosya_stat_getattr)
+		return true;
+#endif
+	return false;
+}
+
+static void dir_record_native_iop_locked(const struct inode *inode,
+					 const struct inode_operations *orig)
+{
+	const struct super_block *sb;
+	u32 i, n;
+
+	if (inode == NULL || inode->i_sb == NULL || orig == NULL ||
+	    dir_iop_is_tosya(orig))
+		return;
+	sb = inode->i_sb;
+	n = g_dir_native_iops_n;
+	for (i = 0u; i < n; i++) {
+		if (g_dir_native_iops[i].sb == sb &&
+		    g_dir_native_iops[i].iop == orig)
+			return;
+	}
+	if (n >= DIR_NATIVE_IOP_SLOTS)
+		return;
+#ifdef __KERNEL__
+	if (sb->s_type != NULL && sb->s_type->owner != NULL &&
+	    sb->s_type->owner != THIS_MODULE &&
+	    !try_module_get(sb->s_type->owner))
+		return;
+	g_dir_native_iops[n].s_type = sb->s_type;
+#endif
+	g_dir_native_iops[n].sb = sb;
+	g_dir_native_iops[n].inode = inode;
+	g_dir_native_iops[n].s_magic = sb->s_magic;
+	g_dir_native_iops[n].ino = inode->i_ino;
+	g_dir_native_iops[n].iop = orig;
+	smp_store_release(&g_dir_native_iops_n, n + 1u);
+}
+
+static noinline const struct inode_operations *
+dir_fallback_native_iop(const struct inode *dir)
+{
+	const struct super_block *sb;
+	u32 i, n;
+
+	if (dir == NULL || dir->i_sb == NULL)
+		return NULL;
+	sb = dir->i_sb;
+	n = smp_load_acquire(&g_dir_native_iops_n);
+	if (n > DIR_NATIVE_IOP_SLOTS)
+		n = DIR_NATIVE_IOP_SLOTS;
+	for (i = 0u; i < n; i++) {
+		if (g_dir_native_iops[i].sb == sb &&
+		    ((dir->i_ino != 0u &&
+		      g_dir_native_iops[i].ino == dir->i_ino) ||
+		     g_dir_native_iops[i].inode == dir))
+			return g_dir_native_iops[i].iop;
+	}
+	for (i = 0u; i < n; i++) {
+		if (g_dir_native_iops[i].sb == sb)
+			return g_dir_native_iops[i].iop;
+	}
+#ifdef __KERNEL__
+	for (i = 0u; i < n; i++) {
+		if (sb->s_type != NULL &&
+		    g_dir_native_iops[i].s_type == sb->s_type &&
+		    g_dir_native_iops[i].s_magic == sb->s_magic)
+			return g_dir_native_iops[i].iop;
+	}
+#endif
+	return NULL;
+}
+
+static inline const struct inode_operations *
+dir_orig_iop_of(const struct inode *dir, const struct dir_guard *g)
+{
+	if (likely(g != NULL))
+		return READ_ONCE(g->orig);
+	return dir_fallback_native_iop(dir);
+}
+
+#ifdef __KERNEL__
+static inline bool dir_fop_is_tosya(const struct file_operations *fop)
+{
+	if (fop == NULL)
+		return false;
+	if ((unsigned long)fop - (unsigned long)g_dir_fops < sizeof(g_dir_fops))
+		return true;
+	return dir_fop_cb_is_tosya(fop);
+}
+
+static inline bool dir_iop_is_native(const struct inode *inode,
+				     const struct inode_operations *iop)
+{
+	const struct super_block *sb = inode != NULL ? inode->i_sb : NULL;
+
+	if (iop == NULL || dir_iop_is_tosya(iop))
+		return false;
+	return tosya_is_native_vfs_table(sb, iop) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)iop->lookup) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)iop->getattr) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)iop->permission) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)iop->atomic_open) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)iop->create) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)iop->mkdir) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)iop->mknod) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)iop->symlink) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)iop->link) &&
+	       tosya_is_native_vfs_code(sb, (unsigned long)iop->rename);
+}
+
+static inline bool dir_fop_is_native(const struct inode *inode,
+				     const struct file_operations *fop)
+{
+	const struct super_block *sb = inode != NULL ? inode->i_sb : NULL;
+
+	if (fop == NULL || dir_fop_is_tosya(fop))
+		return false;
+	if (!tosya_is_native_vfs_table(sb, fop) ||
+	    !tosya_is_native_vfs_code(sb, (unsigned long)fop->llseek) ||
+	    !tosya_is_native_vfs_code(sb, (unsigned long)fop->iterate_shared) ||
+	    !tosya_is_native_vfs_code(sb, (unsigned long)fop->open) ||
+	    !tosya_is_native_vfs_code(sb, (unsigned long)fop->release))
+		return false;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+	if (!tosya_is_native_vfs_code(sb, (unsigned long)fop->iterate))
+		return false;
+#endif
+	return true;
+}
+#else
+#ifndef TOSYA_HOST_EXT_HOOKS
+static inline bool dir_iop_is_native(const struct inode *inode,
+				     const struct inode_operations *iop)
+{
+	(void)inode;
+	return iop != NULL && !dir_iop_is_tosya(iop);
+}
+
+static inline const struct inode_operations *
+tosya_ext_iop_original(const struct inode *inode)
+{
+	(void)inode;
+	return NULL;
+}
+
+static inline int
+tosya_ext_iop_replace(struct inode *inode,
+		      const struct inode_operations *expected,
+		      const struct inode_operations *replacement)
+{
+	(void)inode;
+	(void)expected;
+	(void)replacement;
+	return -EOPNOTSUPP;
+}
+
+static inline bool tosya_dir_compat_ready(void)
+{
+	return false;
+}
+#endif
+#endif
+
+static inline void dir_retire_dormant_locked(struct dir_guard *g)
+{
+	g->state = DIR_GUARD_RETIRING;
+	g->sb = NULL;
+	g->dev = 0;
+	g->ino = 0ull;
+	g->filter_readdir = 0u;
+	g->stat_kind = DIR_STAT_NONE;
+	g->casefold = 0u;
+	g->iop_installed = 0u;
+	g->path_len = 0u;
+	g->path_hash = 0ull;
+	if (g_dir_dormant_n != 0u)
+		WRITE_ONCE(g_dir_dormant_n, g_dir_dormant_n - 1u);
+}
+
+static u8 dir_dentry_rel_path(const struct dentry *dentry,
+			      char out[DIR_REL_PATH_CAP], u64 *hash_out)
+{
+	char rev[DIR_REL_PATH_CAP];
+	const struct dentry *cur;
+	u32 cursor = DIR_REL_PATH_CAP, depth = 0u, len, k;
+	u64 h = 0xcbf29ce484222325ull;
+
+	*hash_out = 0ull;
+	if (dentry == NULL)
+		return 0u;
+	rcu_read_lock();
+	cur = dentry;
+	while (cur != NULL) {
+		const struct dentry *parent = NULL;
+		const unsigned char *nm;
+		u32 nlen, need, pos;
+#ifdef __KERNEL__
+		unsigned int seq, tries = 0u;
+		bool ok = false;
+
+		do {
+			seq = raw_seqcount_begin(&cur->d_seq);
+			parent = READ_ONCE(cur->d_parent);
+			nm = READ_ONCE(cur->d_name.name);
+			nlen = READ_ONCE(cur->d_name.len);
+			if (read_seqcount_retry(&cur->d_seq, seq))
+				continue;
+			if (parent == NULL || parent == cur) {
+				parent = cur;
+				ok = true;
+				break;
+			}
+			if (nm == NULL || nlen == 0u ||
+			    nlen > DIR_REL_PATH_CAP || depth >= 16u)
+				break;
+			need = nlen + (cursor != DIR_REL_PATH_CAP ? 1u : 0u);
+			if (need > cursor)
+				break;
+			pos = cursor - need;
+			for (k = 0u; k < nlen; k++)
+				rev[pos + k] = (char)READ_ONCE(nm[k]);
+			if (cursor != DIR_REL_PATH_CAP)
+				rev[pos + nlen] = '/';
+			if (!read_seqcount_retry(&cur->d_seq, seq)) {
+				cursor = pos;
+				depth++;
+				ok = true;
+				break;
+			}
+		} while (++tries < 3u);
+		if (!ok) {
+			rcu_read_unlock();
+			return 0u;
+		}
+		if (parent == cur)
+			break;
+#else
+		parent = READ_ONCE(cur->d_parent);
+		if (parent == NULL || parent == cur)
+			break;
+		nm = READ_ONCE(cur->d_name.name);
+		nlen = READ_ONCE(cur->d_name.len);
+		if (nm == NULL || nlen == 0u || nlen > DIR_REL_PATH_CAP ||
+		    depth >= 16u) {
+			rcu_read_unlock();
+			return 0u;
+		}
+		need = nlen + (cursor != DIR_REL_PATH_CAP ? 1u : 0u);
+		if (need > cursor) {
+			rcu_read_unlock();
+			return 0u;
+		}
+		pos = cursor - need;
+		for (k = 0u; k < nlen; k++)
+			rev[pos + k] = (char)nm[k];
+		if (cursor != DIR_REL_PATH_CAP)
+			rev[pos + nlen] = '/';
+		cursor = pos;
+		depth++;
+#endif
+		cur = parent;
+	}
+	rcu_read_unlock();
+	len = DIR_REL_PATH_CAP - cursor;
+	if (len == 0u)
+		return 0u;
+	memcpy(out, rev + cursor, len);
+	for (k = 0u; k < len; k++)
+		h = (h ^ (u64)(u8)out[k]) * 0x100000001b3ull;
+	*hash_out = h != 0ull ? h : 1ull;
+	return (u8)len;
+}
+
+static inline bool dir_dormant_matches(const struct dir_guard *dg,
+				       const struct super_block *sb, dev_t dev,
+				       u64 ino, u64 path_hash,
+				       const char *path_rel, u8 path_len)
+{
+	if (dg->state != DIR_GUARD_DORMANT || dg->sb != sb || dg->dev != dev)
+		return false;
+	if (path_len != 0u && dg->path_len != 0u)
+		return dg->path_hash == path_hash && dg->path_len == path_len &&
+		       memcmp(dg->path_rel, path_rel, path_len) == 0;
+	return ino != 0ull && dg->ino != 0ull && dg->ino == ino;
+}
+
+static inline void stat_retire_dormant_locked(struct stat_guard *sg)
+{
+	sg->state = DIR_GUARD_RETIRING;
+	sg->sb = NULL;
+	sg->dev = 0;
+	sg->ino = 0ull;
+	if (g_stat_dormant_n != 0u)
+		WRITE_ONCE(g_stat_dormant_n, g_stat_dormant_n - 1u);
 }
 
 static inline void dir_schedule_rebuild(struct dir_guard *g,
@@ -267,6 +767,8 @@ static noinline bool dir_walk_fallback(struct dir_guard *g,
 
 	if (set == NULL || parent == NULL || last == NULL ||
 	    last->name == NULL || last->len == 0u || last->len > TOSYA_NAME_MAX)
+		return false;
+	if (unlikely(dir_storage_daemon_exempt(g)))
 		return false;
 
 	if (likely(!ci))
@@ -610,7 +1112,7 @@ static bool tosya_dir_write_forbidden(struct inode *dir,
 
 	if (name == NULL || name->len == 0u)
 		return false;
-	g = dir_guard_of(dir);
+	g = dir_guard_of_chain(dir);
 	if (g == NULL)
 		return false;
 	if (dir_name_is_mask_syntax(name->name, name->len))
@@ -648,7 +1150,57 @@ bool tosya_dir_rename_forbidden(struct dentry *old_dentry,
 	       tosya_dir_dentry_write_forbidden(new_dentry);
 }
 
+bool tosya_dir_ext_create_forbidden(const struct dentry *parent,
+				    const struct dentry *dentry)
+{
+	struct inode *dir;
+	struct dir_guard *g;
+
+	if (parent == NULL || dentry == NULL)
+		return false;
+	dir = d_backing_inode(parent);
+	g = dir_guard_of_chain(dir);
+	if (g == NULL || READ_ONCE(dir->i_op) == &g->iop)
+		return false;
+	return tosya_dir_write_forbidden(dir, parent, &dentry->d_name);
+}
+
 #ifdef __KERNEL__
+void tosya_dir_set_ext_open_perm(bool active)
+{
+	WRITE_ONCE(g_dir_ext_open_perm, active);
+}
+
+bool tosya_dir_ext_open_perm_denied(struct inode *dir, int mask)
+{
+	struct dir_guard *g;
+	unsigned long *p;
+	unsigned long old_f;
+	u32 app;
+
+	if (!READ_ONCE(g_dir_ext_open_perm) ||
+	    (mask & (MAY_WRITE | MAY_EXEC)) != (MAY_WRITE | MAY_EXEC) ||
+	    dir == NULL)
+		return false;
+	g = dir_guard_of_chain(dir);
+	if (g == NULL || READ_ONCE(dir->i_op) == &g->iop)
+		return false;
+	p = (unsigned long *)&task_thread_info(current)->flags;
+	old_f = READ_ONCE(*p);
+	if ((old_f & TOSYA_TAG_EXT_CREATE_DENY) == 0ul)
+		return false;
+	while ((old_f & TOSYA_TAG_EXT_CREATE_DENY) != 0ul &&
+	       cmpxchg(p, old_f, old_f & ~TOSYA_TAG_EXT_CREATE_DENY) != old_f)
+		old_f = READ_ONCE(*p);
+	if (dir_storage_daemon_exempt(g))
+		return false;
+	app = dir_caller_app();
+	if (app == POLICY_ID_NONE)
+		return false;
+	return app < TOSYA_APP_SPAN ? tosya_caller_active(g_dir_callers, app) :
+				      READ_ONCE(tosya_fast.dir_has_wild) != 0u;
+}
+
 static noinline struct dentry *
 tosya_dir_materialize_mask_locked(struct dentry *parent, struct inode *dir,
 				  const struct inode_operations *orig,
@@ -657,7 +1209,8 @@ tosya_dir_materialize_mask_locked(struct dentry *parent, struct inode *dir,
 	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(wq);
 	struct dentry *d, *res;
 
-	if (orig == NULL || orig->lookup == NULL || parent == NULL ||
+	if (orig == NULL || orig->lookup == NULL ||
+	    unlikely(orig->lookup == tosya_iop_lookup) || parent == NULL ||
 	    dir == NULL)
 		return NULL;
 	if (unlikely(IS_DEADDIR(dir)))
@@ -684,14 +1237,11 @@ tosya_dir_materialize_mask_locked(struct dentry *parent, struct inode *dir,
 static struct dentry *tosya_iop_lookup(struct inode *dir, struct dentry *dentry,
 				       unsigned int flags)
 {
-	struct dir_guard *g = dir_guard_of(dir);
-	const struct inode_operations *orig;
+	struct dir_guard *g = dir_guard_of_chain(dir);
+	const struct inode_operations *orig = dir_orig_iop_of(dir, g);
 	const u32 app = dir_caller_app();
 
-	if (g == NULL)
-		return ERR_PTR(-ENOENT);
-	orig = READ_ONCE(g->orig);
-	if (app != POLICY_ID_NONE && dentry != NULL) {
+	if (g != NULL && app != POLICY_ID_NONE && dentry != NULL) {
 #ifdef __KERNEL__
 		u8 mask_buf[TOSYA_NAME_MAX + 1];
 		bool can_buf = false;
@@ -716,8 +1266,10 @@ static struct dentry *tosya_iop_lookup(struct inode *dir, struct dentry *dentry,
 		if (hit) {
 #ifdef __KERNEL__
 			if (likely(can_buf) && orig != NULL &&
-			    orig->lookup != NULL && dentry->d_parent != NULL &&
-			    !in_atomic() && !irqs_disabled()) {
+			    orig->lookup != NULL &&
+			    likely(orig->lookup != tosya_iop_lookup) &&
+			    dentry->d_parent != NULL && !in_atomic() &&
+			    !irqs_disabled()) {
 				struct qstr masked = dentry->d_name;
 				struct dentry *md;
 
@@ -735,7 +1287,8 @@ static struct dentry *tosya_iop_lookup(struct inode *dir, struct dentry *dentry,
 			return NULL;
 		}
 	}
-	if (orig == NULL || orig->lookup == NULL)
+	if (orig == NULL || orig->lookup == NULL ||
+	    unlikely(orig->lookup == tosya_iop_lookup))
 		return ERR_PTR(-EOPNOTSUPP);
 	return orig->lookup(dir, dentry, flags);
 }
@@ -820,18 +1373,18 @@ tosya_dir_lookup_fast(void *nd, void *a1, void *a2, struct dir_guard *g,
 		last->hash = mask_hash;
 	}
 	d = orig_fn(nd, a1, a2);
-	if (unlikely(hit && d == NULL)) {
-		const bool in_rcu =
+	if (unlikely(hit && d == NULL && READ_ONCE(g->iop_installed) != 0u)) {
+		const bool no_slow =
 			flags_off == 0u ||
 			(READ_ONCE(*(unsigned int *)((u8 *)nd +
 						     (flags_off & ~3u))) &
-			 LOOKUP_RCU) != 0u;
+			 (LOOKUP_RCU | LOOKUP_CACHED)) != 0u;
 		struct qstr masked;
 		struct inode *dir;
 
 		parent = READ_ONCE(*(struct dentry **)((u8 *)nd + dentry_off));
 		dir = parent != NULL ? d_backing_inode(parent) : NULL;
-		if (likely(can_buf) && !in_rcu && parent != NULL &&
+		if (likely(can_buf) && !no_slow && parent != NULL &&
 		    dir != NULL && !in_atomic() && !irqs_disabled()) {
 			masked.name = mask_buf;
 			masked.len = last->len;
@@ -876,7 +1429,8 @@ noinline struct dentry *__nocfi tosya_dir_d_lookup_rcu(
 	struct dentry *d;
 
 	if (parent == NULL || name == NULL || name->name == NULL ||
-	    name->len > TOSYA_NAME_MAX)
+	    name->len > TOSYA_NAME_MAX ||
+	    unlikely(dir_name_is_mask_syntax(name->name, name->len)))
 		return orig_fn(parent, name, seqp);
 
 	masked = *name;
@@ -894,6 +1448,27 @@ noinline struct dentry *__nocfi tosya_dir_d_lookup_rcu(
 	return d;
 }
 
+static inline void dir_note_ext_create(struct dir_guard *g, bool deny)
+{
+	unsigned long *p;
+	unsigned long old_f, new_f;
+
+	if (likely(!READ_ONCE(g_dir_ext_open_perm) || g == NULL ||
+		   g->inode == NULL || READ_ONCE(g->inode->i_op) == &g->iop))
+		return;
+	p = (unsigned long *)&task_thread_info(current)->flags;
+	old_f = READ_ONCE(*p);
+	for (;;) {
+		new_f = deny ? (old_f | TOSYA_TAG_EXT_CREATE_DENY) :
+			       (old_f & ~TOSYA_TAG_EXT_CREATE_DENY);
+		if (new_f == old_f)
+			break;
+		if (cmpxchg(p, old_f, new_f) == old_f)
+			break;
+		old_f = READ_ONCE(*p);
+	}
+}
+
 /*
  * Guarded d_lookup() / __d_lookup() slow path: neither target sleeps or escapes
  * @name->name (d_lookup wraps __d_lookup in a rename_lock seqlock loop, and
@@ -909,21 +1484,29 @@ noinline struct dentry *__nocfi tosya_dir_d_lookup(
 	const u8 *mask_bytes;
 	u32 mask_hash;
 	struct dentry *d;
+	bool hit;
 
 	if (parent == NULL || name == NULL || name->name == NULL ||
-	    name->len > TOSYA_NAME_MAX)
+	    name->len > TOSYA_NAME_MAX) {
+		dir_note_ext_create(g, false);
 		return orig_fn(parent, name);
+	}
+	if (unlikely(dir_name_is_mask_syntax(name->name, name->len))) {
+		dir_note_ext_create(g, true);
+		return orig_fn(parent, name);
+	}
 
 	masked = *name;
 	rcu_read_lock();
 	mask_bytes = masked.name;
 	mask_hash = masked.hash;
-	(void)dir_walk_guarded(g, parent, app, &masked, &mask_bytes,
+	hit = dir_walk_guarded(g, parent, app, &masked, &mask_bytes,
 			       &mask_hash);
 	if (likely(mask_bytes != NULL)) {
 		masked.name = mask_bytes;
 		masked.hash = mask_hash;
 	}
+	dir_note_ext_create(g, hit);
 	d = orig_fn(parent, &masked);
 	rcu_read_unlock();
 	return d;
@@ -944,17 +1527,23 @@ noinline struct dentry *__nocfi tosya_dir_d_alloc_parallel(
 	struct qstr masked;
 	const u8 *mask_bytes;
 	u32 mask_hash;
-	bool can_buf;
+	bool can_buf, hit;
 
 	if (parent == NULL || name == NULL || name->name == NULL ||
-	    name->len > TOSYA_NAME_MAX)
+	    name->len > TOSYA_NAME_MAX) {
+		dir_note_ext_create(g, false);
 		return orig_fn(parent, name, wq);
+	}
+	if (unlikely(dir_name_is_mask_syntax(name->name, name->len))) {
+		dir_note_ext_create(g, true);
+		return orig_fn(parent, name, wq);
+	}
 
 	masked = *name;
 	rcu_read_lock();
 	mask_bytes = masked.name;
 	mask_hash = masked.hash;
-	(void)dir_walk_guarded(g, parent, app, &masked, &mask_bytes,
+	hit = dir_walk_guarded(g, parent, app, &masked, &mask_bytes,
 			       &mask_hash);
 	can_buf = mask_bytes != NULL;
 	if (likely(can_buf)) {
@@ -962,6 +1551,7 @@ noinline struct dentry *__nocfi tosya_dir_d_alloc_parallel(
 		mask_buf[masked.len] = '\0';
 	}
 	rcu_read_unlock();
+	dir_note_ext_create(g, hit);
 
 	if (unlikely(!can_buf))
 		return orig_fn(parent, name, wq);
@@ -984,13 +1574,10 @@ static int tosya_iop_atomic_open(struct inode *dir, struct dentry *dentry,
 				 struct file *file, unsigned int flags,
 				 umode_t mode)
 {
-	struct dir_guard *g = dir_guard_of(dir);
-	const struct inode_operations *orig;
+	struct dir_guard *g = dir_guard_of_chain(dir);
+	const struct inode_operations *orig = dir_orig_iop_of(dir, g);
 
-	if (g == NULL)
-		return -ENOENT;
-	orig = READ_ONCE(g->orig);
-	if (dentry != NULL) {
+	if (g != NULL && dentry != NULL) {
 		if ((flags & O_CREAT) &&
 		    tosya_dir_write_forbidden(dir, dentry->d_parent,
 					      &dentry->d_name))
@@ -1013,7 +1600,8 @@ static int tosya_iop_atomic_open(struct inode *dir, struct dentry *dentry,
 			}
 		}
 	}
-	if (orig == NULL || orig->atomic_open == NULL)
+	if (orig == NULL || orig->atomic_open == NULL ||
+	    unlikely(orig->atomic_open == tosya_iop_atomic_open))
 		return -EOPNOTSUPP;
 	return orig->atomic_open(dir, dentry, file, flags, mode);
 }
@@ -1030,16 +1618,14 @@ static int tosya_iop_create(struct inode *dir, struct dentry *dentry,
 			    umode_t mode, bool excl)
 #endif
 {
-	struct dir_guard *g = dir_guard_of(dir);
-	const struct inode_operations *orig;
+	struct dir_guard *g = dir_guard_of_chain(dir);
+	const struct inode_operations *orig = dir_orig_iop_of(dir, g);
 
-	if (g == NULL)
-		return -ENOENT;
-	orig = READ_ONCE(g->orig);
-	if (dentry != NULL &&
+	if (g != NULL && dentry != NULL &&
 	    tosya_dir_write_forbidden(dir, dentry->d_parent, &dentry->d_name))
 		return -EACCES;
-	if (orig == NULL || orig->create == NULL)
+	if (orig == NULL || orig->create == NULL ||
+	    unlikely(orig->create == tosya_iop_create))
 		return -EOPNOTSUPP;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 	return orig->create(idmap, dir, dentry, mode, excl);
@@ -1065,24 +1651,18 @@ static int tosya_iop_mkdir(struct inode *dir, struct dentry *dentry,
 			   umode_t mode)
 #endif
 {
-	struct dir_guard *g = dir_guard_of(dir);
-	const struct inode_operations *orig;
+	struct dir_guard *g = dir_guard_of_chain(dir);
+	const struct inode_operations *orig = dir_orig_iop_of(dir, g);
 
-	if (g == NULL)
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
-		return ERR_PTR(-ENOENT);
-#else
-		return -ENOENT;
-#endif
-	orig = READ_ONCE(g->orig);
-	if (dentry != NULL &&
+	if (g != NULL && dentry != NULL &&
 	    tosya_dir_write_forbidden(dir, dentry->d_parent, &dentry->d_name))
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
 		return ERR_PTR(-EACCES);
 #else
 		return -EACCES;
 #endif
-	if (orig == NULL || orig->mkdir == NULL)
+	if (orig == NULL || orig->mkdir == NULL ||
+	    unlikely(orig->mkdir == tosya_iop_mkdir))
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
 		return ERR_PTR(-EOPNOTSUPP);
 #else
@@ -1108,16 +1688,14 @@ static int tosya_iop_mknod(struct inode *dir, struct dentry *dentry,
 			   umode_t mode, dev_t rdev)
 #endif
 {
-	struct dir_guard *g = dir_guard_of(dir);
-	const struct inode_operations *orig;
+	struct dir_guard *g = dir_guard_of_chain(dir);
+	const struct inode_operations *orig = dir_orig_iop_of(dir, g);
 
-	if (g == NULL)
-		return -ENOENT;
-	orig = READ_ONCE(g->orig);
-	if (dentry != NULL &&
+	if (g != NULL && dentry != NULL &&
 	    tosya_dir_write_forbidden(dir, dentry->d_parent, &dentry->d_name))
 		return -EACCES;
-	if (orig == NULL || orig->mknod == NULL)
+	if (orig == NULL || orig->mknod == NULL ||
+	    unlikely(orig->mknod == tosya_iop_mknod))
 		return -EOPNOTSUPP;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 	return orig->mknod(idmap, dir, dentry, mode, rdev);
@@ -1140,16 +1718,14 @@ static int tosya_iop_symlink(struct inode *dir, struct dentry *dentry,
 			     const char *symname)
 #endif
 {
-	struct dir_guard *g = dir_guard_of(dir);
-	const struct inode_operations *orig;
+	struct dir_guard *g = dir_guard_of_chain(dir);
+	const struct inode_operations *orig = dir_orig_iop_of(dir, g);
 
-	if (g == NULL)
-		return -ENOENT;
-	orig = READ_ONCE(g->orig);
-	if (dentry != NULL &&
+	if (g != NULL && dentry != NULL &&
 	    tosya_dir_write_forbidden(dir, dentry->d_parent, &dentry->d_name))
 		return -EACCES;
-	if (orig == NULL || orig->symlink == NULL)
+	if (orig == NULL || orig->symlink == NULL ||
+	    unlikely(orig->symlink == tosya_iop_symlink))
 		return -EOPNOTSUPP;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 	return orig->symlink(idmap, dir, dentry, symname);
@@ -1163,16 +1739,14 @@ static int tosya_iop_symlink(struct inode *dir, struct dentry *dentry,
 static int tosya_iop_link(struct dentry *old_dentry, struct inode *dir,
 			  struct dentry *dentry)
 {
-	struct dir_guard *g = dir_guard_of(dir);
-	const struct inode_operations *orig;
+	struct dir_guard *g = dir_guard_of_chain(dir);
+	const struct inode_operations *orig = dir_orig_iop_of(dir, g);
 
-	if (g == NULL)
-		return -ENOENT;
-	orig = READ_ONCE(g->orig);
-	if (dentry != NULL &&
+	if (g != NULL && dentry != NULL &&
 	    tosya_dir_write_forbidden(dir, dentry->d_parent, &dentry->d_name))
 		return -EACCES;
-	if (orig == NULL || orig->link == NULL)
+	if (orig == NULL || orig->link == NULL ||
+	    unlikely(orig->link == tosya_iop_link))
 		return -EOPNOTSUPP;
 	return orig->link(old_dentry, dir, dentry);
 }
@@ -1192,15 +1766,13 @@ static int tosya_iop_rename(struct inode *old_dir, struct dentry *old_dentry,
 			    unsigned int flags)
 #endif
 {
-	struct dir_guard *g = dir_guard_of(old_dir);
-	const struct inode_operations *orig;
+	struct dir_guard *g = dir_guard_of_chain(old_dir);
+	const struct inode_operations *orig = dir_orig_iop_of(old_dir, g);
 
-	if (g == NULL)
-		return -ENOENT;
-	orig = READ_ONCE(g->orig);
 	if (tosya_dir_rename_forbidden(old_dentry, new_dentry))
 		return -EACCES;
-	if (orig == NULL || orig->rename == NULL)
+	if (orig == NULL || orig->rename == NULL ||
+	    unlikely(orig->rename == tosya_iop_rename))
 		return -EOPNOTSUPP;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
 	return orig->rename(idmap, old_dir, old_dentry, new_dir, new_dentry,
@@ -1240,7 +1812,9 @@ static int __nocfi tosya_call_orig_getattr(struct mnt_idmap *idmap,
 {
 	struct inode *inode = d_backing_inode(path->dentry);
 
-	if (orig != NULL && orig->getattr != NULL)
+	if (orig != NULL && orig->getattr != NULL &&
+	    likely(orig->getattr != tosya_iop_getattr &&
+		   orig->getattr != tosya_stat_getattr))
 		return orig->getattr(idmap, path, stat, request_mask,
 				     query_flags);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
@@ -1264,7 +1838,9 @@ static int __nocfi tosya_call_orig_getattr(struct user_namespace *mnt_userns,
 {
 	struct inode *inode = d_backing_inode(path->dentry);
 
-	if (orig != NULL && orig->getattr != NULL)
+	if (orig != NULL && orig->getattr != NULL &&
+	    likely(orig->getattr != tosya_iop_getattr &&
+		   orig->getattr != tosya_stat_getattr))
 		return orig->getattr(mnt_userns, path, stat, request_mask,
 				     query_flags);
 	generic_fillattr(mnt_userns, inode, stat);
@@ -1283,7 +1859,9 @@ static int __nocfi tosya_call_orig_getattr(const struct path *path,
 {
 	struct inode *inode = d_backing_inode(path->dentry);
 
-	if (orig != NULL && orig->getattr != NULL)
+	if (orig != NULL && orig->getattr != NULL &&
+	    likely(orig->getattr != tosya_iop_getattr &&
+		   orig->getattr != tosya_stat_getattr))
 		return orig->getattr(path, stat, request_mask, query_flags);
 	generic_fillattr(inode, stat);
 	return 0;
@@ -1296,8 +1874,7 @@ static int __nocfi tosya_iop_getattr(const struct path *path,
 {
 	struct inode *inode = d_backing_inode(path->dentry);
 	struct dir_guard *g = dir_guard_of_chain(inode);
-	const struct inode_operations *orig = g != NULL ? READ_ONCE(g->orig) :
-							  NULL;
+	const struct inode_operations *orig = dir_orig_iop_of(inode, g);
 	int rc;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
@@ -1339,8 +1916,9 @@ static int __nocfi tosya_stat_getattr(const struct path *path,
 {
 	struct inode *inode = d_backing_inode(path->dentry);
 	struct stat_guard *sg = stat_guard_of(inode);
-	const struct inode_operations *orig = sg != NULL ? READ_ONCE(sg->orig) :
-							   NULL;
+	const struct inode_operations *orig =
+		sg != NULL ? READ_ONCE(sg->orig) :
+			     dir_fallback_native_iop(inode);
 	int rc;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
@@ -1420,52 +1998,53 @@ static tosya_filldir_ret_t __nocfi tosya_readdir_actor(struct dir_context *ctx,
 				     d_type);
 }
 
-static inline struct dir_guard *dir_guard_of_file(struct file *file)
-{
-	const struct file_operations *fop;
-	unsigned long base, off;
-
-	if (file == NULL)
-		return NULL;
-	fop = READ_ONCE(file->f_op);
-	base = (unsigned long)g_dir_pool;
-	off = (unsigned long)fop - base;
-	if (off >= offsetof(struct dir_guard, fop) &&
-	    off < READ_ONCE(g_dir_pool_bytes))
-		return container_of(fop, struct dir_guard, fop);
-	return dir_guard_of_chain(file_inode(file));
-}
-
 static int __nocfi tosya_dir_iterate_common(struct file *file,
 					    struct dir_context *ctx,
-					    bool shared)
+					    bool shared, u32 slot)
 {
-	struct dir_guard *g = dir_guard_of_file(file);
-	const struct file_operations *orig_fop;
+	const struct file_operations *orig_fop =
+		READ_ONCE(g_dir_fops[slot].native);
+	struct dir_guard *g;
 	u32 app;
 	bool ruled;
 	struct tosya_readdir_ctx rctx;
 	int rc;
 
-	if (g == NULL)
-		return -ENOENT;
-	orig_fop = READ_ONCE(g->orig_fop);
-	if (orig_fop == NULL)
+	if (unlikely(orig_fop == NULL || file == NULL))
 		return -EOPNOTSUPP;
+	g = dir_guard_of_chain(file_inode(file));
+	if (g == NULL) {
+		if (shared) {
+			if (orig_fop->iterate_shared == NULL ||
+			    unlikely(dir_fop_is_tosya(orig_fop)))
+				return -EOPNOTSUPP;
+			return orig_fop->iterate_shared(file, ctx);
+		}
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+		if (orig_fop->iterate == NULL ||
+		    unlikely(dir_fop_is_tosya(orig_fop)))
+			return -EOPNOTSUPP;
+		return orig_fop->iterate(file, ctx);
+#else
+		return -EOPNOTSUPP;
+#endif
+	}
 	app = dir_caller_app();
-	ruled = app != POLICY_ID_NONE &&
+	ruled = app != POLICY_ID_NONE && !dir_storage_daemon_exempt(g) &&
 		(app < TOSYA_APP_SPAN ?
 			 tosya_caller_active(g_dir_callers, app) :
 			 READ_ONCE(tosya_fast.dir_has_wild) != 0u);
 	if (!ruled || file->f_path.dentry == NULL || ctx == NULL ||
 	    ctx->actor == NULL) {
 		if (shared) {
-			if (orig_fop->iterate_shared == NULL)
+			if (orig_fop->iterate_shared == NULL ||
+			    unlikely(dir_fop_is_tosya(orig_fop)))
 				return -EOPNOTSUPP;
 			return orig_fop->iterate_shared(file, ctx);
 		}
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
-		if (orig_fop->iterate == NULL)
+		if (orig_fop->iterate == NULL ||
+		    unlikely(dir_fop_is_tosya(orig_fop)))
 			return -EOPNOTSUPP;
 		return orig_fop->iterate(file, ctx);
 #else
@@ -1490,14 +2069,16 @@ static int __nocfi tosya_dir_iterate_common(struct file *file,
 		const bool prev_rd = tosya_tag_readdir_enter();
 
 		if (shared) {
-			if (orig_fop->iterate_shared == NULL) {
+			if (orig_fop->iterate_shared == NULL ||
+			    unlikely(dir_fop_is_tosya(orig_fop))) {
 				tosya_tag_readdir_exit(prev_rd);
 				return -EOPNOTSUPP;
 			}
 			rc = orig_fop->iterate_shared(file, &rctx.ctx);
 		} else {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
-			if (orig_fop->iterate == NULL) {
+			if (orig_fop->iterate == NULL ||
+			    unlikely(dir_fop_is_tosya(orig_fop))) {
 				tosya_tag_readdir_exit(prev_rd);
 				return -EOPNOTSUPP;
 			}
@@ -1513,28 +2094,157 @@ static int __nocfi tosya_dir_iterate_common(struct file *file,
 	return rc;
 }
 
-static int __nocfi tosya_dir_iterate_shared(struct file *file,
-					    struct dir_context *ctx)
-{
-	return tosya_dir_iterate_common(file, ctx, true);
-}
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+#define DIR_FOP_CALLBACKS(n)                                             \
+	static int tosya_dir_iterate_shared_##n(struct file *file,       \
+						struct dir_context *ctx) \
+	{                                                                \
+		return tosya_dir_iterate_common(file, ctx, true, n);     \
+	}                                                                \
+	static int tosya_dir_iterate_##n(struct file *file,              \
+					 struct dir_context *ctx)        \
+	{                                                                \
+		return tosya_dir_iterate_common(file, ctx, false, n);    \
+	}
+#else
+#define DIR_FOP_CALLBACKS(n)                                             \
+	static int tosya_dir_iterate_shared_##n(struct file *file,       \
+						struct dir_context *ctx) \
+	{                                                                \
+		return tosya_dir_iterate_common(file, ctx, true, n);     \
+	}
+#endif
+// clang-format off
+#define DIR_FOP_SLOT_LIST(X)                                             \
+	X(0)  X(1)  X(2)  X(3)  X(4)  X(5)  X(6)  X(7)                  \
+	X(8)  X(9)  X(10) X(11) X(12) X(13) X(14) X(15)                 \
+	X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23)                 \
+	X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31)
+// clang-format on
+DIR_FOP_SLOT_LIST(DIR_FOP_CALLBACKS)
+#undef DIR_FOP_CALLBACKS
+
+#define DIR_ITERATE_SHARED_ENTRY(n) tosya_dir_iterate_shared_##n,
+static int (*const g_dir_iterate_shared[DIR_FOP_SLOTS])(
+	struct file *,
+	struct dir_context *) = { DIR_FOP_SLOT_LIST(DIR_ITERATE_SHARED_ENTRY) };
+#undef DIR_ITERATE_SHARED_ENTRY
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
-static int __nocfi tosya_dir_iterate(struct file *file, struct dir_context *ctx)
-{
-	return tosya_dir_iterate_common(file, ctx, false);
-}
+#define DIR_ITERATE_ENTRY(n) tosya_dir_iterate_##n,
+static int (*const g_dir_iterate[DIR_FOP_SLOTS])(struct file *,
+						 struct dir_context *) = {
+	DIR_FOP_SLOT_LIST(DIR_ITERATE_ENTRY)
+};
+#undef DIR_ITERATE_ENTRY
 #endif
+#undef DIR_FOP_SLOT_LIST
+
+static bool dir_fop_cb_is_tosya(const struct file_operations *fop)
+{
+	const u32 used = smp_load_acquire(&g_dir_fops_used);
+	u32 i;
+
+	for (i = 0u; i < used && i < DIR_FOP_SLOTS; i++) {
+		if (fop->iterate_shared == g_dir_iterate_shared[i])
+			return true;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+		if (fop->iterate == g_dir_iterate[i])
+			return true;
+#endif
+	}
+	return false;
+}
+
+int __nocfi tosya_dir_iterate_file(struct file *file, struct dir_context *ctx,
+				   struct dir_guard *g, u32 app,
+				   int (*orig_fn)(struct file *,
+						  struct dir_context *))
+{
+	struct tosya_readdir_ctx rctx;
+	bool prev_rd;
+	int rc;
+
+	if (unlikely(orig_fn == NULL))
+		return -EOPNOTSUPP;
+	if (g == NULL || file == NULL || file->f_path.dentry == NULL ||
+	    ctx == NULL || ctx->actor == NULL || dir_storage_daemon_exempt(g))
+		return orig_fn(file, ctx);
+
+	rctx.ctx.actor = tosya_readdir_actor;
+	rctx.ctx.pos = ctx->pos;
+	rctx.orig_ctx = ctx;
+	rctx.guard = g;
+	rctx.parent = file->f_path.dentry;
+	rctx.app = app;
+
+	prev_rd = tosya_tag_readdir_enter();
+	rc = orig_fn(file, &rctx.ctx);
+	tosya_tag_readdir_exit(prev_rd);
+	ctx->pos = rctx.ctx.pos;
+	return rc;
+}
+
+static const struct file_operations *
+dir_guard_get_fop(const struct inode *inode,
+		  const struct file_operations *orig_fop)
+{
+	const struct file_operations *out = NULL;
+	struct module *sb_owner = (inode != NULL && inode->i_sb != NULL &&
+				   inode->i_sb->s_type != NULL) ?
+					  inode->i_sb->s_type->owner :
+					  NULL;
+	u32 i;
+
+	spin_lock(&g_dir_fops_lock);
+	for (i = 0u; i < g_dir_fops_used; i++) {
+		if (g_dir_fops[i].native == orig_fop) {
+			out = &g_dir_fops[i].ops;
+			goto out_unlock;
+		}
+	}
+	if (i >= DIR_FOP_SLOTS)
+		goto out_unlock;
+	if (!g_dir_fops_pinned) {
+		if (!try_module_get(THIS_MODULE))
+			goto out_unlock;
+		g_dir_fops_pinned = true;
+	}
+	if (orig_fop->owner != NULL && orig_fop->owner != THIS_MODULE &&
+	    !try_module_get(orig_fop->owner))
+		goto out_unlock;
+	if (sb_owner != NULL && sb_owner != THIS_MODULE &&
+	    sb_owner != orig_fop->owner && !try_module_get(sb_owner)) {
+		if (orig_fop->owner != NULL && orig_fop->owner != THIS_MODULE)
+			module_put(orig_fop->owner);
+		goto out_unlock;
+	}
+	g_dir_fops[i].native = orig_fop;
+	g_dir_fops[i].ops = *orig_fop;
+	g_dir_fops[i].ops.owner = THIS_MODULE;
+	if (orig_fop->iterate_shared != NULL)
+		g_dir_fops[i].ops.iterate_shared = g_dir_iterate_shared[i];
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+	if (orig_fop->iterate != NULL)
+		g_dir_fops[i].ops.iterate = g_dir_iterate[i];
+#endif
+	smp_store_release(&g_dir_fops_used, i + 1u);
+	out = &g_dir_fops[i].ops;
+out_unlock:
+	spin_unlock(&g_dir_fops_lock);
+	return out;
+}
 
 static void dir_guard_attach_fop_locked(struct dir_guard *g,
 					struct inode *inode)
 {
-	const struct file_operations *orig_fop;
+	const struct file_operations *orig_fop, *wrap_fop;
 
-	if (g->filter_readdir == 0u || inode == NULL)
+	if (g->filter_readdir == 0u || inode == NULL ||
+	    tosya_iterate_dir_ready())
 		return;
 	orig_fop = READ_ONCE(inode->i_fop);
-	if (orig_fop == NULL || orig_fop == &g->fop)
+	if (!dir_fop_is_native(inode, orig_fop))
 		return;
 	if (orig_fop->iterate_shared == NULL
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
@@ -1542,20 +2252,43 @@ static void dir_guard_attach_fop_locked(struct dir_guard *g,
 #endif
 	)
 		return;
-	if (g->orig_fop != orig_fop) {
-		g->orig_fop = orig_fop;
-		g->fop = *orig_fop;
-		if (orig_fop->iterate_shared != NULL)
-			g->fop.iterate_shared = tosya_dir_iterate_shared;
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
-		else
-			g->fop.iterate = tosya_dir_iterate;
-#endif
-	}
+	wrap_fop = dir_guard_get_fop(inode, orig_fop);
+	if (wrap_fop == NULL)
+		return;
+	g->orig_fop = orig_fop;
+	g->installed_fop = wrap_fop;
 	smp_wmb();
-	WRITE_ONCE(inode->i_fop, &g->fop);
+	(void)dir_fop_cmpxchg(&inode->i_fop, orig_fop, wrap_fop);
 }
 #endif /* __KERNEL__ */
+
+/*
+ * Restore a LIVE FUSE-BPF directory guard strictly when fuse_init_dir() reset
+ * inode->i_op (and inode->i_fop) back to the exact original FUSE tables saved
+ * at installation time. Never overwrites g->orig or wraps external modules
+ * (such as Kasumi) that chained on top of &g->iop / installed_fop.
+ */
+static bool dir_guard_restore_live_locked(struct dir_guard *g,
+					  struct inode *inode)
+{
+	bool restored = false;
+
+	if (inode == NULL || inode->i_sb == NULL ||
+	    inode->i_sb->s_magic != FUSE_SUPER_MAGIC)
+		return false;
+	if (g->iop_installed != 0u && g->orig != NULL &&
+	    READ_ONCE(inode->i_op) == g->orig &&
+	    dir_iop_cmpxchg(&inode->i_op, g->orig, &g->iop) == g->orig)
+		restored = true;
+#ifdef __KERNEL__
+	if (!tosya_iterate_dir_ready() && g->filter_readdir != 0u &&
+	    g->orig_fop != NULL && g->installed_fop != NULL &&
+	    READ_ONCE(inode->i_fop) == g->orig_fop)
+		(void)dir_fop_cmpxchg(&inode->i_fop, g->orig_fop,
+				      g->installed_fop);
+#endif
+	return restored;
+}
 
 #ifdef __KERNEL__
 bool tosya_dir_compat_reject(const struct dentry *dentry,
@@ -1591,39 +2324,50 @@ static int __nocfi tosya_iop_permission(struct user_namespace *mnt_userns,
 static int __nocfi tosya_iop_permission(struct inode *inode, int mask)
 #endif
 {
-	struct dir_guard *g = dir_guard_of(inode);
-	const struct inode_operations *orig;
+	struct dir_guard *g = dir_guard_of_chain(inode);
+	const struct inode_operations *orig = dir_orig_iop_of(inode, g);
 	u32 app;
 	bool ruled;
 	int rc;
 
-	if (g == NULL)
-		return -ESTALE;
-	orig = READ_ONCE(g->orig);
-	app = dir_caller_app();
-	ruled = app < TOSYA_APP_SPAN ?
-			tosya_caller_active(g_dir_callers, app) :
-			app == TOSYA_APP_SPAN &&
-				READ_ONCE(tosya_fast.dir_has_wild);
-	/* may_lookup() retries with references before consulting the dcache. */
-	if ((mask & MAY_NOT_BLOCK) && (mask & MAY_EXEC) && ruled)
-		return -ECHILD;
+	if (g != NULL && orig != NULL) {
+		app = dir_caller_app();
+		ruled = app < TOSYA_APP_SPAN ?
+				tosya_caller_active(g_dir_callers, app) :
+				app == TOSYA_APP_SPAN &&
+					READ_ONCE(tosya_fast.dir_has_wild);
+		/* may_lookup() retries with references before consulting the dcache. */
+		if ((mask & MAY_NOT_BLOCK) && (mask & MAY_EXEC) && ruled)
+			return -ECHILD;
+	} else {
+		ruled = false;
+	}
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-	rc = orig->permission != NULL ? orig->permission(idmap, inode, mask) :
-					generic_permission(idmap, inode, mask);
+	rc = (orig != NULL && orig->permission != NULL &&
+	      likely(orig->permission != tosya_iop_permission)) ?
+		     orig->permission(idmap, inode, mask) :
+		     generic_permission(idmap, inode, mask);
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-	rc = orig->permission != NULL ?
+	rc = (orig != NULL && orig->permission != NULL &&
+	      likely(orig->permission != tosya_iop_permission)) ?
 		     orig->permission(mnt_userns, inode, mask) :
 		     generic_permission(mnt_userns, inode, mask);
 #else
-	rc = orig->permission != NULL ? orig->permission(inode, mask) :
-					generic_permission(inode, mask);
+	rc = (orig != NULL && orig->permission != NULL &&
+	      likely(orig->permission != tosya_iop_permission)) ?
+		     orig->permission(inode, mask) :
+		     generic_permission(inode, mask);
 #endif
 	if (rc != 0 || (mask & MAY_NOT_BLOCK) || !(mask & MAY_EXEC) || !ruled)
 		return rc;
-	/* A reclaimed parent may have a new dentry even while its inode survived.
-	 * Establish comparison before any REF cache lookup, including inline ones. */
-	return tosya_dir_compat_attach_alias(inode);
+	/*
+	 * A reclaimed parent may have a new dentry even while its inode survived.
+	 * Establish comparison before any REF cache lookup, including inline ones.
+	 * Best-effort: never propagate external d_op or slot-cap errors as permission
+	 * denials on legitimate directory accesses.
+	 */
+	(void)tosya_dir_compat_attach_alias(inode);
+	return 0;
 }
 
 struct dentry *__nocfi tosya_dir_compat_lookup(
@@ -1641,6 +2385,63 @@ struct dentry *__nocfi tosya_dir_compat_lookup(
 	return tosya_dir_d_lookup(parent, name, g, app, orig_fn);
 }
 #endif
+
+static inline bool dir_iop_has_tosya_cb(const struct inode_operations *iop)
+{
+	if (iop == NULL)
+		return false;
+	if (iop->lookup == tosya_iop_lookup)
+		return true;
+#ifdef __KERNEL__
+	if (iop->getattr == tosya_iop_getattr ||
+	    iop->getattr == tosya_stat_getattr ||
+	    iop->permission == tosya_iop_permission ||
+	    iop->atomic_open == tosya_iop_atomic_open ||
+	    iop->create == tosya_iop_create || iop->mkdir == tosya_iop_mkdir ||
+	    iop->mknod == tosya_iop_mknod ||
+	    iop->symlink == tosya_iop_symlink || iop->link == tosya_iop_link ||
+	    iop->rename == tosya_iop_rename)
+		return true;
+#endif
+	return false;
+}
+
+enum {
+	DIR_IOP_MODE_NATIVE = 0,
+	DIR_IOP_MODE_EXT_SPLICE = 1,
+	DIR_IOP_MODE_TAG_ONLY = 2,
+};
+
+static int dir_classify_parent_iop(struct inode *inode, bool require_iop,
+				   const struct inode_operations **orig_out,
+				   u8 *mode_out)
+{
+	const struct inode_operations *cur, *lower;
+
+	*orig_out = NULL;
+	*mode_out = DIR_IOP_MODE_NATIVE;
+	if (inode == NULL)
+		return -EINVAL;
+	cur = READ_ONCE(inode->i_op);
+	if (cur == NULL || dir_iop_is_tosya(cur))
+		return -EOPNOTSUPP;
+	if (dir_iop_is_native(inode, cur)) {
+		*orig_out = cur;
+		*mode_out = DIR_IOP_MODE_NATIVE;
+		return 0;
+	}
+	lower = tosya_ext_iop_original(inode);
+	if (!tosya_dir_compat_ready() && lower != NULL &&
+	    dir_iop_is_native(inode, lower)) {
+		*orig_out = lower;
+		*mode_out = DIR_IOP_MODE_EXT_SPLICE;
+		return 0;
+	}
+	if (require_iop || tosya_dir_compat_ready())
+		return -EBUSY;
+	*mode_out = DIR_IOP_MODE_TAG_ONLY;
+	return 0;
+}
 
 static void dir_guard_init_iop(struct dir_guard *g,
 			       const struct inode_operations *orig)
@@ -1690,18 +2491,25 @@ void tosya_dir_evict_inode(struct inode *inode)
 
 	if (inode == NULL)
 		return;
-	g = dir_guard_of(inode);
+	g = dir_guard_of_chain(inode);
 	if (g != NULL) {
+		const u32 slot = (u32)(g - g_dir_pool);
+
 		spin_lock(&g_dir_pool_lock);
 		if (g->state != DIR_GUARD_LIVE || g->inode != inode) {
 			spin_unlock(&g_dir_pool_lock);
 			return;
 		}
-		if (READ_ONCE(inode->i_op) == &g->iop && g->orig != NULL)
-			WRITE_ONCE(inode->i_op, g->orig);
+		dir_idata_clear_guard(inode, slot);
+		if (g->iop_installed != 0u && g->orig != NULL)
+			(void)dir_iop_cmpxchg(&inode->i_op, &g->iop, g->orig);
+		g->iop_installed = 0u;
 #ifdef __KERNEL__
-		if (g->orig_fop != NULL && READ_ONCE(inode->i_fop) == &g->fop)
-			WRITE_ONCE(inode->i_fop, g->orig_fop);
+		if (g->orig_fop != NULL && g->installed_fop != NULL)
+			(void)dir_fop_cmpxchg(&inode->i_fop, g->installed_fop,
+					      g->orig_fop);
+		g->orig_fop = NULL;
+		g->installed_fop = NULL;
 #endif
 		old_idx = rcu_dereference_protected(g->idx, 1);
 		rcu_assign_pointer(g->idx, NULL);
@@ -1713,16 +2521,17 @@ void tosya_dir_evict_inode(struct inode *inode)
 			g->sb = NULL;
 			g->dev = 0;
 			g->ino = 0ull;
-#ifdef __KERNEL__
-			g->orig_fop = NULL;
-#endif
 			g->filter_readdir = 0u;
 			g->stat_kind = DIR_STAT_NONE;
 			g->casefold = 0u;
+			g->path_len = 0u;
+			g->path_hash = 0ull;
 			if (g_dir_live_count > 0u)
 				WRITE_ONCE(g_dir_live_count,
 					   g_dir_live_count - 1u);
 		} else {
+			if (inode->i_ino != 0u)
+				g->ino = inode->i_ino;
 			g->state = DIR_GUARD_DORMANT;
 			WRITE_ONCE(g_dir_dormant_n, g_dir_dormant_n + 1u);
 			if (g_dir_live_count > 0u)
@@ -1736,13 +2545,15 @@ void tosya_dir_evict_inode(struct inode *inode)
 		return;
 	}
 
-	sg = stat_guard_of_fast(inode);
+	sg = stat_guard_of(inode);
 	if (sg == NULL)
 		return;
 	spin_lock(&g_dir_pool_lock);
 	if (sg->state == DIR_GUARD_LIVE && sg->inode == inode) {
-		if (READ_ONCE(inode->i_op) == &sg->iop && sg->orig != NULL)
-			WRITE_ONCE(inode->i_op, sg->orig);
+		dir_idata_clear_stat(inode);
+		if (sg->iop_installed != 0u && sg->orig != NULL)
+			(void)dir_iop_cmpxchg(&inode->i_op, &sg->iop, sg->orig);
+		sg->iop_installed = 0u;
 		sg->inode = NULL;
 		if (READ_ONCE(inode->i_nlink) == 0u) {
 			sg->state = DIR_GUARD_RETIRING;
@@ -1764,36 +2575,23 @@ void tosya_dir_forget_super(struct super_block *sb)
 {
 	u32 i;
 
+#ifdef __KERNEL__
+	tosya_dir_compat_forget_super(sb);
+#endif
 	spin_lock(&g_dir_pool_lock);
 	for (i = 0; i < g_dir_pool_hwm; i++) {
 		struct dir_guard *g = &g_dir_pool[i];
 
 		if (g->sb != sb || g->state != DIR_GUARD_DORMANT)
 			continue;
-		g->state = DIR_GUARD_RETIRING;
-		g->sb = NULL;
-		g->dev = 0;
-		g->ino = 0;
-#ifdef __KERNEL__
-		g->orig_fop = NULL;
-#endif
-		g->filter_readdir = 0u;
-		g->stat_kind = DIR_STAT_NONE;
-		g->casefold = 0u;
-		if (g_dir_dormant_n != 0u)
-			WRITE_ONCE(g_dir_dormant_n, g_dir_dormant_n - 1u);
+		dir_retire_dormant_locked(g);
 	}
 	for (i = 0; i < g_stat_pool_hwm && i < TOSYA_STAT_MAX; i++) {
 		struct stat_guard *sg = &g_stat_pool[i];
 
 		if (sg->sb != sb || sg->state != DIR_GUARD_DORMANT)
 			continue;
-		sg->state = DIR_GUARD_RETIRING;
-		sg->sb = NULL;
-		sg->dev = 0;
-		sg->ino = 0;
-		if (g_stat_dormant_n != 0u)
-			WRITE_ONCE(g_stat_dormant_n, g_stat_dormant_n - 1u);
+		stat_retire_dormant_locked(sg);
 	}
 	spin_unlock(&g_dir_pool_lock);
 }
@@ -1803,96 +2601,245 @@ void tosya_dir_forget_super(struct super_block *sb)
  * is reloaded into icache (unlock_new_inode / d_splice_alias).
  * Lock-order safe: takes only g_dir_pool_lock.
  */
-void tosya_dir_rebind_inode(struct inode *inode)
+bool tosya_dir_rebind_dentry(struct inode *inode, const struct dentry *dentry)
 {
 	const struct inode_operations *orig;
+	char path_rel[DIR_REL_PATH_CAP];
+	u64 path_hash = 0ull;
+	u8 path_len = 0u;
 	u32 hwm, i;
 	dev_t dev;
 	u64 ino;
-#ifdef __KERNEL__
 	bool rebound = false;
-#endif
-	bool matched = false;
 
-	if (inode == NULL || !S_ISDIR(inode->i_mode) ||
-	    (READ_ONCE(g_dir_dormant_n) == 0u &&
-	     READ_ONCE(g_stat_dormant_n) == 0u))
-		return;
-	if (inode->i_sb == NULL)
-		return;
+	if (inode == NULL || !S_ISDIR(inode->i_mode) || inode->i_sb == NULL)
+		return false;
 	orig = READ_ONCE(inode->i_op);
 	if (orig == NULL)
-		return;
+		return false;
+	if (dir_iop_is_tosya(orig)) {
+		struct dir_guard *g;
+
+		if (dentry == NULL)
+			return false;
+		g = dir_guard_of_chain(inode);
+		if (g == NULL)
+			return false;
+		spin_lock(&g_dir_pool_lock);
+		if (g->state == DIR_GUARD_LIVE && g->inode == inode) {
+			if (inode->i_ino != 0ull)
+				g->ino = inode->i_ino;
+			dir_idata_set_guard(inode, (u32)(g - g_dir_pool),
+					    g->filter_readdir != 0u);
+			if (g->casefold == 0u &&
+			    g->salt != (unsigned long)dentry)
+				dir_schedule_rebuild(g, dentry);
+			rebound = true;
+		}
+		spin_unlock(&g_dir_pool_lock);
+		return rebound;
+	}
+	if (READ_ONCE(g_dir_dormant_n) == 0u &&
+	    READ_ONCE(g_stat_dormant_n) == 0u) {
+		if (dir_guard_of(inode) == NULL)
+			return false;
+	} else if (dentry != NULL && READ_ONCE(g_dir_dormant_n) != 0u) {
+		path_len = dir_dentry_rel_path(dentry, path_rel, &path_hash);
+	}
 	dev = inode->i_sb->s_dev;
 	ino = inode->i_ino;
 
 	spin_lock(&g_dir_pool_lock);
+	orig = READ_ONCE(inode->i_op);
+	if (orig == NULL || dir_iop_is_tosya(orig)) {
+		spin_unlock(&g_dir_pool_lock);
+		return false;
+	}
+	hwm = g_dir_pool_hwm;
+	for (i = 0u; i < hwm; i++) {
+		struct dir_guard *g = &g_dir_pool[i];
+
+		if (g->state != DIR_GUARD_LIVE || g->inode != inode)
+			continue;
+		/*
+		 * Android FUSE-BPF fuse_iget_backing() calls fuse_init_dir()
+		 * even on cached live inodes before d_splice_alias(), resetting
+		 * inode->i_op and inode->i_fop back to FUSE defaults (g->orig).
+		 */
+		if (ino != 0ull)
+			g->ino = ino;
+		dir_idata_set_guard(inode, i, g->filter_readdir != 0u);
+		if (dir_guard_restore_live_locked(g, inode))
+			rebound = true;
+		if (dentry != NULL && g->casefold == 0u &&
+		    g->salt != (unsigned long)dentry)
+			dir_schedule_rebuild(g, dentry);
+		spin_unlock(&g_dir_pool_lock);
+#ifdef __KERNEL__
+		if (rebound)
+			tosya_dir_compat_publish_inode(inode, false);
+#endif
+		return rebound;
+	}
+	for (i = 0u; i < g_stat_pool_hwm && i < TOSYA_STAT_MAX; i++) {
+		struct stat_guard *sg = &g_stat_pool[i];
+
+		if (sg->state != DIR_GUARD_LIVE || sg->inode != inode)
+			continue;
+		if (ino != 0ull)
+			sg->ino = ino;
+		spin_unlock(&g_dir_pool_lock);
+		return false;
+	}
 	if (orig->lookup != NULL && READ_ONCE(g_dir_dormant_n) != 0u) {
-		hwm = g_dir_pool_hwm;
+		int dormant_slot = -1;
+
 		for (i = 0u; i < hwm; i++) {
 			struct dir_guard *g = &g_dir_pool[i];
 
-			if (g->state != DIR_GUARD_DORMANT || g->dev != dev ||
-			    g->ino != ino || g->sb != inode->i_sb)
+			if (!dir_dormant_matches(g, inode->i_sb, dev, ino,
+						 path_hash, path_rel, path_len))
 				continue;
-			if (orig == &g->iop) {
-				matched = true;
-				break;
+			if (dormant_slot < 0) {
+				dormant_slot = (int)i;
+			} else {
+				struct dir_guard *dg =
+					&g_dir_pool[dormant_slot];
+
+				WRITE_ONCE(dg->scope,
+					   dir_scope_merge(dg->scope,
+							   g->scope));
+				if (dg->stat_kind == DIR_STAT_NONE &&
+				    g->stat_kind != DIR_STAT_NONE)
+					WRITE_ONCE(dg->stat_kind, g->stat_kind);
+				if (g->filter_readdir != 0u) {
+					dg->filter_readdir = 1u;
+					WRITE_ONCE(dg->casefold, 1u);
+				}
+				if (g->casefold != 0u)
+					WRITE_ONCE(dg->casefold, 1u);
+				dir_retire_dormant_locked(g);
 			}
-			if (g->orig != orig) {
-				g->orig = orig;
-				dir_guard_init_iop(g, orig);
+		}
+		if (dormant_slot >= 0) {
+			struct dir_guard *g = &g_dir_pool[dormant_slot];
+			const bool native_iop = dir_iop_is_native(inode, orig);
+
+			if (!native_iop && tosya_dir_compat_ready()) {
+				spin_unlock(&g_dir_pool_lock);
+				return false;
+			}
+			if (native_iop) {
+				if (g->orig != orig ||
+				    g->iop.lookup != tosya_iop_lookup) {
+					g->orig = orig;
+					dir_record_native_iop_locked(inode,
+								     orig);
+					dir_guard_init_iop(g, orig);
+				}
+#ifdef __KERNEL__
+				if (g->stat_kind == DIR_STAT_USER_DATA)
+					WRITE_ONCE(g->iop.getattr,
+						   tosya_iop_getattr);
+#endif
+			} else {
+				g->orig = NULL;
 			}
 			g->inode = inode;
+			if (ino != 0ull)
+				g->ino = ino;
+			if (path_len != 0u && g->path_len == 0u) {
+				g->path_hash = path_hash;
+				g->path_len = path_len;
+				memcpy(g->path_rel, path_rel, path_len);
+			}
 			g->salt = 0ul;
 			WRITE_ONCE(g->pending_salt, 0ul);
+			g->iop_installed = native_iop ? 1u : 0u;
 			g->state = DIR_GUARD_LIVE;
+			smp_wmb();
+			if (native_iop && dir_iop_cmpxchg(&inode->i_op, orig,
+							  &g->iop) != orig) {
+				g->iop_installed = 0u;
+				g->inode = NULL;
+				g->state = DIR_GUARD_DORMANT;
+				spin_unlock(&g_dir_pool_lock);
+				return false;
+			}
+			dir_idata_set_guard(inode, (u32)dormant_slot,
+					    g->filter_readdir != 0u);
 			WRITE_ONCE(g_dir_live_count, g_dir_live_count + 1u);
 			if (g_dir_dormant_n > 0u)
 				WRITE_ONCE(g_dir_dormant_n,
 					   g_dir_dormant_n - 1u);
+			if (dentry != NULL && g->casefold == 0u)
+				dir_schedule_rebuild(g, dentry);
+			rebound = native_iop;
 #ifdef __KERNEL__
+			g->orig_fop = NULL;
+			g->installed_fop = NULL;
 			dir_guard_attach_fop_locked(g, inode);
 #endif
-			smp_wmb();
-			WRITE_ONCE(inode->i_op, &g->iop);
+			spin_unlock(&g_dir_pool_lock);
 #ifdef __KERNEL__
-			rebound = true;
+			if (rebound)
+				tosya_dir_compat_publish_inode(inode, false);
 #endif
-			matched = true;
-			break;
+			return rebound;
 		}
 	}
-	if (!matched && READ_ONCE(g_stat_dormant_n) != 0u) {
+	if (READ_ONCE(g_stat_dormant_n) != 0u && ino != 0ull &&
+	    dir_iop_is_native(inode, orig)) {
+		int dormant_slot = -1;
+
 		hwm = g_stat_pool_hwm;
 		for (i = 0u; i < hwm && i < TOSYA_STAT_MAX; i++) {
 			struct stat_guard *sg = &g_stat_pool[i];
 
 			if (sg->state != DIR_GUARD_DORMANT || sg->dev != dev ||
-			    sg->ino != ino || sg->sb != inode->i_sb)
+			    sg->ino == 0ull || sg->ino != ino ||
+			    sg->sb != inode->i_sb)
 				continue;
-			if (orig == &sg->iop)
-				break;
-			if (sg->orig != orig) {
+			if (dormant_slot < 0)
+				dormant_slot = (int)i;
+			else
+				stat_retire_dormant_locked(sg);
+		}
+		if (dormant_slot >= 0) {
+			struct stat_guard *sg = &g_stat_pool[dormant_slot];
+
+			if (sg->orig != orig ||
+			    sg->iop.lookup != orig->lookup) {
 				sg->orig = orig;
+				dir_record_native_iop_locked(inode, orig);
 				stat_guard_init_iop(sg, orig);
 			}
 			sg->inode = inode;
+			sg->iop_installed = 1u;
 			sg->state = DIR_GUARD_LIVE;
-			WRITE_ONCE(g_stat_live_count, g_stat_live_count + 1u);
-			if (g_stat_dormant_n > 0u)
-				WRITE_ONCE(g_stat_dormant_n,
-					   g_stat_dormant_n - 1u);
 			smp_wmb();
-			WRITE_ONCE(inode->i_op, &sg->iop);
-			break;
+			if (dir_iop_cmpxchg(&inode->i_op, orig, &sg->iop) ==
+			    orig) {
+				dir_idata_set_stat(inode);
+				WRITE_ONCE(g_stat_live_count,
+					   g_stat_live_count + 1u);
+				if (g_stat_dormant_n > 0u)
+					WRITE_ONCE(g_stat_dormant_n,
+						   g_stat_dormant_n - 1u);
+			} else {
+				sg->iop_installed = 0u;
+				sg->inode = NULL;
+				sg->state = DIR_GUARD_DORMANT;
+			}
 		}
 	}
 	spin_unlock(&g_dir_pool_lock);
-#ifdef __KERNEL__
-	if (rebound)
-		tosya_dir_compat_publish_inode(inode, false);
-#endif
+	return false;
+}
+
+void tosya_dir_rebind_inode(struct inode *inode)
+{
+	(void)tosya_dir_rebind_dentry(inode, NULL);
 }
 
 void dir_rebuild_pending(void)
@@ -2020,6 +2967,8 @@ int dir_guard_add_inode_ex(struct inode *inode, struct dentry *dentry,
 						DCACHE_OP_HASH) != 0u);
 	struct dir_index *free_ix = NULL;
 	int slot = -1;
+	int dormant_slot = -1;
+	int free_slot = -1;
 	int live_slot = -1;
 	bool already_live = false;
 	bool need_idx = false;
@@ -2034,67 +2983,171 @@ int dir_guard_add_inode_ex(struct inode *inode, struct dentry *dentry,
 #endif
 	if (inode == NULL || dentry == NULL || inode->i_sb == NULL)
 		return -EINVAL;
-	orig = READ_ONCE(inode->i_op);
-	if (orig == NULL || orig->lookup == NULL)
-		return -EOPNOTSUPP;
 	dev = inode->i_sb->s_dev;
 	ino = inode->i_ino;
 	memset(retiring_bm, 0, sizeof(retiring_bm));
+	{
+		char path_rel[DIR_REL_PATH_CAP];
+		u64 path_hash = 0ull;
+		const u8 path_len =
+			dir_dentry_rel_path(dentry, path_rel, &path_hash);
+		const struct inode_operations *class_orig = NULL;
+		u8 iop_mode = DIR_IOP_MODE_NATIVE;
+		int class_rc = 0;
 
-	spin_lock(&g_dir_pool_lock);
-	hwm = g_dir_pool_hwm;
-	for (i = 0u; i < hwm; i++) {
-		if (g_dir_pool[i].state == DIR_GUARD_LIVE &&
-		    g_dir_pool[i].inode == inode) {
-			already_live = true;
-			live_slot = (int)i;
-			use_scope = dir_scope_merge(g_dir_pool[i].scope, scope);
-			use_stat = stat_kind != DIR_STAT_NONE ?
-					   stat_kind :
-					   g_dir_pool[i].stat_kind;
-			use_fop = filter_readdir ||
-				  g_dir_pool[i].filter_readdir != 0u;
-			use_casefold = use_casefold ||
-				       g_dir_pool[i].casefold != 0u;
-			need_idx =
-				!use_casefold &&
-				(rcu_dereference_protected(g_dir_pool[i].idx,
-							   1) == NULL ||
-				 g_dir_pool[i].salt != (unsigned long)dentry ||
-				 g_dir_pool[i].scope != use_scope);
-			break;
+		class_rc = dir_classify_parent_iop(inode, false, &class_orig,
+						   &iop_mode);
+		spin_lock(&g_dir_pool_lock);
+		hwm = g_dir_pool_hwm;
+		for (i = 0u; i < hwm; i++) {
+			if (g_dir_pool[i].state == DIR_GUARD_LIVE &&
+			    g_dir_pool[i].inode == inode) {
+				already_live = true;
+				live_slot = (int)i;
+				use_scope = dir_scope_merge(g_dir_pool[i].scope,
+							    scope);
+				use_stat = stat_kind != DIR_STAT_NONE ?
+						   stat_kind :
+						   g_dir_pool[i].stat_kind;
+				use_fop = filter_readdir ||
+					  g_dir_pool[i].filter_readdir != 0u;
+				use_casefold = use_casefold ||
+					       g_dir_pool[i].casefold != 0u;
+				break;
+			}
+			if (g_dir_pool[i].state == DIR_GUARD_FREE ||
+			    dir_dormant_matches(&g_dir_pool[i], inode->i_sb,
+						dev, ino, path_hash, path_rel,
+						path_len))
+				has_room = true;
+			if (g_dir_pool[i].state == DIR_GUARD_RETIRING) {
+				has_room = true;
+				retiring_bm[i >> 6] |= 1ull << (i & 63u);
+				retiring_any = true;
+			}
 		}
-		if (g_dir_pool[i].state == DIR_GUARD_FREE ||
-		    (g_dir_pool[i].state == DIR_GUARD_DORMANT &&
-		     g_dir_pool[i].dev == dev && g_dir_pool[i].ino == ino &&
-		     g_dir_pool[i].sb == inode->i_sb))
-			has_room = true;
-		if (g_dir_pool[i].state == DIR_GUARD_RETIRING) {
-			has_room = true;
-			retiring_bm[i >> 6] |= 1ull << (i & 63u);
-			retiring_any = true;
+		if (already_live) {
+			for (i = 0u; i < hwm; i++) {
+				const struct dir_guard *dg = &g_dir_pool[i];
+
+				if (!dir_dormant_matches(dg, inode->i_sb, dev,
+							 ino, path_hash,
+							 path_rel, path_len))
+					continue;
+				use_scope =
+					dir_scope_merge(use_scope, dg->scope);
+				if (use_stat == DIR_STAT_NONE &&
+				    dg->stat_kind != DIR_STAT_NONE)
+					use_stat = dg->stat_kind;
+				if (dg->filter_readdir != 0u)
+					use_fop = true;
+				if (dg->casefold != 0u)
+					use_casefold = true;
+			}
+			need_idx = !use_casefold &&
+				   (rcu_dereference_protected(
+					    g_dir_pool[live_slot].idx, 1) ==
+					    NULL ||
+				    g_dir_pool[live_slot].salt !=
+					    (unsigned long)dentry ||
+				    g_dir_pool[live_slot].scope != use_scope);
+		} else {
+			orig = READ_ONCE(inode->i_op);
+			if (class_rc != 0 || orig == NULL ||
+			    orig->lookup == NULL || dir_iop_is_tosya(orig) ||
+			    stat_guard_of(inode) != NULL ||
+			    (iop_mode == DIR_IOP_MODE_NATIVE &&
+			     orig != class_orig) ||
+			    (iop_mode == DIR_IOP_MODE_EXT_SPLICE &&
+			     class_orig->lookup == NULL)) {
+				spin_unlock(&g_dir_pool_lock);
+				return class_rc != 0 ? class_rc : -EOPNOTSUPP;
+			}
+			for (i = 0u; i < hwm; i++) {
+				const struct dir_guard *dg = &g_dir_pool[i];
+
+				if (!dir_dormant_matches(dg, inode->i_sb, dev,
+							 ino, path_hash,
+							 path_rel, path_len))
+					continue;
+				use_scope =
+					dir_scope_merge(use_scope, dg->scope);
+				if (use_stat == DIR_STAT_NONE &&
+				    dg->stat_kind != DIR_STAT_NONE)
+					use_stat = dg->stat_kind;
+				if (dg->filter_readdir != 0u)
+					use_fop = true;
+				if (dg->casefold != 0u)
+					use_casefold = true;
+			}
+			if (!has_room && hwm < TOSYA_DIR_MAX)
+				has_room = true;
 		}
-	}
-	if (!already_live && !has_room && hwm < TOSYA_DIR_MAX)
-		has_room = true;
-	spin_unlock(&g_dir_pool_lock);
+		spin_unlock(&g_dir_pool_lock);
 
-	if (already_live) {
-#ifdef __KERNEL__
-		/* Reuse the installed reclaim path. A later VFS owner can chain it
-		 * through its own copied s_op table.
-		 * A new alias still needs its own comparison coverage. */
-		int rc = tosya_dir_compat_attach_dentry(dentry);
-
-		if (rc != 0)
-			return rc;
-#endif
-		{
+		if (already_live) {
+			struct dir_index *old_ix = NULL;
 			struct dir_index *drop_ix = NULL;
+			const u32 built_scope = use_scope;
+			bool need_sched = false;
 
+#ifdef __KERNEL__
+			/*
+			 * Reuse the installed reclaim path. A later VFS owner can chain it
+			 * through its own copied s_op/d_op tables; a new native alias still
+			 * receives d_compare coverage without failing index refresh when an
+			 * external d_op wrapper is present.
+			 */
+			(void)tosya_dir_compat_attach_dentry(dentry);
+#endif
+			if (need_idx) {
+				cur = rcu_dereference_protected(
+					g_dir_names,
+					lockdep_is_held(&g_dir_lock));
+				if (cur != NULL)
+					ix = dir_index_build_for(
+						cur, dentry, built_scope,
+						&g_dir_pool[live_slot]);
+			}
 			spin_lock(&g_dir_pool_lock);
 			g = &g_dir_pool[live_slot];
 			if (g->state == DIR_GUARD_LIVE && g->inode == inode) {
+				if (ino != 0ull)
+					g->ino = ino;
+				if (path_len != 0u) {
+					g->path_hash = path_hash;
+					g->path_len = path_len;
+					memcpy(g->path_rel, path_rel, path_len);
+				}
+				use_scope =
+					dir_scope_merge(g->scope, use_scope);
+				if (g->stat_kind != DIR_STAT_NONE &&
+				    use_stat == DIR_STAT_NONE)
+					use_stat = g->stat_kind;
+				use_fop = use_fop || g->filter_readdir != 0u;
+				use_casefold = use_casefold ||
+					       g->casefold != 0u;
+				for (i = 0u; i < g_dir_pool_hwm; i++) {
+					struct dir_guard *dg = &g_dir_pool[i];
+
+					if (!dir_dormant_matches(
+						    dg, inode->i_sb, dev, ino,
+						    path_hash, path_rel,
+						    path_len))
+						continue;
+					use_scope = dir_scope_merge(use_scope,
+								    dg->scope);
+					if (use_stat == DIR_STAT_NONE &&
+					    dg->stat_kind != DIR_STAT_NONE)
+						use_stat = dg->stat_kind;
+					if (dg->filter_readdir != 0u) {
+						use_fop = true;
+						use_casefold = true;
+					}
+					if (dg->casefold != 0u)
+						use_casefold = true;
+					dir_retire_dormant_locked(dg);
+				}
 				if (use_stat != g->stat_kind) {
 					WRITE_ONCE(g->stat_kind, use_stat);
 					smp_wmb();
@@ -2111,31 +3164,181 @@ int dir_guard_add_inode_ex(struct inode *inode, struct dentry *dentry,
 					rcu_assign_pointer(g->idx, NULL);
 					WRITE_ONCE(g->pending_salt, 0ul);
 				}
-				if (use_fop && g->filter_readdir == 0u) {
+				if (use_fop)
 					g->filter_readdir = 1u;
+				dir_idata_set_guard(inode, (u32)live_slot,
+						    g->filter_readdir != 0u);
 #ifdef __KERNEL__
+				if (g->filter_readdir != 0u &&
+				    g->installed_fop == NULL)
 					dir_guard_attach_fop_locked(g, inode);
 #endif
+				(void)dir_guard_restore_live_locked(g, inode);
+				if (use_casefold) {
+					WRITE_ONCE(g->scope, use_scope);
+				} else if (ix != NULL &&
+					   use_scope == built_scope) {
+					old_ix = rcu_dereference_protected(
+						g->idx, 1);
+					rcu_assign_pointer(g->idx, ix);
+					g->salt = (unsigned long)dentry;
+					WRITE_ONCE(g->scope, use_scope);
+					if (READ_ONCE(g->pending_salt) ==
+					    (unsigned long)dentry)
+						WRITE_ONCE(g->pending_salt,
+							   0ul);
+					ix = NULL;
+				} else if (cur == NULL && need_idx) {
+					WRITE_ONCE(g->scope, use_scope);
+				} else if (use_scope != g->scope) {
+					old_ix = rcu_dereference_protected(
+						g->idx, 1);
+					rcu_assign_pointer(g->idx, NULL);
+					g->salt = 0ul;
+					WRITE_ONCE(g->scope, use_scope);
+					WRITE_ONCE(g->pending_salt,
+						   (unsigned long)dentry);
+					need_sched = true;
+				} else if (need_idx && cur != NULL &&
+					   READ_ONCE(g->pending_salt) ==
+						   (unsigned long)dentry) {
+					WRITE_ONCE(g->pending_salt, 0ul);
 				}
 			}
 			spin_unlock(&g_dir_pool_lock);
 			if (drop_ix != NULL)
 				dir_index_free(drop_ix);
+			if (old_ix != NULL)
+				dir_index_free(old_ix);
+			if (ix != NULL)
+				kvfree(ix);
+#ifdef __KERNEL__
+			if (need_sched && !READ_ONCE(g_dir_exiting))
+				schedule_work(&g_dir_rebuild_work);
+#else
+			(void)need_sched;
+#endif
+			return 0;
 		}
-		if (need_idx) {
-			cur = rcu_dereference_protected(
-				g_dir_names, lockdep_is_held(&g_dir_lock));
-			if (cur != NULL)
-				ix = dir_index_build_for(
-					cur, dentry, use_scope,
-					&g_dir_pool[live_slot]);
-			if (ix != NULL) {
-				struct dir_index *old_ix = NULL;
+		if (!has_room) {
+			pr_warn_once(
+				"tosya: no room for more protected directories\n");
+			return -ENOSPC;
+		}
+#ifdef __KERNEL__
+		{
+			int rc = tosya_dir_compat_prepare_reclaim(inode, true);
 
-				spin_lock(&g_dir_pool_lock);
-				g = &g_dir_pool[live_slot];
-				if (g->state == DIR_GUARD_LIVE &&
-				    g->inode == inode && g->casefold == 0u) {
+			if (rc == 0)
+				rc = tosya_dir_compat_attach_dentry(dentry);
+			if (rc != 0)
+				return rc;
+		}
+#endif
+		if (retiring_any)
+			synchronize_rcu();
+
+		cur = rcu_dereference_protected(g_dir_names,
+						lockdep_is_held(&g_dir_lock));
+		if (cur != NULL && !use_casefold) {
+			ix = dir_index_build_for(cur, dentry, use_scope, NULL);
+			if (ix == NULL) {
+				pr_warn_once(
+					"tosya: inode %llu has no name index; not registered\n",
+					(unsigned long long)ino);
+				return -ENOMEM;
+			}
+		}
+
+		if (!g_dir_pinned) {
+			if (!try_module_get(THIS_MODULE)) {
+				kvfree(ix);
+				return -ENODEV;
+			}
+			g_dir_pinned = true;
+		}
+
+		spin_lock(&g_dir_pool_lock);
+		hwm = g_dir_pool_hwm;
+		if (retiring_any) {
+			for (i = 0u; i < hwm; i++) {
+				if ((retiring_bm[i >> 6] &
+				     (1ull << (i & 63u))) != 0ull &&
+				    g_dir_pool[i].state == DIR_GUARD_RETIRING) {
+#ifdef __KERNEL__
+					g_dir_pool[i].orig_fop = NULL;
+					g_dir_pool[i].installed_fop = NULL;
+#endif
+					g_dir_pool[i].state = DIR_GUARD_FREE;
+				}
+			}
+		}
+		for (i = 0u; i < hwm; i++) {
+			if (g_dir_pool[i].state == DIR_GUARD_LIVE &&
+			    g_dir_pool[i].inode == inode) {
+				struct dir_index *old_ix = NULL;
+				u32 k;
+
+				g = &g_dir_pool[i];
+				if (ino != 0ull)
+					g->ino = ino;
+				if (path_len != 0u) {
+					g->path_hash = path_hash;
+					g->path_len = path_len;
+					memcpy(g->path_rel, path_rel, path_len);
+				}
+				use_scope = dir_scope_merge(g->scope, scope);
+				use_stat = stat_kind != DIR_STAT_NONE ?
+						   stat_kind :
+						   g->stat_kind;
+				use_fop = filter_readdir ||
+					  g->filter_readdir != 0u;
+				use_casefold = use_casefold ||
+					       g->casefold != 0u;
+				for (k = 0u; k < hwm; k++) {
+					struct dir_guard *dg = &g_dir_pool[k];
+
+					if (!dir_dormant_matches(
+						    dg, inode->i_sb, dev, ino,
+						    path_hash, path_rel,
+						    path_len))
+						continue;
+					use_scope = dir_scope_merge(use_scope,
+								    dg->scope);
+					if (use_stat == DIR_STAT_NONE &&
+					    dg->stat_kind != DIR_STAT_NONE)
+						use_stat = dg->stat_kind;
+					if (dg->filter_readdir != 0u) {
+						use_fop = true;
+						use_casefold = true;
+					}
+					if (dg->casefold != 0u)
+						use_casefold = true;
+					dir_retire_dormant_locked(dg);
+				}
+				if (use_stat != DIR_STAT_NONE &&
+				    g->stat_kind != use_stat) {
+					WRITE_ONCE(g->stat_kind, use_stat);
+					smp_wmb();
+#ifdef __KERNEL__
+					if (use_stat == DIR_STAT_USER_DATA)
+						WRITE_ONCE(g->iop.getattr,
+							   tosya_iop_getattr);
+#endif
+				}
+				if (use_casefold && g->casefold == 0u) {
+					old_ix = rcu_dereference_protected(
+						g->idx, 1);
+					WRITE_ONCE(g->casefold, 1u);
+					rcu_assign_pointer(g->idx, NULL);
+					WRITE_ONCE(g->scope, use_scope);
+					WRITE_ONCE(g->pending_salt, 0ul);
+				} else if (g->casefold == 0u && ix != NULL &&
+					   use_scope == scope &&
+					   (rcu_dereference_protected(
+						    g->idx, 1) == NULL ||
+					    g->salt != (unsigned long)dentry ||
+					    g->scope != use_scope)) {
 					old_ix = rcu_dereference_protected(
 						g->idx, 1);
 					rcu_assign_pointer(g->idx, ix);
@@ -2147,212 +3350,225 @@ int dir_guard_add_inode_ex(struct inode *inode, struct dentry *dentry,
 							   0ul);
 					ix = NULL;
 				}
+				if (use_fop && g->filter_readdir == 0u)
+					g->filter_readdir = 1u;
+				dir_idata_set_guard(inode, i,
+						    g->filter_readdir != 0u);
+#ifdef __KERNEL__
+				if (g->filter_readdir != 0u &&
+				    g->installed_fop == NULL)
+					dir_guard_attach_fop_locked(g, inode);
+#endif
+				(void)dir_guard_restore_live_locked(g, inode);
 				spin_unlock(&g_dir_pool_lock);
 				if (old_ix != NULL)
 					dir_index_free(old_ix);
-				if (ix != NULL)
-					kvfree(ix);
-			} else if (cur != NULL) {
-				spin_lock(&g_dir_pool_lock);
-				g = &g_dir_pool[live_slot];
-				if (g->state == DIR_GUARD_LIVE &&
-				    g->inode == inode &&
-				    READ_ONCE(g->pending_salt) ==
-					    (unsigned long)dentry)
-					WRITE_ONCE(g->pending_salt, 0ul);
-				spin_unlock(&g_dir_pool_lock);
-			} else {
-				spin_lock(&g_dir_pool_lock);
-				g = &g_dir_pool[live_slot];
-				if (g->state == DIR_GUARD_LIVE &&
-				    g->inode == inode)
-					WRITE_ONCE(g->scope, use_scope);
-				spin_unlock(&g_dir_pool_lock);
+				kvfree(ix);
+				return 0;
+			}
+			if (dir_dormant_matches(&g_dir_pool[i], inode->i_sb,
+						dev, ino, path_hash, path_rel,
+						path_len)) {
+				if (dormant_slot < 0)
+					dormant_slot = (int)i;
+				continue;
+			}
+			if (free_slot < 0 &&
+			    g_dir_pool[i].state == DIR_GUARD_FREE)
+				free_slot = (int)i;
+		}
+		slot = dormant_slot >= 0 ? dormant_slot : free_slot;
+		orig = READ_ONCE(inode->i_op);
+		if (orig == NULL || orig->lookup == NULL ||
+		    dir_iop_is_tosya(orig) || stat_guard_of(inode) != NULL ||
+		    (iop_mode == DIR_IOP_MODE_NATIVE && orig != class_orig)) {
+			spin_unlock(&g_dir_pool_lock);
+			kvfree(ix);
+			return iop_mode == DIR_IOP_MODE_NATIVE &&
+					       orig != class_orig ?
+				       -EBUSY :
+				       -EOPNOTSUPP;
+		}
+		if (dormant_slot >= 0) {
+			for (i = (u32)dormant_slot + 1u; i < hwm; i++) {
+				struct dir_guard *dg = &g_dir_pool[i];
+
+				if (!dir_dormant_matches(dg, inode->i_sb, dev,
+							 ino, path_hash,
+							 path_rel, path_len))
+					continue;
+				WRITE_ONCE(
+					g_dir_pool[dormant_slot].scope,
+					dir_scope_merge(
+						g_dir_pool[dormant_slot].scope,
+						dg->scope));
+				if (g_dir_pool[dormant_slot].stat_kind ==
+					    DIR_STAT_NONE &&
+				    dg->stat_kind != DIR_STAT_NONE)
+					WRITE_ONCE(g_dir_pool[dormant_slot]
+							   .stat_kind,
+						   dg->stat_kind);
+				if (dg->filter_readdir != 0u)
+					g_dir_pool[dormant_slot].filter_readdir =
+						1u;
+				if (dg->casefold != 0u)
+					WRITE_ONCE(g_dir_pool[dormant_slot]
+							   .casefold,
+						   1u);
+				dir_retire_dormant_locked(dg);
 			}
 		}
-		return 0;
-	}
-	if (!has_room) {
-		pr_warn_once("tosya: no room for more protected directories\n");
-		return -ENOSPC;
-	}
-#ifdef __KERNEL__
-	{
-		int rc = tosya_dir_compat_prepare_reclaim(inode);
+		if (slot < 0) {
+			if (hwm >= TOSYA_DIR_MAX) {
+				spin_unlock(&g_dir_pool_lock);
+				kvfree(ix);
+				pr_warn_once(
+					"tosya: no room for more protected directories\n");
+				return -ENOSPC;
+			}
+			slot = (int)g_dir_pool_hwm++;
+		}
 
-		if (rc == 0)
-			rc = tosya_dir_compat_attach_dentry(dentry);
-		if (rc != 0)
-			return rc;
-	}
+		g = &g_dir_pool[slot];
+		was_dormant = (g->state == DIR_GUARD_DORMANT);
+		{
+			const u32 built_scope = use_scope;
+			const u32 final_scope =
+				was_dormant ?
+					dir_scope_merge(g->scope, use_scope) :
+					use_scope;
+			bool need_sched = false;
+
+			use_stat = was_dormant && stat_kind == DIR_STAT_NONE ?
+					   g->stat_kind :
+					   stat_kind;
+			use_fop = filter_readdir ||
+				  (was_dormant && g->filter_readdir != 0u);
+			use_casefold = use_casefold || use_fop ||
+				       (was_dormant && g->casefold != 0u);
+			WRITE_ONCE(g->stat_kind, use_stat);
+			g->filter_readdir = use_fop ? 1u : 0u;
+			WRITE_ONCE(g->casefold, use_casefold ? 1u : 0u);
+#ifdef __KERNEL__
+			g->orig_fop = NULL;
+			g->installed_fop = NULL;
 #endif
-	if (retiring_any)
-		synchronize_rcu();
-
-	cur = rcu_dereference_protected(g_dir_names,
-					lockdep_is_held(&g_dir_lock));
-	if (cur != NULL && !use_casefold) {
-		ix = dir_index_build_for(cur, dentry, scope, NULL);
-		if (ix == NULL) {
-			pr_warn_once(
-				"tosya: inode %llu has no name index; not registered\n",
-				(unsigned long long)ino);
-			return -ENOMEM;
-		}
-	}
-
-	if (!g_dir_pinned) {
-		if (!try_module_get(THIS_MODULE)) {
-			kvfree(ix);
-			return -ENODEV;
-		}
-		g_dir_pinned = true;
-	}
-
-	spin_lock(&g_dir_pool_lock);
-	hwm = g_dir_pool_hwm;
-	if (retiring_any) {
-		for (i = 0u; i < hwm; i++) {
-			if ((retiring_bm[i >> 6] & (1ull << (i & 63u))) !=
-				    0ull &&
-			    g_dir_pool[i].state == DIR_GUARD_RETIRING)
-				g_dir_pool[i].state = DIR_GUARD_FREE;
-		}
-	}
-	for (i = 0u; i < hwm; i++) {
-		if (g_dir_pool[i].state == DIR_GUARD_LIVE &&
-		    g_dir_pool[i].inode == inode) {
-			struct dir_index *old_ix = NULL;
-
-			g = &g_dir_pool[i];
-			use_scope = dir_scope_merge(g->scope, scope);
-			if (stat_kind != DIR_STAT_NONE &&
-			    g->stat_kind != stat_kind) {
-				WRITE_ONCE(g->stat_kind, stat_kind);
-				smp_wmb();
+			if (iop_mode != DIR_IOP_MODE_TAG_ONLY) {
+				if (!was_dormant || g->orig != class_orig ||
+				    g->iop.lookup != tosya_iop_lookup) {
+					g->orig = class_orig;
+					dir_record_native_iop_locked(
+						inode, class_orig);
+					dir_guard_init_iop(g, class_orig);
+				}
 #ifdef __KERNEL__
-				if (stat_kind == DIR_STAT_USER_DATA)
+				if (use_stat == DIR_STAT_USER_DATA)
 					WRITE_ONCE(g->iop.getattr,
 						   tosya_iop_getattr);
 #endif
+			} else {
+				g->orig = NULL;
 			}
-			if (use_casefold && g->casefold == 0u) {
-				old_ix = rcu_dereference_protected(g->idx, 1);
-				WRITE_ONCE(g->casefold, 1u);
-				rcu_assign_pointer(g->idx, NULL);
-				WRITE_ONCE(g->pending_salt, 0ul);
-			} else if (g->casefold == 0u && ix != NULL &&
-				   use_scope == scope &&
-				   (rcu_dereference_protected(g->idx, 1) ==
-					    NULL ||
-				    g->salt != (unsigned long)dentry ||
-				    g->scope != use_scope)) {
-				old_ix = rcu_dereference_protected(g->idx, 1);
-				rcu_assign_pointer(g->idx, ix);
-				g->salt = (unsigned long)dentry;
-				WRITE_ONCE(g->scope, use_scope);
-				if (READ_ONCE(g->pending_salt) ==
-				    (unsigned long)dentry)
-					WRITE_ONCE(g->pending_salt, 0ul);
+			if ((use_casefold || final_scope != built_scope) &&
+			    ix != NULL) {
+				free_ix = ix;
 				ix = NULL;
+				if (!use_casefold)
+					need_sched = true;
 			}
-			if (filter_readdir && g->filter_readdir == 0u) {
-				g->filter_readdir = 1u;
+			g->inode = inode;
+			g->sb = inode->i_sb;
+			g->dev = dev;
+			if (ino != 0ull || !was_dormant)
+				g->ino = ino;
+			if (path_len != 0u) {
+				g->path_hash = path_hash;
+				g->path_len = path_len;
+				memcpy(g->path_rel, path_rel, path_len);
+			} else if (!was_dormant) {
+				g->path_hash = 0ull;
+				g->path_len = 0u;
+			}
+			g->salt = need_sched ? 0ul : (unsigned long)dentry;
+			WRITE_ONCE(g->scope, final_scope);
+			WRITE_ONCE(g->pending_salt,
+				   need_sched ? (unsigned long)dentry : 0ul);
+			g->iop_installed =
+				iop_mode == DIR_IOP_MODE_NATIVE ? 1u : 0u;
+			g->state = DIR_GUARD_LIVE;
+			rcu_assign_pointer(g->idx, ix);
+			smp_store_release(&g_dir_pool_bytes,
+					  (unsigned long)g_dir_pool_hwm *
+						  sizeof(struct dir_guard));
 #ifdef __KERNEL__
-				dir_guard_attach_fop_locked(g, inode);
+			smp_store_release(&tosya_fast.dir_pool_bytes,
+					  (unsigned long)g_dir_pool_hwm *
+						  sizeof(struct dir_guard));
 #endif
+			smp_wmb();
+			if (iop_mode == DIR_IOP_MODE_NATIVE &&
+			    dir_iop_cmpxchg(&inode->i_op, class_orig,
+					    &g->iop) != class_orig) {
+				g->iop_installed = 0u;
+				rcu_assign_pointer(g->idx, NULL);
+				g->inode = NULL;
+				g->state = was_dormant ? DIR_GUARD_DORMANT :
+							 DIR_GUARD_FREE;
+				spin_unlock(&g_dir_pool_lock);
+				kvfree(ix);
+				kvfree(free_ix);
+				return -EBUSY;
 			}
+			if (iop_mode != DIR_IOP_MODE_EXT_SPLICE)
+				dir_idata_set_guard(inode, (u32)slot,
+						    g->filter_readdir != 0u);
+			WRITE_ONCE(g_dir_live_count, g_dir_live_count + 1u);
+			if (was_dormant && g_dir_dormant_n > 0u)
+				WRITE_ONCE(g_dir_dormant_n,
+					   g_dir_dormant_n - 1u);
+#ifdef __KERNEL__
+			dir_guard_attach_fop_locked(g, inode);
+#endif
 			spin_unlock(&g_dir_pool_lock);
-			if (old_ix != NULL)
-				dir_index_free(old_ix);
-			kvfree(ix);
-			return 0;
-		}
-		if (g_dir_pool[i].state == DIR_GUARD_DORMANT &&
-		    g_dir_pool[i].dev == dev && g_dir_pool[i].ino == ino &&
-		    g_dir_pool[i].sb == inode->i_sb) {
-			slot = (int)i;
-			break;
-		}
-		if (slot < 0 && g_dir_pool[i].state == DIR_GUARD_FREE)
-			slot = (int)i;
-	}
-	orig = READ_ONCE(inode->i_op);
-	if (orig == NULL || orig->lookup == NULL ||
-	    stat_guard_of_fast(inode) != NULL) {
-		spin_unlock(&g_dir_pool_lock);
-		kvfree(ix);
-		return -EOPNOTSUPP;
-	}
-	if (slot < 0) {
-		if (hwm >= TOSYA_DIR_MAX) {
-			spin_unlock(&g_dir_pool_lock);
-			kvfree(ix);
-			pr_warn_once(
-				"tosya: no room for more protected directories\n");
-			return -ENOSPC;
-		}
-		slot = (int)g_dir_pool_hwm++;
-	}
+			if (iop_mode == DIR_IOP_MODE_EXT_SPLICE) {
+				const int splice_rc = tosya_ext_iop_replace(
+					inode, class_orig, &g->iop);
 
-	g = &g_dir_pool[slot];
-	was_dormant = (g->state == DIR_GUARD_DORMANT);
-	use_stat = was_dormant && stat_kind == DIR_STAT_NONE ? g->stat_kind :
-							       stat_kind;
-	use_fop = filter_readdir || (was_dormant && g->filter_readdir != 0u);
-	use_casefold = use_casefold || (was_dormant && g->casefold != 0u);
-	WRITE_ONCE(g->stat_kind, use_stat);
-	g->filter_readdir = use_fop ? 1u : 0u;
-	WRITE_ONCE(g->casefold, use_casefold ? 1u : 0u);
-	if (was_dormant) {
-		if (g->orig != orig || (use_stat == DIR_STAT_USER_DATA &&
-					g->iop.lookup != tosya_iop_lookup)) {
-			g->orig = orig;
-			dir_guard_init_iop(g, orig);
+				spin_lock(&g_dir_pool_lock);
+				if (g->state == DIR_GUARD_LIVE &&
+				    g->inode == inode) {
+					if (splice_rc == 0)
+						g->iop_installed = 1u;
+					else if (!tosya_dir_compat_ready())
+						g->orig = NULL;
+					if (splice_rc == 0 ||
+					    !tosya_dir_compat_ready())
+						dir_idata_set_guard(
+							inode, (u32)slot,
+							g->filter_readdir !=
+								0u);
+				}
+				spin_unlock(&g_dir_pool_lock);
+				if (splice_rc != 0 &&
+				    tosya_dir_compat_ready()) {
+					tosya_dir_evict_inode(inode);
+					kvfree(free_ix);
+					return -EBUSY;
+				}
+			}
+			kvfree(free_ix);
+#ifdef __KERNEL__
+			if (need_sched && !READ_ONCE(g_dir_exiting))
+				schedule_work(&g_dir_rebuild_work);
+			if (READ_ONCE(g->iop_installed) != 0u &&
+			    class_orig != NULL)
+				tosya_dir_compat_publish_inode(
+					inode, class_orig->permission == NULL);
+#else
+			(void)need_sched;
+#endif
 		}
-#ifdef __KERNEL__
-		if (use_stat == DIR_STAT_USER_DATA)
-			WRITE_ONCE(g->iop.getattr, tosya_iop_getattr);
-#endif
-	} else {
-#ifdef __KERNEL__
-		g->orig_fop = NULL;
-#endif
-		g->orig = orig;
-		dir_guard_init_iop(g, orig);
 	}
-	if (use_casefold && ix != NULL) {
-		free_ix = ix;
-		ix = NULL;
-	}
-	g->inode = inode;
-	g->sb = inode->i_sb;
-	g->dev = dev;
-	g->ino = ino;
-	g->salt = (unsigned long)dentry;
-	WRITE_ONCE(g->scope,
-		   was_dormant ? dir_scope_merge(g->scope, scope) : scope);
-	WRITE_ONCE(g->pending_salt, 0ul);
-	g->state = DIR_GUARD_LIVE;
-	rcu_assign_pointer(g->idx, ix);
-	WRITE_ONCE(g_dir_live_count, g_dir_live_count + 1u);
-	if (was_dormant && g_dir_dormant_n > 0u)
-		WRITE_ONCE(g_dir_dormant_n, g_dir_dormant_n - 1u);
-	smp_store_release(&g_dir_pool_bytes, (unsigned long)g_dir_pool_hwm *
-						     sizeof(struct dir_guard));
-#ifdef __KERNEL__
-	smp_store_release(&tosya_fast.dir_pool_bytes,
-			  (unsigned long)g_dir_pool_hwm *
-				  sizeof(struct dir_guard));
-	dir_guard_attach_fop_locked(g, inode);
-#endif
-	smp_wmb();
-	WRITE_ONCE(inode->i_op, &g->iop);
-	spin_unlock(&g_dir_pool_lock);
-	kvfree(free_ix);
-#ifdef __KERNEL__
-	tosya_dir_compat_publish_inode(inode, orig->permission == NULL);
-#endif
 	return 0;
 }
 
@@ -2376,11 +3592,16 @@ int dir_guard_add_inode(struct inode *inode, struct dentry *dentry)
 int stat_guard_add_inode(struct inode *inode)
 {
 	const struct inode_operations *orig;
+	const struct inode_operations *class_orig = NULL;
 	struct stat_guard *sg;
 	dev_t dev;
 	u64 ino;
 	u32 i, hwm;
+	u8 iop_mode = DIR_IOP_MODE_NATIVE;
+	int class_rc;
 	int slot = -1;
+	int dormant_slot = -1;
+	int free_slot = -1;
 	bool already_live = false;
 	bool has_room = false;
 	bool retiring_any = false;
@@ -2392,11 +3613,9 @@ int stat_guard_add_inode(struct inode *inode)
 #endif
 	if (inode == NULL || inode->i_sb == NULL)
 		return -EINVAL;
-	orig = READ_ONCE(inode->i_op);
-	if (orig == NULL)
-		return -EOPNOTSUPP;
 	dev = inode->i_sb->s_dev;
 	ino = inode->i_ino;
+	class_rc = dir_classify_parent_iop(inode, true, &class_orig, &iop_mode);
 
 	spin_lock(&g_dir_pool_lock);
 	hwm = g_stat_pool_hwm;
@@ -2416,8 +3635,28 @@ int stat_guard_add_inode(struct inode *inode)
 			retiring_any = true;
 		}
 	}
-	if (!already_live && !has_room && hwm < TOSYA_STAT_MAX)
-		has_room = true;
+	if (already_live) {
+		dir_idata_set_stat(inode);
+		for (i = 0u; i < hwm && i < TOSYA_STAT_MAX; i++) {
+			struct stat_guard *dsg = &g_stat_pool[i];
+
+			if (dsg->state == DIR_GUARD_DORMANT &&
+			    dsg->dev == dev && dsg->ino == ino &&
+			    dsg->sb == inode->i_sb)
+				stat_retire_dormant_locked(dsg);
+		}
+	} else {
+		orig = READ_ONCE(inode->i_op);
+		if (class_rc != 0 || orig == NULL || dir_iop_is_tosya(orig) ||
+		    (iop_mode == DIR_IOP_MODE_NATIVE && orig != class_orig)) {
+			spin_unlock(&g_dir_pool_lock);
+			if (stat_guard_of(inode) != NULL)
+				return 0;
+			return class_rc != 0 ? class_rc : -EOPNOTSUPP;
+		}
+		if (!has_room && hwm < TOSYA_STAT_MAX)
+			has_room = true;
+	}
 	spin_unlock(&g_dir_pool_lock);
 
 	if (already_live)
@@ -2426,7 +3665,7 @@ int stat_guard_add_inode(struct inode *inode)
 		return -ENOSPC;
 #ifdef __KERNEL__
 	{
-		int rc = tosya_dir_compat_prepare_reclaim(inode);
+		int rc = tosya_dir_compat_prepare_reclaim(inode, false);
 
 		if (rc != 0)
 			return rc;
@@ -2451,25 +3690,50 @@ int stat_guard_add_inode(struct inode *inode)
 	for (i = 0u; i < hwm && i < TOSYA_STAT_MAX; i++) {
 		if (g_stat_pool[i].state == DIR_GUARD_LIVE &&
 		    g_stat_pool[i].inode == inode) {
+			u32 k;
+
+			dir_idata_set_stat(inode);
+			for (k = 0u; k < hwm && k < TOSYA_STAT_MAX; k++) {
+				struct stat_guard *dsg = &g_stat_pool[k];
+
+				if (dsg->state == DIR_GUARD_DORMANT &&
+				    dsg->dev == dev && dsg->ino == ino &&
+				    dsg->sb == inode->i_sb)
+					stat_retire_dormant_locked(dsg);
+			}
 			spin_unlock(&g_dir_pool_lock);
 			return 0;
 		}
 		if (g_stat_pool[i].state == DIR_GUARD_DORMANT &&
 		    g_stat_pool[i].dev == dev && g_stat_pool[i].ino == ino &&
 		    g_stat_pool[i].sb == inode->i_sb) {
-			slot = (int)i;
-			break;
+			if (dormant_slot < 0)
+				dormant_slot = (int)i;
+			continue;
 		}
-		if (slot < 0 && g_stat_pool[i].state == DIR_GUARD_FREE)
-			slot = (int)i;
+		if (free_slot < 0 && g_stat_pool[i].state == DIR_GUARD_FREE)
+			free_slot = (int)i;
 	}
+	slot = dormant_slot >= 0 ? dormant_slot : free_slot;
 	{
-		const bool has_stat = stat_guard_of_fast(inode) != NULL;
+		const bool has_stat = stat_guard_of(inode) != NULL;
 
 		orig = READ_ONCE(inode->i_op);
-		if (orig == NULL || has_stat || dir_guard_of(inode) != NULL) {
+		if (orig == NULL || has_stat || dir_iop_is_tosya(orig) ||
+		    (iop_mode == DIR_IOP_MODE_NATIVE && orig != class_orig)) {
 			spin_unlock(&g_dir_pool_lock);
-			return has_stat ? 0 : -EOPNOTSUPP;
+			return has_stat ? 0 : -EBUSY;
+		}
+	}
+	if (dormant_slot >= 0) {
+		for (i = (u32)dormant_slot + 1u; i < hwm && i < TOSYA_STAT_MAX;
+		     i++) {
+			struct stat_guard *dsg = &g_stat_pool[i];
+
+			if (dsg->state == DIR_GUARD_DORMANT &&
+			    dsg->dev == dev && dsg->ino == ino &&
+			    dsg->sb == inode->i_sb)
+				stat_retire_dormant_locked(dsg);
 		}
 	}
 	if (slot < 0) {
@@ -2481,24 +3745,50 @@ int stat_guard_add_inode(struct inode *inode)
 	}
 	sg = &g_stat_pool[slot];
 	was_dormant = (sg->state == DIR_GUARD_DORMANT);
-	if (!was_dormant || sg->orig != orig) {
-		sg->orig = orig;
-		stat_guard_init_iop(sg, orig);
+	if (!was_dormant || sg->orig != class_orig) {
+		sg->orig = class_orig;
+		dir_record_native_iop_locked(inode, class_orig);
+		stat_guard_init_iop(sg, class_orig);
 	}
 	sg->inode = inode;
 	sg->sb = inode->i_sb;
 	sg->dev = dev;
 	sg->ino = ino;
+	sg->iop_installed = iop_mode == DIR_IOP_MODE_NATIVE ? 1u : 0u;
 	sg->state = DIR_GUARD_LIVE;
-	WRITE_ONCE(g_stat_live_count, g_stat_live_count + 1u);
-	if (was_dormant && g_stat_dormant_n > 0u)
-		WRITE_ONCE(g_stat_dormant_n, g_stat_dormant_n - 1u);
 	smp_store_release(&g_stat_pool_bytes,
 			  (unsigned long)g_stat_pool_hwm *
 				  sizeof(struct stat_guard));
 	smp_wmb();
-	WRITE_ONCE(inode->i_op, &sg->iop);
+	if (iop_mode == DIR_IOP_MODE_NATIVE) {
+		if (dir_iop_cmpxchg(&inode->i_op, class_orig, &sg->iop) !=
+		    class_orig) {
+			sg->iop_installed = 0u;
+			sg->inode = NULL;
+			sg->state = was_dormant ? DIR_GUARD_DORMANT :
+						  DIR_GUARD_FREE;
+			spin_unlock(&g_dir_pool_lock);
+			return -EBUSY;
+		}
+		dir_idata_set_stat(inode);
+	}
+	WRITE_ONCE(g_stat_live_count, g_stat_live_count + 1u);
+	if (was_dormant && g_stat_dormant_n > 0u)
+		WRITE_ONCE(g_stat_dormant_n, g_stat_dormant_n - 1u);
 	spin_unlock(&g_dir_pool_lock);
+	if (iop_mode == DIR_IOP_MODE_EXT_SPLICE) {
+		if (tosya_ext_iop_replace(inode, class_orig, &sg->iop) == 0) {
+			spin_lock(&g_dir_pool_lock);
+			if (sg->state == DIR_GUARD_LIVE && sg->inode == inode) {
+				sg->iop_installed = 1u;
+				dir_idata_set_stat(inode);
+			}
+			spin_unlock(&g_dir_pool_lock);
+		} else {
+			tosya_dir_evict_inode(inode);
+			return -EBUSY;
+		}
+	}
 	return 0;
 }
 
@@ -2915,6 +4205,10 @@ struct dir_apply_plan {
 	u8 stat_kind;
 	u8 filter_readdir;
 	u8 casefold;
+	u8 iop_mode;
+	u8 path_len;
+	u64 path_hash;
+	char path_rel[DIR_REL_PATH_CAP];
 };
 
 #ifdef __KERNEL__
@@ -3006,6 +4300,7 @@ struct dir_transaction {
 	const struct inode_operations *stat_orig;
 	int stat_slot;
 	u32 stat_hwm;
+	u8 stat_iop_mode;
 #endif
 };
 
@@ -3036,6 +4331,8 @@ static int dir_plan_parent(struct dir_transaction *tx,
 				  1u :
 				  0u;
 	int slot = -1;
+	int dormant_slot = -1;
+	int free_slot = -1;
 	bool live = false, need_rcu = false;
 	if (!inode || !parent->dentry || !inode->i_sb) {
 #ifdef __KERNEL__
@@ -3044,112 +4341,198 @@ static int dir_plan_parent(struct dir_transaction *tx,
 #endif
 		return 0;
 	}
-	orig = READ_ONCE(inode->i_op);
-	if (!orig || !orig->lookup) {
-#ifdef __KERNEL__
-		pr_info_ratelimited(
-			"tosya: skipping parent inode %lu without lookup\n",
-			(unsigned long)inode->i_ino);
-#endif
-		return 0;
-	}
-	spin_lock(&g_dir_pool_lock);
-	if (stat_guard_of_fast(inode) != NULL) {
-		spin_unlock(&g_dir_pool_lock);
-		return 0;
-	}
-	for (i = 0; i < tx->hwm; i++) {
-		struct dir_guard *g = &g_dir_pool[i];
-		if (tx->plan[i].inode == inode ||
-		    (g->state == DIR_GUARD_LIVE && g->inode == inode)) {
-			const bool has_plan = tx->plan[i].salt != 0ul ||
-					      tx->plan[i].inode != NULL;
-			const u32 prev_scope = has_plan ? tx->plan[i].scope :
-							  g->scope;
+	{
+		char path_rel[DIR_REL_PATH_CAP];
+		u64 path_hash = 0ull;
+		const u8 path_len = dir_dentry_rel_path(parent->dentry,
+							path_rel, &path_hash);
+		const struct inode_operations *class_orig = NULL;
+		u8 iop_mode = DIR_IOP_MODE_NATIVE;
+		int class_rc = dir_classify_parent_iop(inode, false,
+						       &class_orig, &iop_mode);
 
-			slot = (int)i;
-			live = true;
-			use_scope = dir_scope_merge(prev_scope, parent->scope);
-			if (g->state == DIR_GUARD_LIVE && g->inode == inode) {
-				if (g->stat_kind != DIR_STAT_NONE)
+		spin_lock(&g_dir_pool_lock);
+		orig = READ_ONCE(inode->i_op);
+		if (!orig || !orig->lookup || stat_guard_of(inode) != NULL) {
+			spin_unlock(&g_dir_pool_lock);
+#ifdef __KERNEL__
+			if (!orig || !orig->lookup)
+				pr_info_ratelimited(
+					"tosya: skipping parent inode %lu without lookup\n",
+					(unsigned long)inode->i_ino);
+#endif
+			return 0;
+		}
+		for (i = 0; i < tx->hwm; i++) {
+			struct dir_guard *g = &g_dir_pool[i];
+			if (tx->plan[i].inode == inode ||
+			    (g->state == DIR_GUARD_LIVE && g->inode == inode)) {
+				const bool has_plan = tx->plan[i].salt != 0ul ||
+						      tx->plan[i].inode != NULL;
+				const u32 prev_scope =
+					has_plan ? tx->plan[i].scope : g->scope;
+
+				slot = (int)i;
+				live = true;
+				use_scope = dir_scope_merge(prev_scope,
+							    parent->scope);
+				if (g->state == DIR_GUARD_LIVE &&
+				    g->inode == inode) {
+					if (g->stat_kind != DIR_STAT_NONE)
+						use_stat = g->stat_kind;
+					if (g->filter_readdir != 0u)
+						use_fop = 1u;
+					if (g->casefold != 0u)
+						use_casefold = 1u;
+				}
+				if (tx->plan[i].stat_kind != DIR_STAT_NONE)
+					use_stat = tx->plan[i].stat_kind;
+				if (tx->plan[i].filter_readdir != 0u)
+					use_fop = 1u;
+				if (tx->plan[i].casefold != 0u)
+					use_casefold = 1u;
+				break;
+			}
+			if (tx->plan[i].inode)
+				continue;
+			if (dir_dormant_matches(g, inode->i_sb,
+						inode->i_sb->s_dev,
+						inode->i_ino, path_hash,
+						path_rel, path_len)) {
+				if (dormant_slot < 0)
+					dormant_slot = (int)i;
+				continue;
+			}
+			if (free_slot < 0 && (g->state == DIR_GUARD_FREE ||
+					      g->state == DIR_GUARD_RETIRING))
+				free_slot = (int)i;
+		}
+		if (live) {
+			for (i = 0; i < tx->hwm; i++) {
+				const struct dir_guard *dg = &g_dir_pool[i];
+
+				if (tx->plan[i].inode != NULL ||
+				    !dir_dormant_matches(
+					    dg, inode->i_sb, inode->i_sb->s_dev,
+					    inode->i_ino, path_hash, path_rel,
+					    path_len))
+					continue;
+				use_scope =
+					dir_scope_merge(use_scope, dg->scope);
+				if (use_stat == DIR_STAT_NONE &&
+				    dg->stat_kind != DIR_STAT_NONE)
+					use_stat = dg->stat_kind;
+				if (dg->filter_readdir != 0u)
+					use_fop = 1u;
+				if (dg->casefold != 0u)
+					use_casefold = 1u;
+			}
+		} else {
+			if (class_rc != 0 || dir_iop_is_tosya(orig) ||
+			    (iop_mode == DIR_IOP_MODE_NATIVE &&
+			     orig != class_orig) ||
+			    (iop_mode == DIR_IOP_MODE_EXT_SPLICE &&
+			     class_orig->lookup == NULL)) {
+				spin_unlock(&g_dir_pool_lock);
+#ifdef __KERNEL__
+				pr_info_ratelimited(
+					"tosya: skipping non-spliceable parent inode %lu (%d)\n",
+					(unsigned long)inode->i_ino, class_rc);
+#endif
+				return 0;
+			}
+			slot = dormant_slot >= 0 ? dormant_slot : free_slot;
+			if (dormant_slot >= 0) {
+				const struct dir_guard *g =
+					&g_dir_pool[dormant_slot];
+
+				use_scope = dir_scope_merge(g->scope,
+							    parent->scope);
+				if (use_stat == DIR_STAT_NONE)
 					use_stat = g->stat_kind;
 				if (g->filter_readdir != 0u)
 					use_fop = 1u;
 				if (g->casefold != 0u)
 					use_casefold = 1u;
-			}
-			if (tx->plan[i].stat_kind != DIR_STAT_NONE)
-				use_stat = tx->plan[i].stat_kind;
-			if (tx->plan[i].filter_readdir != 0u)
-				use_fop = 1u;
-			if (tx->plan[i].casefold != 0u)
-				use_casefold = 1u;
-			break;
-		}
-		if (tx->plan[i].inode)
-			continue;
-		if (g->state == DIR_GUARD_DORMANT &&
-		    g->dev == inode->i_sb->s_dev && g->ino == inode->i_ino &&
-		    g->sb == inode->i_sb) {
-			slot = (int)i;
-			use_scope = dir_scope_merge(g->scope, parent->scope);
-			if (use_stat == DIR_STAT_NONE)
-				use_stat = g->stat_kind;
-			if (g->filter_readdir != 0u)
-				use_fop = 1u;
-			if (g->casefold != 0u)
-				use_casefold = 1u;
-			break;
-		}
-		if (slot < 0 && (g->state == DIR_GUARD_FREE ||
-				 g->state == DIR_GUARD_RETIRING))
-			slot = (int)i;
-	}
-	if (slot >= 0) {
-		const struct dir_guard *g = &g_dir_pool[slot];
+				for (i = (u32)dormant_slot + 1u; i < tx->hwm;
+				     i++) {
+					const struct dir_guard *dg =
+						&g_dir_pool[i];
 
-		need_rcu = g->state == DIR_GUARD_RETIRING ||
-			   (g->state == DIR_GUARD_DORMANT && g->orig != orig);
-	}
-	spin_unlock(&g_dir_pool_lock);
-	if (slot < 0 && tx->hwm >= tx->plan_capacity)
-		return -ENOSPC;
+					if (tx->plan[i].inode != NULL ||
+					    !dir_dormant_matches(
+						    dg, inode->i_sb,
+						    inode->i_sb->s_dev,
+						    inode->i_ino, path_hash,
+						    path_rel, path_len))
+						continue;
+					use_scope = dir_scope_merge(use_scope,
+								    dg->scope);
+					if (use_stat == DIR_STAT_NONE &&
+					    dg->stat_kind != DIR_STAT_NONE)
+						use_stat = dg->stat_kind;
+					if (dg->filter_readdir != 0u)
+						use_fop = 1u;
+					if (dg->casefold != 0u)
+						use_casefold = 1u;
+				}
+			}
+			if (slot >= 0) {
+				const struct dir_guard *g = &g_dir_pool[slot];
+
+				need_rcu = g->state == DIR_GUARD_RETIRING ||
+					   (g->state == DIR_GUARD_DORMANT &&
+					    g->orig != class_orig);
+			}
+		}
+		spin_unlock(&g_dir_pool_lock);
+		if (slot < 0 && tx->hwm >= tx->plan_capacity)
+			return -ENOSPC;
 #ifdef __KERNEL__
-	{
-		int rc = live ? 0 : tosya_dir_compat_prepare_reclaim(inode);
-		if (!rc)
-			rc = tosya_dir_compat_attach_dentry(parent->dentry);
-		if (rc) {
-			if (rc == -ENOMEM || rc == -ENODEV)
-				return rc;
-			pr_info_ratelimited(
-				"tosya: skipping parent inode %lu: %d\n",
-				(unsigned long)inode->i_ino, rc);
-			return 0;
+		{
+			int rc = live ? 0 :
+					tosya_dir_compat_prepare_reclaim(inode,
+									 true);
+			if (!rc)
+				rc = tosya_dir_compat_attach_dentry(
+					parent->dentry);
+			if (rc) {
+				if (rc == -ENOMEM || rc == -ENODEV)
+					return rc;
+				pr_info_ratelimited(
+					"tosya: skipping parent inode %lu: %d\n",
+					(unsigned long)inode->i_ino, rc);
+				return 0;
+			}
 		}
-	}
 #endif
-	if (need_rcu)
-		synchronize_rcu();
-	if (!live) {
-		if (!g_dir_pinned && !tx->pin_acquired) {
-			if (!try_module_get(THIS_MODULE))
-				return -ENODEV;
-			tx->pin_acquired = true;
+		if (need_rcu)
+			synchronize_rcu();
+		if (!live) {
+			if (!g_dir_pinned && !tx->pin_acquired) {
+				if (!try_module_get(THIS_MODULE))
+					return -ENODEV;
+				tx->pin_acquired = true;
+			}
 		}
+		if (slot < 0)
+			slot = (int)tx->hwm++;
+		if (!live) {
+			tx->plan[slot].inode = inode;
+			tx->plan[slot].orig = class_orig;
+			tx->plan[slot].iop_mode = iop_mode;
+		}
+		tx->plan[slot].scope = use_scope;
+		tx->plan[slot].stat_kind = use_stat;
+		tx->plan[slot].filter_readdir = use_fop;
+		tx->plan[slot].casefold = use_casefold;
+		tx->plan[slot].path_len = path_len;
+		tx->plan[slot].path_hash = path_hash;
+		if (path_len != 0u)
+			memcpy(tx->plan[slot].path_rel, path_rel, path_len);
+		tx->plan[slot].salt = (unsigned long)parent->dentry;
+		tx->plan[slot].observed_inode = inode;
 	}
-	if (slot < 0)
-		slot = (int)tx->hwm++;
-	if (!live) {
-		tx->plan[slot].inode = inode;
-		tx->plan[slot].orig = orig;
-	}
-	tx->plan[slot].scope = use_scope;
-	tx->plan[slot].stat_kind = use_stat;
-	tx->plan[slot].filter_readdir = use_fop;
-	tx->plan[slot].casefold = use_casefold;
-	tx->plan[slot].salt = (unsigned long)parent->dentry;
-	tx->plan[slot].observed_inode = inode;
 	return 0;
 }
 
@@ -3158,8 +4541,13 @@ static int dir_plan_stat(struct dir_transaction *tx)
 {
 	struct inode *inode;
 	const struct inode_operations *orig;
+	const struct inode_operations *class_orig = NULL;
+	u8 iop_mode = DIR_IOP_MODE_NATIVE;
+	int class_rc;
 	u32 i, hwm;
 	int slot = -1;
+	int dormant_slot = -1;
+	int free_slot = -1;
 	bool live = false, need_rcu = false;
 
 	if (!tx->has_stat_path || tx->stat_path.dentry == NULL)
@@ -3167,11 +4555,12 @@ static int dir_plan_stat(struct dir_transaction *tx)
 	inode = d_backing_inode(tx->stat_path.dentry);
 	if (inode == NULL || inode->i_sb == NULL || !S_ISDIR(inode->i_mode))
 		return 0;
+	class_rc = dir_classify_parent_iop(inode, true, &class_orig, &iop_mode);
 
 	spin_lock(&g_dir_pool_lock);
 	orig = READ_ONCE(inode->i_op);
-	if (orig == NULL || stat_guard_of_fast(inode) != NULL ||
-	    dir_guard_of(inode) != NULL) {
+	if (orig == NULL || stat_guard_of(inode) != NULL ||
+	    dir_iop_is_tosya(orig)) {
 		spin_unlock(&g_dir_pool_lock);
 		return 0;
 	}
@@ -3186,18 +4575,28 @@ static int dir_plan_stat(struct dir_transaction *tx)
 		if (sg->state == DIR_GUARD_DORMANT &&
 		    sg->dev == inode->i_sb->s_dev && sg->ino == inode->i_ino &&
 		    sg->sb == inode->i_sb) {
-			slot = (int)i;
-			break;
+			if (dormant_slot < 0)
+				dormant_slot = (int)i;
+			continue;
 		}
-		if (slot < 0 && (sg->state == DIR_GUARD_FREE ||
-				 sg->state == DIR_GUARD_RETIRING))
-			slot = (int)i;
+		if (free_slot < 0 && (sg->state == DIR_GUARD_FREE ||
+				      sg->state == DIR_GUARD_RETIRING))
+			free_slot = (int)i;
 	}
-	if (!live && slot >= 0) {
-		const struct stat_guard *sg = &g_stat_pool[slot];
+	if (!live) {
+		if (class_rc != 0 ||
+		    (iop_mode == DIR_IOP_MODE_NATIVE && orig != class_orig)) {
+			spin_unlock(&g_dir_pool_lock);
+			return 0;
+		}
+		slot = dormant_slot >= 0 ? dormant_slot : free_slot;
+		if (slot >= 0) {
+			const struct stat_guard *sg = &g_stat_pool[slot];
 
-		need_rcu = sg->state == DIR_GUARD_RETIRING ||
-			   (sg->state == DIR_GUARD_DORMANT && sg->orig != orig);
+			need_rcu = sg->state == DIR_GUARD_RETIRING ||
+				   (sg->state == DIR_GUARD_DORMANT &&
+				    sg->orig != class_orig);
+		}
 	}
 	spin_unlock(&g_dir_pool_lock);
 
@@ -3206,7 +4605,7 @@ static int dir_plan_stat(struct dir_transaction *tx)
 	if (slot < 0 && hwm >= TOSYA_STAT_MAX)
 		return 0;
 	{
-		int rc = tosya_dir_compat_prepare_reclaim(inode);
+		int rc = tosya_dir_compat_prepare_reclaim(inode, false);
 
 		if (rc != 0)
 			return (rc == -ENOMEM || rc == -ENODEV) ? rc : 0;
@@ -3219,7 +4618,8 @@ static int dir_plan_stat(struct dir_transaction *tx)
 		tx->pin_acquired = true;
 	}
 	tx->stat_inode = inode;
-	tx->stat_orig = orig;
+	tx->stat_orig = class_orig;
+	tx->stat_iop_mode = iop_mode;
 	tx->stat_slot = slot >= 0 ? slot : (int)hwm;
 	tx->stat_hwm = slot >= 0 ? hwm : hwm + 1u;
 	return 0;
@@ -3507,15 +4907,26 @@ void tosya_dir_rules_commit(struct dir_transaction *tx)
 		for (i = 0; i < hwm; i++) {
 			struct dir_guard *g = &g_dir_pool[i];
 			struct inode *inode = plan[i].inode;
+			const struct inode_operations *cur_iop;
 			bool was_dormant;
 
 			if (!inode)
 				continue;
-			if (g->state == DIR_GUARD_LIVE) {
-				/* Concurrent rebind already activated @g. */
+			cur_iop = READ_ONCE(inode->i_op);
+			if (g->state == DIR_GUARD_LIVE || cur_iop == NULL ||
+			    cur_iop->lookup == NULL ||
+			    dir_iop_is_tosya(cur_iop) ||
+			    (plan[i].iop_mode != DIR_IOP_MODE_TAG_ONLY &&
+			     (plan[i].orig == NULL ||
+			      dir_iop_is_tosya(plan[i].orig))) ||
+			    (plan[i].iop_mode == DIR_IOP_MODE_NATIVE &&
+			     !dir_iop_is_native(inode, cur_iop))) {
+				/* Concurrent rebind or external wrap changed @inode. */
 				plan[i].inode = NULL;
 				continue;
 			}
+			if (plan[i].iop_mode == DIR_IOP_MODE_NATIVE)
+				plan[i].orig = cur_iop;
 			was_dormant = (g->state == DIR_GUARD_DORMANT);
 			if (was_dormant && g_dir_dormant_n > 0u)
 				WRITE_ONCE(g_dir_dormant_n,
@@ -3523,28 +4934,47 @@ void tosya_dir_rules_commit(struct dir_transaction *tx)
 			WRITE_ONCE(g->stat_kind, plan[i].stat_kind);
 			g->filter_readdir = plan[i].filter_readdir;
 			WRITE_ONCE(g->casefold, plan[i].casefold);
-			if (!was_dormant) {
 #ifdef __KERNEL__
-				g->orig_fop = NULL;
+			g->orig_fop = NULL;
+			g->installed_fop = NULL;
 #endif
-				g->orig = plan[i].orig;
-				dir_guard_init_iop(g, g->orig);
-			} else if (g->orig != plan[i].orig) {
-				g->orig = plan[i].orig;
-				dir_guard_init_iop(g, g->orig);
+			if (plan[i].iop_mode != DIR_IOP_MODE_TAG_ONLY) {
+				if (!was_dormant || g->orig != plan[i].orig ||
+				    g->iop.lookup != tosya_iop_lookup) {
+					g->orig = plan[i].orig;
+					dir_record_native_iop_locked(inode,
+								     g->orig);
+					dir_guard_init_iop(g, g->orig);
+				}
+#ifdef __KERNEL__
+				if (plan[i].stat_kind == DIR_STAT_USER_DATA)
+					WRITE_ONCE(g->iop.getattr,
+						   tosya_iop_getattr);
+#endif
+			} else {
+				g->orig = NULL;
 			}
-#ifdef __KERNEL__
-			if (plan[i].stat_kind == DIR_STAT_USER_DATA)
-				WRITE_ONCE(g->iop.getattr, tosya_iop_getattr);
-#endif
 			g->inode = inode;
 			g->sb = inode->i_sb;
 			g->dev = inode->i_sb->s_dev;
-			g->ino = inode->i_ino;
+			if (inode->i_ino != 0u || !was_dormant)
+				g->ino = inode->i_ino;
+			if (plan[i].path_len != 0u) {
+				g->path_hash = plan[i].path_hash;
+				g->path_len = plan[i].path_len;
+				memcpy(g->path_rel, plan[i].path_rel,
+				       plan[i].path_len);
+			} else if (!was_dormant) {
+				g->path_hash = 0ull;
+				g->path_len = 0u;
+			}
 			g->salt = plan[i].salt;
 			WRITE_ONCE(g->scope, plan[i].scope);
 			WRITE_ONCE(g->pending_salt, 0ul);
 			rcu_assign_pointer(g->idx, NULL);
+			g->iop_installed =
+				plan[i].iop_mode == DIR_IOP_MODE_NATIVE ? 1u :
+									  0u;
 			g->state = DIR_GUARD_LIVE;
 			WRITE_ONCE(g_dir_live_count, g_dir_live_count + 1u);
 #ifdef __KERNEL__
@@ -3552,6 +4982,89 @@ void tosya_dir_rules_commit(struct dir_transaction *tx)
 #endif
 		}
 		g_dir_pool_hwm = hwm;
+		for (i = 0u; i < hwm; i++) {
+			struct dir_guard *g = &g_dir_pool[i];
+
+			if (g->state != DIR_GUARD_LIVE || g->inode == NULL)
+				continue;
+			if (g->inode->i_ino != 0u)
+				g->ino = g->inode->i_ino;
+			if (plan[i].observed_inode == g->inode &&
+			    plan[i].path_len != 0u) {
+				g->path_hash = plan[i].path_hash;
+				g->path_len = plan[i].path_len;
+				memcpy(g->path_rel, plan[i].path_rel,
+				       plan[i].path_len);
+			}
+		}
+		if (g_dir_dormant_n != 0u) {
+			for (i = 0u; i < hwm; i++) {
+				struct dir_guard *g = &g_dir_pool[i];
+				u32 k;
+
+				if (g->state != DIR_GUARD_LIVE || g->sb == NULL)
+					continue;
+				for (k = 0u; k < hwm; k++) {
+					struct dir_guard *dg = &g_dir_pool[k];
+					u32 merged_scope;
+
+					if (!dir_dormant_matches(
+						    dg, g->sb, g->dev, g->ino,
+						    g->path_hash, g->path_rel,
+						    g->path_len))
+						continue;
+					merged_scope = dir_scope_merge(
+						g->scope, dg->scope);
+					WRITE_ONCE(g->scope, merged_scope);
+					if (plan[i].inode != NULL ||
+					    plan[i].observed_inode ==
+						    g->inode) {
+						const u32 pscope =
+							dir_scope_merge(
+								plan[i].scope,
+								dg->scope);
+
+						if (pscope != plan[i].scope) {
+							plan[i].scope = pscope;
+							if (plan[i].ix !=
+							    NULL) {
+								kvfree(plan[i].ix);
+								plan[i].ix =
+									NULL;
+							}
+						}
+						if (plan[i].stat_kind ==
+							    DIR_STAT_NONE &&
+						    dg->stat_kind !=
+							    DIR_STAT_NONE)
+							plan[i].stat_kind =
+								dg->stat_kind;
+						if (dg->filter_readdir != 0u) {
+							plan[i].filter_readdir =
+								1u;
+							plan[i].casefold = 1u;
+						}
+						if (dg->casefold != 0u)
+							plan[i].casefold = 1u;
+					} else {
+						if (g->stat_kind ==
+							    DIR_STAT_NONE &&
+						    dg->stat_kind !=
+							    DIR_STAT_NONE)
+							plan[i].stat_kind =
+								dg->stat_kind;
+						if (dg->filter_readdir != 0u) {
+							plan[i].filter_readdir =
+								1u;
+							plan[i].casefold = 1u;
+						}
+						if (dg->casefold != 0u)
+							plan[i].casefold = 1u;
+					}
+					dir_retire_dormant_locked(dg);
+				}
+			}
+		}
 		smp_store_release(&g_dir_pool_bytes,
 				  (unsigned long)hwm *
 					  sizeof(struct dir_guard));
@@ -3578,12 +5091,19 @@ void tosya_dir_rules_commit(struct dir_transaction *tx)
 			}
 			if (plan[i].casefold != 0u)
 				WRITE_ONCE(g->casefold, 1u);
-			if (plan[i].filter_readdir != 0u &&
-			    g->filter_readdir == 0u) {
+			if (plan[i].filter_readdir != 0u)
 				g->filter_readdir = 1u;
+			if (g->inode != NULL && plan[i].inode == NULL) {
+				dir_idata_set_guard(g->inode, i,
+						    g->filter_readdir != 0u);
 #ifdef __KERNEL__
-				dir_guard_attach_fop_locked(g, g->inode);
+				if (g->filter_readdir != 0u &&
+				    g->installed_fop == NULL)
+					dir_guard_attach_fop_locked(g,
+								    g->inode);
 #endif
+				(void)dir_guard_restore_live_locked(g,
+								    g->inode);
 			}
 			ps = READ_ONCE(g->pending_salt);
 			cur_salt = ps != 0ul ? ps : g->salt;
@@ -3623,17 +5143,82 @@ void tosya_dir_rules_commit(struct dir_transaction *tx)
 			}
 		}
 		smp_wmb();
-		for (i = 0; i < hwm; i++)
-			if (plan[i].inode)
-				WRITE_ONCE(plan[i].inode->i_op,
-					   &g_dir_pool[i].iop);
+		for (i = 0; i < hwm; i++) {
+			struct dir_guard *g = &g_dir_pool[i];
+
+			if (!plan[i].inode)
+				continue;
+			if (plan[i].iop_mode == DIR_IOP_MODE_TAG_ONLY) {
+				dir_idata_set_guard(plan[i].inode, i,
+						    g->filter_readdir != 0u);
+				continue;
+			}
+			if (plan[i].iop_mode == DIR_IOP_MODE_EXT_SPLICE)
+				continue;
+			if (dir_iop_cmpxchg(&plan[i].inode->i_op, plan[i].orig,
+					    &g->iop) != plan[i].orig) {
+				g->iop_installed = 0u;
+#ifdef __KERNEL__
+				if (g->orig_fop != NULL &&
+				    g->installed_fop != NULL)
+					(void)dir_fop_cmpxchg(
+						&plan[i].inode->i_fop,
+						g->installed_fop, g->orig_fop);
+				g->orig_fop = NULL;
+				g->installed_fop = NULL;
+#endif
+				plan[i].ix =
+					rcu_dereference_protected(g->idx, 1);
+				rcu_assign_pointer(g->idx, NULL);
+				g->inode = NULL;
+				g->salt = 0ul;
+				WRITE_ONCE(g->pending_salt, 0ul);
+				g->state = DIR_GUARD_RETIRING;
+				if (g_dir_live_count > 0u)
+					WRITE_ONCE(g_dir_live_count,
+						   g_dir_live_count - 1u);
+				plan[i].inode = NULL;
+			} else {
+				dir_idata_set_guard(plan[i].inode, i,
+						    g->filter_readdir != 0u);
+			}
+		}
 		spin_unlock(&g_dir_pool_lock);
+		for (i = 0; i < hwm; i++) {
+			struct dir_guard *g = &g_dir_pool[i];
+			int splice_rc;
+
+			if (!plan[i].inode ||
+			    plan[i].iop_mode != DIR_IOP_MODE_EXT_SPLICE)
+				continue;
+			splice_rc = tosya_ext_iop_replace(
+				plan[i].inode, plan[i].orig, &g->iop);
+			spin_lock(&g_dir_pool_lock);
+			if (g->state == DIR_GUARD_LIVE &&
+			    g->inode == plan[i].inode) {
+				if (splice_rc == 0)
+					g->iop_installed = 1u;
+				else if (!tosya_dir_compat_ready())
+					g->orig = NULL;
+				if (splice_rc == 0 || !tosya_dir_compat_ready())
+					dir_idata_set_guard(plan[i].inode, i,
+							    g->filter_readdir !=
+								    0u);
+			}
+			spin_unlock(&g_dir_pool_lock);
+			if (splice_rc != 0 && tosya_dir_compat_ready()) {
+				tosya_dir_evict_inode(plan[i].inode);
+				plan[i].inode = NULL;
+			} else if (splice_rc != 0) {
+				plan[i].orig = NULL;
+			}
+		}
 #ifdef __KERNEL__
 		{
 			bool need_drain = false;
 
 			for (i = 0; i < hwm; i++) {
-				if (plan[i].inode &&
+				if (plan[i].inode && plan[i].orig != NULL &&
 				    plan[i].orig->permission == NULL) {
 					need_drain = true;
 					break;
@@ -3642,7 +5227,7 @@ void tosya_dir_rules_commit(struct dir_transaction *tx)
 			if (need_drain)
 				tosya_dir_compat_drain_readers();
 			for (i = 0; i < hwm; i++) {
-				if (plan[i].inode)
+				if (plan[i].inode && plan[i].orig != NULL)
 					tosya_dir_compat_publish_inode(
 						plan[i].inode, false);
 			}
@@ -3651,34 +5236,50 @@ void tosya_dir_rules_commit(struct dir_transaction *tx)
 	}
 
 #ifdef __KERNEL__
-	if (tx->stat_inode != NULL && tx->stat_slot >= 0 &&
-	    tx->stat_slot < (int)TOSYA_STAT_MAX) {
-		spin_lock(&g_dir_pool_lock);
-		if (tx->pin_acquired)
-			g_dir_pinned = true;
-		{
-			struct stat_guard *sg = &g_stat_pool[tx->stat_slot];
+	if ((tx->stat_inode != NULL && tx->stat_slot >= 0 &&
+	     tx->stat_slot < (int)TOSYA_STAT_MAX) ||
+	    READ_ONCE(g_stat_dormant_n) != 0u) {
+		bool do_stat_splice = false;
 
-			if (sg->state != DIR_GUARD_LIVE &&
+		spin_lock(&g_dir_pool_lock);
+		if (tx->stat_inode != NULL && tx->stat_slot >= 0 &&
+		    tx->stat_slot < (int)TOSYA_STAT_MAX) {
+			struct stat_guard *sg = &g_stat_pool[tx->stat_slot];
+			const struct inode_operations *cur_iop =
+				READ_ONCE(tx->stat_inode->i_op);
+
+			if (tx->pin_acquired)
+				g_dir_pinned = true;
+			if (sg->state != DIR_GUARD_LIVE && cur_iop != NULL &&
 			    tx->stat_orig != NULL &&
-			    tx->stat_orig != &sg->iop) {
+			    !dir_iop_is_tosya(cur_iop) &&
+			    !dir_iop_is_tosya(tx->stat_orig) &&
+			    (tx->stat_iop_mode != DIR_IOP_MODE_NATIVE ||
+			     dir_iop_is_native(tx->stat_inode, cur_iop))) {
 				const bool was_dormant =
 					(sg->state == DIR_GUARD_DORMANT);
 
+				if (tx->stat_iop_mode == DIR_IOP_MODE_NATIVE)
+					tx->stat_orig = cur_iop;
 				if (was_dormant && g_stat_dormant_n > 0u)
 					WRITE_ONCE(g_stat_dormant_n,
 						   g_stat_dormant_n - 1u);
 				if (!was_dormant || sg->orig != tx->stat_orig) {
 					sg->orig = tx->stat_orig;
+					dir_record_native_iop_locked(
+						tx->stat_inode, sg->orig);
 					stat_guard_init_iop(sg, sg->orig);
 				}
 				sg->inode = tx->stat_inode;
 				sg->sb = tx->stat_inode->i_sb;
 				sg->dev = tx->stat_inode->i_sb->s_dev;
 				sg->ino = tx->stat_inode->i_ino;
+				sg->iop_installed =
+					tx->stat_iop_mode ==
+							DIR_IOP_MODE_NATIVE ?
+						1u :
+						0u;
 				sg->state = DIR_GUARD_LIVE;
-				WRITE_ONCE(g_stat_live_count,
-					   g_stat_live_count + 1u);
 				if (tx->stat_hwm > g_stat_pool_hwm)
 					g_stat_pool_hwm = tx->stat_hwm;
 				smp_store_release(
@@ -3686,10 +5287,73 @@ void tosya_dir_rules_commit(struct dir_transaction *tx)
 					(unsigned long)g_stat_pool_hwm *
 						sizeof(struct stat_guard));
 				smp_wmb();
-				WRITE_ONCE(tx->stat_inode->i_op, &sg->iop);
+				if (tx->stat_iop_mode ==
+				    DIR_IOP_MODE_EXT_SPLICE) {
+					WRITE_ONCE(g_stat_live_count,
+						   g_stat_live_count + 1u);
+					do_stat_splice = true;
+				} else if (dir_iop_cmpxchg(
+						   &tx->stat_inode->i_op,
+						   tx->stat_orig,
+						   &sg->iop) == tx->stat_orig) {
+					dir_idata_set_stat(tx->stat_inode);
+					WRITE_ONCE(g_stat_live_count,
+						   g_stat_live_count + 1u);
+				} else {
+					sg->iop_installed = 0u;
+					sg->inode = NULL;
+					sg->state = was_dormant ?
+							    DIR_GUARD_DORMANT :
+							    DIR_GUARD_RETIRING;
+					if (was_dormant)
+						WRITE_ONCE(g_stat_dormant_n,
+							   g_stat_dormant_n +
+								   1u);
+				}
+			}
+		}
+		if (g_stat_dormant_n != 0u) {
+			u32 si, sk;
+
+			for (si = 0u;
+			     si < g_stat_pool_hwm && si < TOSYA_STAT_MAX;
+			     si++) {
+				const struct stat_guard *sg = &g_stat_pool[si];
+
+				if (sg->state != DIR_GUARD_LIVE ||
+				    sg->sb == NULL)
+					continue;
+				for (sk = 0u; sk < g_stat_pool_hwm &&
+					      sk < TOSYA_STAT_MAX;
+				     sk++) {
+					struct stat_guard *dsg =
+						&g_stat_pool[sk];
+
+					if (dsg->state == DIR_GUARD_DORMANT &&
+					    dsg->dev == sg->dev &&
+					    dsg->ino == sg->ino &&
+					    dsg->sb == sg->sb)
+						stat_retire_dormant_locked(dsg);
+				}
 			}
 		}
 		spin_unlock(&g_dir_pool_lock);
+		if (do_stat_splice) {
+			struct stat_guard *sg = &g_stat_pool[tx->stat_slot];
+
+			if (tosya_ext_iop_replace(tx->stat_inode, tx->stat_orig,
+						  &sg->iop) == 0) {
+				spin_lock(&g_dir_pool_lock);
+				if (sg->state == DIR_GUARD_LIVE &&
+				    sg->inode == tx->stat_inode) {
+					sg->iop_installed = 1u;
+					dir_idata_set_stat(tx->stat_inode);
+				}
+				spin_unlock(&g_dir_pool_lock);
+			} else {
+				tosya_dir_evict_inode(tx->stat_inode);
+			}
+		}
 	}
 #endif
 
@@ -3778,6 +5442,7 @@ void dir_guard_remove_all(void)
 {
 	struct dir_names *old;
 	u32 i, hwm, shwm;
+	bool keep_pinned = false;
 
 #ifdef __KERNEL__
 	WRITE_ONCE(g_dir_exiting, true);
@@ -3808,21 +5473,43 @@ void dir_guard_remove_all(void)
 		struct dir_guard *g = &g_dir_pool[i];
 
 		if (g->state == DIR_GUARD_LIVE && g->inode != NULL) {
-			if (READ_ONCE(g->inode->i_op) == &g->iop)
-				WRITE_ONCE(g->inode->i_op, g->orig);
+			dir_idata_clear_guard(g->inode, i);
+			if (g->iop_installed != 0u && g->orig != NULL) {
+				if (dir_iop_cmpxchg(&g->inode->i_op, &g->iop,
+						    g->orig) == &g->iop)
+					g->iop_installed = 0u;
+				else
+					g->iop = *g->orig;
+			}
 #ifdef __KERNEL__
-			if (g->orig_fop != NULL &&
-			    READ_ONCE(g->inode->i_fop) == &g->fop)
-				WRITE_ONCE(g->inode->i_fop, g->orig_fop);
+			if (g->orig_fop != NULL && g->installed_fop != NULL) {
+				if (dir_fop_cmpxchg(
+					    &g->inode->i_fop, g->installed_fop,
+					    g->orig_fop) != g->installed_fop)
+					keep_pinned = true;
+				g->orig_fop = NULL;
+				g->installed_fop = NULL;
+			}
 #endif
+		} else {
+			g->iop_installed = 0u;
 		}
 	}
 	for (i = 0; i < shwm; i++) {
 		struct stat_guard *sg = &g_stat_pool[i];
 
-		if (sg->state == DIR_GUARD_LIVE && sg->inode != NULL &&
-		    READ_ONCE(sg->inode->i_op) == &sg->iop)
-			WRITE_ONCE(sg->inode->i_op, sg->orig);
+		if (sg->state == DIR_GUARD_LIVE && sg->inode != NULL) {
+			dir_idata_clear_stat(sg->inode);
+			if (sg->iop_installed != 0u && sg->orig != NULL) {
+				if (dir_iop_cmpxchg(&sg->inode->i_op, &sg->iop,
+						    sg->orig) == &sg->iop)
+					sg->iop_installed = 0u;
+				else
+					sg->iop = *sg->orig;
+			}
+		} else {
+			sg->iop_installed = 0u;
+		}
 	}
 	spin_unlock(&g_dir_pool_lock);
 
@@ -3843,9 +5530,17 @@ void dir_guard_remove_all(void)
 
 	for (i = 0; i < hwm; i++) {
 		struct dir_guard *g = &g_dir_pool[i];
+		const struct inode_operations *orig_iop = NULL;
+		struct inode *target = NULL;
 		struct dir_index *ix;
 
+		rcu_read_lock();
 		spin_lock(&g_dir_pool_lock);
+		if (g->iop_installed != 0u && g->inode != NULL &&
+		    g->orig != NULL) {
+			target = g->inode;
+			orig_iop = g->orig;
+		}
 		ix = rcu_dereference_protected(g->idx, 1);
 		rcu_assign_pointer(g->idx, NULL);
 		g->inode = NULL;
@@ -3853,15 +5548,52 @@ void dir_guard_remove_all(void)
 		WRITE_ONCE(g->pending_salt, 0ul);
 		g->state = DIR_GUARD_FREE;
 		spin_unlock(&g_dir_pool_lock);
+		if (target != NULL)
+			target = igrab(target);
+		rcu_read_unlock();
 
+		if (target != NULL) {
+			if (tosya_ext_iop_replace(target, &g->iop, orig_iop) ==
+			    0)
+				WRITE_ONCE(g->iop_installed, 0u);
+			if (dir_iop_has_tosya_cb(READ_ONCE(target->i_op)))
+				keep_pinned = true;
+			iput(target);
+		}
+		if (READ_ONCE(g->iop_installed) != 0u)
+			keep_pinned = true;
 		if (ix != NULL)
 			dir_index_free(ix);
 	}
 	for (i = 0; i < shwm; i++) {
+		struct stat_guard *sg = &g_stat_pool[i];
+		const struct inode_operations *orig_iop = NULL;
+		struct inode *target = NULL;
+
+		rcu_read_lock();
 		spin_lock(&g_dir_pool_lock);
-		g_stat_pool[i].inode = NULL;
-		g_stat_pool[i].state = DIR_GUARD_FREE;
+		if (sg->iop_installed != 0u && sg->inode != NULL &&
+		    sg->orig != NULL) {
+			target = sg->inode;
+			orig_iop = sg->orig;
+		}
+		sg->inode = NULL;
+		sg->state = DIR_GUARD_FREE;
 		spin_unlock(&g_dir_pool_lock);
+		if (target != NULL)
+			target = igrab(target);
+		rcu_read_unlock();
+
+		if (target != NULL) {
+			if (tosya_ext_iop_replace(target, &sg->iop, orig_iop) ==
+			    0)
+				WRITE_ONCE(sg->iop_installed, 0u);
+			if (dir_iop_has_tosya_cb(READ_ONCE(target->i_op)))
+				keep_pinned = true;
+			iput(target);
+		}
+		if (READ_ONCE(sg->iop_installed) != 0u)
+			keep_pinned = true;
 	}
 	mutex_unlock(&g_dir_lock);
 	up_write(&g_dir_sem);
@@ -3894,11 +5626,18 @@ void dir_guard_remove_all(void)
 		WRITE_ONCE(g_dir_callers[i], 0);
 
 	spin_lock(&g_dir_pool_lock);
-	for (i = 0; i < hwm; i++)
-		memset(&g_dir_pool[i], 0, sizeof(g_dir_pool[i]));
-	g_dir_pool_hwm = 0u;
-	memset(g_stat_pool, 0, sizeof(g_stat_pool));
-	g_stat_pool_hwm = 0u;
+	for (i = 0; i < hwm; i++) {
+		if (g_dir_pool[i].iop_installed == 0u)
+			memset(&g_dir_pool[i], 0, sizeof(g_dir_pool[i]));
+	}
+	if (!keep_pinned)
+		g_dir_pool_hwm = 0u;
+	for (i = 0; i < shwm; i++) {
+		if (g_stat_pool[i].iop_installed == 0u)
+			memset(&g_stat_pool[i], 0, sizeof(g_stat_pool[i]));
+	}
+	if (!keep_pinned)
+		g_stat_pool_hwm = 0u;
 	spin_unlock(&g_dir_pool_lock);
 
 	dir_stage_reset();
@@ -3930,7 +5669,7 @@ void dir_guard_remove_all(void)
 			g_mask_tab_n, g_mask_bytes);
 	}
 #endif
-	if (g_dir_pinned) {
+	if (g_dir_pinned && !keep_pinned) {
 		module_put(THIS_MODULE);
 		g_dir_pinned = false;
 	}

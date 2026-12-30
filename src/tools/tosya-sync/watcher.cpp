@@ -139,12 +139,13 @@ void Watcher::close_fds() {
 bool Watcher::open(const std::filesystem::path& override_config,
                    const std::filesystem::path& packages_xml,
                    const std::filesystem::path& users_dir, const std::filesystem::path& app_root,
-                   Logger& log) {
+                   Logger& log, const std::filesystem::path& media_root) {
     close_fds();
     override_config_ = override_config;
     packages_xml_ = packages_xml;
     users_dir_ = users_dir;
     app_root_ = app_root;
+    media_root_ = media_root;
     log_ = &log;
 
     inotify_fd_ = ::inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
@@ -205,7 +206,8 @@ void Watcher::refresh_watches() {
     if (inotify_fd_ < 0)
         return;
 
-    auto targets = build_watch_targets(override_config_, packages_xml_, users_dir_, app_root_);
+    auto targets =
+        build_watch_targets(override_config_, packages_xml_, users_dir_, app_root_, media_root_);
     std::vector<ActiveWatch> updated;
     updated.reserve(targets.size());
 
@@ -217,7 +219,9 @@ void Watcher::refresh_watches() {
 
         bool merged = false;
         for (auto& aw : updated) {
-            if (aw.wd == wd) {
+            if (aw.wd == wd && aw.target.is_app_root == t.is_app_root &&
+                aw.target.is_users_dir == t.is_users_dir &&
+                aw.target.is_storage_dir == t.is_storage_dir) {
                 aw.target.is_dir_only = aw.target.is_dir_only && t.is_dir_only;
                 for (auto& pat : t.name_patterns) {
                     if (std::ranges::find(aw.target.name_patterns, pat) ==
@@ -256,7 +260,8 @@ void Watcher::arm_debounce() {
     set_oneshot_ms(debounce_fd_, kDebounce.count());
 }
 
-void Watcher::drain_inotify(bool& config_dirty, bool& users_dirty, bool& rearm) {
+void Watcher::drain_inotify(bool& config_dirty, bool& users_dirty, bool& storage_dirty,
+                            bool& rearm) {
     alignas(inotify_event) std::array<char, 32768> buf{};
     for (;;) {
         const ssize_t n = ::read(inotify_fd_, buf.data(), buf.size());
@@ -272,6 +277,7 @@ void Watcher::drain_inotify(bool& config_dirty, bool& users_dirty, bool& rearm) 
                     log_->warn("inotify queue overflow; scheduling full resync");
                 config_dirty = true;
                 users_dirty = true;
+                storage_dirty = true;
                 rearm = true;
                 continue;
             }
@@ -280,43 +286,64 @@ void Watcher::drain_inotify(bool& config_dirty, bool& users_dirty, bool& rearm) 
                 continue;
             }
 
-            const auto it = std::ranges::find_if(
-                watches_, [&](const ActiveWatch& aw) { return aw.wd == ev->wd; });
-            if (it == watches_.end())
-                continue;
-
-            const WatchTarget& t = it->target;
             const std::string_view name =
                 ev->len > 0 ? std::string_view(ev->name) : std::string_view{};
-
-            if (t.is_app_root) {
-                if ((ev->mask & IN_ISDIR) && name.starts_with("~~"))
-                    pending_app_dirs_.emplace_back(name);
-                continue;
-            }
-
-            if (t.is_users_dir) {
-                if ((ev->mask & IN_ISDIR) && parse_user_id(name).has_value())
-                    users_dirty = true;
-                continue;
-            }
-
-            if (t.is_dir_only && (ev->mask & IN_ISDIR) == 0)
-                continue;
-
-            if (!t.name_patterns.empty()) {
-                if (name.empty())
+            for (const auto& aw : watches_) {
+                if (aw.wd != ev->wd)
                     continue;
-                const bool matched = std::ranges::any_of(
-                    t.name_patterns,
-                    [&](const std::string& pat) { return leaf_matches(name, pat); });
-                if (!matched)
-                    continue;
-            }
+                const WatchTarget& t = aw.target;
 
-            if (ev->mask & (IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM))
-                rearm = true;
-            config_dirty = true;
+                if (t.is_app_root) {
+                    if ((ev->mask & IN_ISDIR) && name.starts_with("~~"))
+                        pending_app_dirs_.emplace_back(name);
+                    continue;
+                }
+
+                if (t.is_users_dir) {
+                    if ((ev->mask & IN_ISDIR) && parse_user_id(name).has_value()) {
+                        users_dirty = true;
+                        rearm = true;
+                    }
+                    continue;
+                }
+
+                if (t.is_storage_dir) {
+                    if ((ev->mask & IN_ISDIR) == 0 || name.empty())
+                        continue;
+                    if (t.name_patterns.empty()) {
+                        if (!parse_user_id(name).has_value())
+                            continue;
+                    } else {
+                        const bool matched = std::ranges::any_of(
+                            t.name_patterns,
+                            [&](const std::string& pat) { return leaf_matches_ci(name, pat); });
+                        if (!matched)
+                            continue;
+                    }
+                    if (ev->mask & (IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM)) {
+                        storage_dirty = true;
+                        rearm = true;
+                    }
+                    continue;
+                }
+
+                if (t.is_dir_only && (ev->mask & IN_ISDIR) == 0)
+                    continue;
+
+                if (!t.name_patterns.empty()) {
+                    if (name.empty())
+                        continue;
+                    const bool matched = std::ranges::any_of(
+                        t.name_patterns,
+                        [&](const std::string& pat) { return leaf_matches(name, pat); });
+                    if (!matched)
+                        continue;
+                }
+
+                if (ev->mask & (IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM))
+                    rearm = true;
+                config_dirty = true;
+            }
         }
     }
 }
@@ -365,10 +392,15 @@ std::optional<WatchEvent> Watcher::wait() {
         if (fds[0].revents & POLLIN) {
             bool config_dirty = false;
             bool users_dirty = false;
+            bool storage_dirty = false;
             bool rearm = false;
-            drain_inotify(config_dirty, users_dirty, rearm);
+            drain_inotify(config_dirty, users_dirty, storage_dirty, rearm);
             if (rearm)
                 refresh_watches();
+            if (storage_dirty) {
+                mounts_dirty_ = true;
+                arm_debounce();
+            }
             if (users_dirty)
                 return WatchEvent{.kind = WatchEvent::Kind::UsersChanged, .app_dirs = {}};
             if (!pending_app_dirs_.empty()) {

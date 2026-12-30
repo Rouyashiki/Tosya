@@ -9,6 +9,23 @@
 /* TOSYA_DIR_BEGIN: lifted by scripts/extract_dir.py */
 #define DIR_ALIGN(p) ((u8 *)(((unsigned long)(p) + 7ul) & ~7ul))
 
+#ifndef TOSYA_IDATA_SLOT_SHIFT
+#define TOSYA_IDATA_SLOT_SHIFT 46
+#define TOSYA_IDATA_SLOT_BITS 11
+#define TOSYA_IDATA_SLOT_MASK 0x7ffUL
+#define TOSYA_IDATA_STAT_BIT 57
+#define TOSYA_IDATA_READDIR_BIT 58
+#define TOSYA_IDATA_SHADOW_BIT 59
+#define TOSYA_IDATA_STAT (1UL << TOSYA_IDATA_STAT_BIT)
+#define TOSYA_IDATA_READDIR (1UL << TOSYA_IDATA_READDIR_BIT)
+#define TOSYA_IDATA_SHADOW (1UL << TOSYA_IDATA_SHADOW_BIT)
+#define TOSYA_IDATA_DIR_MASK                                 \
+	((TOSYA_IDATA_SLOT_MASK << TOSYA_IDATA_SLOT_SHIFT) | \
+	 TOSYA_IDATA_READDIR)
+#define TOSYA_IDATA_ALL_MASK \
+	(TOSYA_IDATA_DIR_MASK | TOSYA_IDATA_STAT | TOSYA_IDATA_SHADOW)
+#endif
+
 #define DIR_NAME_F_DATA_APP 0x1u
 #define DIR_NAME_F_VALID DIR_NAME_F_DATA_APP
 
@@ -16,6 +33,11 @@
 #define DIR_STAGE_UID (1u << 1)
 
 #define TOSYA_STAT_MAX 4u
+#define DIR_REL_PATH_CAP 127u
+#define TOSYA_AID_MEDIA_RW 1023u
+#ifndef FUSE_SUPER_MAGIC
+#define FUSE_SUPER_MAGIC 0x65735546ul
+#endif
 
 struct dir_ent {
 	u64 hash;
@@ -171,8 +193,8 @@ struct dir_guard {
 	struct inode_operations
 		iop; // per-parent copy (offset 0 so (dir_guard *)i_op == g)
 #ifdef __KERNEL__
-	struct file_operations fop; // per-parent copy when filter_readdir is set
 	const struct file_operations *orig_fop;
+	const struct file_operations *installed_fop;
 #endif
 	struct dir_index __rcu *idx;
 	struct inode *inode; // observed pointer while LIVE, no igrab()
@@ -188,6 +210,10 @@ struct dir_guard {
 	u8 stat_kind; // enum dir_stat_kind
 	u8 filter_readdir; // 1 = filter hidden names in iterate_shared/iterate
 	u8 casefold; // 1 = ASCII-ci lookup + live d_op->d_hash (external storage / FS_CASEFOLD_FL)
+	u8 iop_installed; // 1 = &g->iop published in inode->i_op or spliced lower vector
+	u8 path_len; // superblock-relative path length (0 when unavailable)
+	u64 path_hash; // FNV-1a over path_rel[0..path_len-1]
+	char path_rel[DIR_REL_PATH_CAP];
 };
 
 /*
@@ -203,6 +229,7 @@ struct stat_guard {
 	u64 ino;
 	dev_t dev;
 	u32 state; // enum dir_guard_state
+	u8 iop_installed;
 };
 
 /* Paths are pinned only while preparing/publishing one rule transaction. */
@@ -556,8 +583,12 @@ void dir_guard_remove_all(void);
 u32 dir_name_count(void);
 u32 dir_guard_count(void);
 void dir_guard_counts(u32 *live, u32 *dormant);
+bool tosya_dir_rebind_dentry(struct inode *inode, const struct dentry *dentry);
+void tosya_dir_rebind_inode(struct inode *inode);
 bool tosya_dir_rename_forbidden(struct dentry *old_dentry,
 				struct dentry *new_dentry);
+bool tosya_dir_ext_create_forbidden(const struct dentry *parent,
+				    const struct dentry *dentry);
 /* TOSYA_DIR_END */
 
 #endif

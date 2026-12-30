@@ -52,9 +52,10 @@ constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uin
     };
     require(KAUX_F_FIND_USER, "UID lookup");
     require(KAUX_F_COMMIT_CREDS, "UID tracking");
-    if ((st.flags & KAUX_F_DIR_COMPAT) == 0)
+    if ((st.flags & KAUX_F_DIR_COMPAT) == 0) {
         require(KAUX_F_LOOKUP_FAST, "fast directory lookup");
-    require(KAUX_F_D_LOOKUP, "directory updates");
+        require(KAUX_F_D_LOOKUP, "directory updates");
+    }
     require(KAUX_F_UNLOCK_INODE, "inode initialization");
     require(KAUX_F_EVICT, "inode reclaim");
     // hidden_guards counts live parents only. HIDDEN also covers dormant parents.
@@ -88,9 +89,10 @@ constexpr std::size_t kHandoffHeaderBytes = kApkHandoff.size() + sizeof(std::uin
     };
     require(KAUX_F_FIND_USER, "UID lookup");
     require(KAUX_F_COMMIT_CREDS, "UID tracking");
-    if ((st.flags & KAUX_F_DIR_COMPAT) == 0)
+    if ((st.flags & KAUX_F_DIR_COMPAT) == 0) {
         require(KAUX_F_LOOKUP_FAST, "fast lookup");
-    require(KAUX_F_D_LOOKUP, "dir updates");
+        require(KAUX_F_D_LOOKUP, "dir updates");
+    }
     require(KAUX_F_UNLOCK_INODE, "inode init");
     require(KAUX_F_EVICT, "inode reclaim");
     // hidden_guards counts live parents only. HIDDEN also covers dormant parents.
@@ -1620,7 +1622,7 @@ int Syncer::run_daemon() {
 
     Watcher watcher;
     if (!watcher.open(opts_.config_override, opts_.packages_xml, opts_.users_dir, opts_.app_root,
-                      log_)) {
+                      log_, opts_.media_root)) {
         release_instance_lock();
         report_daemon_startup_failure();
         return 1;

@@ -106,6 +106,30 @@ u32 policy_lookup_as(uid_t caller, uid_t target);
 #define TOSYA_ISOLATED_START 90000u
 #define TOSYA_TAG_IN_READDIR (1UL << 54)
 #define TOSYA_TAG_PENDING (1UL << 55)
+#define TOSYA_TAG_EXT_CREATE_DENY (1UL << 56)
+
+/*
+ * Per-inode guard metadata in free high bits of inode->i_data.flags
+ * (Linux AS_* uses 0..25, SuSFS 33..39, Kasumi 40..45):
+ *   bits 46..56: dir_guard pool slot + 1 (0 = unguarded)
+ *   bit 57:      stat_guard active on this inode
+ *   bit 58:      dir_guard readdir filtering active on this inode
+ *   bit 59:      APK/lib shadow active on this inode
+ */
+#define TOSYA_IDATA_SLOT_SHIFT 46
+#define TOSYA_IDATA_SLOT_BITS 11
+#define TOSYA_IDATA_SLOT_MASK 0x7ffUL
+#define TOSYA_IDATA_STAT_BIT 57
+#define TOSYA_IDATA_READDIR_BIT 58
+#define TOSYA_IDATA_SHADOW_BIT 59
+#define TOSYA_IDATA_STAT (1UL << TOSYA_IDATA_STAT_BIT)
+#define TOSYA_IDATA_READDIR (1UL << TOSYA_IDATA_READDIR_BIT)
+#define TOSYA_IDATA_SHADOW (1UL << TOSYA_IDATA_SHADOW_BIT)
+#define TOSYA_IDATA_DIR_MASK                                 \
+	((TOSYA_IDATA_SLOT_MASK << TOSYA_IDATA_SLOT_SHIFT) | \
+	 TOSYA_IDATA_READDIR)
+#define TOSYA_IDATA_ALL_MASK \
+	(TOSYA_IDATA_DIR_MASK | TOSYA_IDATA_STAT | TOSYA_IDATA_SHADOW)
 
 // Max tracked APK and extracted native-library shadow records.
 #define TOSYA_APK_MAX 65536
@@ -144,6 +168,10 @@ bool tosya_dir_walk_last(struct dentry *parent, const struct qstr *last,
 #endif
 bool tosya_dir_rename_forbidden(struct dentry *old_dentry,
 				struct dentry *new_dentry);
+bool tosya_dir_ext_create_forbidden(const struct dentry *parent,
+				    const struct dentry *dentry);
+bool tosya_dir_ext_open_perm_denied(struct inode *dir, int mask);
+void tosya_dir_set_ext_open_perm(bool active);
 struct dentry *
 tosya_dir_lookup_fast(void *nd, void *a1, void *a2, struct dir_guard *g,
 		      u32 app, u32 dentry_off, u32 last_off, u32 flags_off,
@@ -162,9 +190,15 @@ struct dentry *tosya_dir_d_alloc_parallel(
 	struct wait_queue_head *wq, struct dir_guard *g, u32 app,
 	struct dentry *(*orig_fn)(struct dentry *, const struct qstr *,
 				  struct wait_queue_head *));
+struct dir_context;
+int tosya_dir_iterate_file(struct file *file, struct dir_context *ctx,
+			   struct dir_guard *g, u32 app,
+			   int (*orig_fn)(struct file *, struct dir_context *));
+bool tosya_iterate_dir_ready(void);
 void tosya_dir_evict_inode(struct inode *inode);
 struct super_block;
 void tosya_dir_forget_super(struct super_block *sb);
+bool tosya_dir_rebind_dentry(struct inode *inode, const struct dentry *dentry);
 void tosya_dir_rebind_inode(struct inode *inode);
 void tosya_dir_resolve_syms(void);
 void tosya_dir_set_evict_ready(bool ready);
@@ -441,6 +475,16 @@ bool tosya_text_spans(const struct tosya_text_span **spans, size_t *count);
 bool tosya_read(const void *src, void *dst, size_t len);
 int tosya_patch_init(void);
 unsigned long tosya_sym(const char *name);
+bool tosya_is_native_vfs_table(const struct super_block *sb,
+			       const void *ops_table);
+bool tosya_is_native_vfs_code(const struct super_block *sb,
+			      unsigned long fn_addr);
+struct inode_operations;
+const struct inode_operations *
+tosya_ext_iop_original(const struct inode *inode);
+int tosya_ext_iop_replace(struct inode *inode,
+			  const struct inode_operations *expected,
+			  const struct inode_operations *replacement);
 
 /*
  * Resolve a complete, aligned function range inside core kernel text.

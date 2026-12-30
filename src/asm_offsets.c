@@ -12,6 +12,7 @@
 
 #include "callsite.h"
 #include "tosya.h"
+#include "dir_internal.h"
 
 int tosya_asm_offsets(void);
 
@@ -20,12 +21,16 @@ int tosya_asm_offsets(void)
 	OFFSET(OFF_TASK_CRED, task_struct, cred);
 	OFFSET(OFF_CRED_FSUID, cred, fsuid);
 	OFFSET(OFF_DENTRY_INODE, dentry, d_inode);
+	OFFSET(OFF_FILE_INODE, file, f_inode);
 	OFFSET(OFF_INODE_IOP, inode, i_op);
 	OFFSET(OFF_INODE_IFOP, inode, i_fop);
 	OFFSET(OFF_INODE_IMODE, inode, i_mode);
 	OFFSET(OFF_INODE_ISB, inode, i_sb);
+	OFFSET(OFF_INODE_IDATA_FLAGS, inode, i_data.flags);
 	OFFSET(OFF_FOP_OPEN, file_operations, open);
 	OFFSET(OFF_SB_DEV, super_block, s_dev);
+	OFFSET(OFF_DIR_GUARD_INODE, dir_guard, inode);
+	DEFINE(SIZEOF_DIR_GUARD, sizeof(struct dir_guard));
 	OFFSET(OFF_FAST_ORIG, tosya_fast, orig);
 	OFFSET(OFF_FAST_DIR_POOL_BYTES, tosya_fast, dir_pool_bytes);
 	OFFSET(OFF_FAST_ND_DENTRY_OFF, tosya_fast, nd_dentry_off);
