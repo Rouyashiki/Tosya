@@ -26,13 +26,14 @@ ddk=${DDK_ROOT:-/opt/ddk}
 cc=${ARM_CC:-aarch64-linux-gnu-gcc}
 qemu=${ARM_QEMU_SYS:-qemu-system-aarch64}
 objcopy=${ARM_OBJCOPY:-aarch64-linux-gnu-objcopy}
+cpu=${TOSYA_QEMU_CPU:-max}
 
 for t in "$cc" "$qemu" "$objcopy"; do
   command -v "$t" >/dev/null || { echo "missing $t" >&2; exit 1; }
 done
 
-mkdir -p build/qemu
-export TMPDIR="$PWD/build/qemu"
+export TMPDIR="${TOSYA_QEMU_TMPDIR:-$PWD/build/qemu}"
+mkdir -p "$TMPDIR"
 root=$(mktemp -d "$TMPDIR/run.XXXXXXXX")
 trap 'rm -rf "$root"' EXIT
 ko=${TOSYA_QEMU_KO:-build/ko/${kmi}_arm64_tosya.ko}
@@ -70,23 +71,28 @@ if ! "$netlink_only"; then
     -E offset=$((2048 * 512)) -F "$img" 12288
 fi
 
-echo "== $kmi, 8 cpus, $(stat -c%s "$root/Image") byte image"
+echo "== $kmi, 8 cpus ($cpu), $(stat -c%s "$root/Image") byte image"
 # Deterministic timing: every instruction costs the same virtual time, the clock the guest reads is driven by
 # that count instead of the host's, and TCG runs in one thread so the same boot does the same count twice.
 extra=()
 if [ -n "${TOSYA_QEMU_ICOUNT:-}" ]; then
   extra=(-accel "tcg,thread=single" -icount "shift=${TOSYA_QEMU_ICOUNT},sleep=off" -rtc clock=vm)
 fi
+extra+=(-nic none)
 disk_args=()
 if "$netlink_only"; then
-  # Generic Netlink is local to the guest and needs no disk or network card.
-  extra+=(-nic none)
+  # Generic Netlink is local to the guest and needs no disk.
+  :
 elif grep -q '^CONFIG_BLK_DEV_NVME=y$' "$ddk/kdir/$kmi/.config" 2>/dev/null; then
+  nvme_ns="nvme-ns,drive=hd_user,bus=nvme_ctrl0,nsid=1,uuid=12345678-1234-1234-1234-123456789abc,eui64=0x0011223344556677"
+  case "$("$qemu" -device nvme-ns,help 2>&1 || true)" in
+    *nguid=*) nvme_ns+=",nguid=12345678123412341234123412341234" ;;
+  esac
   disk_args=(
     -device pcie-root-port,id=pcie_port1,chassis=1,slot=1
     -device nvme,id=nvme_ctrl0,serial=nvme-123456,bus=pcie_port1
     -drive "file=$img,if=none,id=hd_user,format=raw,file.locking=off"
-    -device nvme-ns,drive=hd_user,bus=nvme_ctrl0,nsid=1,uuid=12345678-1234-1234-1234-123456789abc,nguid=12345678123412341234123412341234,eui64=0x0011223344556677
+    -device "$nvme_ns"
   )
 else
   disk_args=(
@@ -95,7 +101,7 @@ else
     -device usb-storage,bus=xhci.0,drive=hd_user
   )
 fi
-timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu max -smp 8 -m 2048 "${extra[@]}" \
+timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu "$cpu" -smp 8 -m 2048 "${extra[@]}" \
   -kernel "$root/Image" -initrd "$root/initramfs.cpio" \
   "${disk_args[@]}" \
   -append "console=ttyAMA0,115200 rdinit=/init loglevel=7 $cmdline" \

@@ -492,6 +492,7 @@ def source_digest() -> str:
     exact = {
         "CMakeLists.txt",
         "scripts/build-kmi.sh",
+        "scripts/check-scs.py",
         "scripts/pack-module.py",
         "scripts/viola.py",
         "scripts/module_checksums.py",

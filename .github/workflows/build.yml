@@ -178,6 +178,7 @@ jobs:
       - name: Run Viola, package integrity, and host regressions
         run: |
           set -euo pipefail
+          python3 scripts/test-check-scs.py
           python3 scripts/test-module-integrity.py
           python3 scripts/test-viola.py
           python3 scripts/test-netlink-flow.py

@@ -84,4 +84,5 @@ if [ -n "${TOSYA_KBUILD_JOBS:-}" ]; then
 fi
 PATH="$clang_bin:$PATH" "${TOSYA_KBUILD_MAKE:-make}" "${args[@]}" modules
 "$clang_bin/llvm-strip" -d "$stage/tosya.ko"
+python3 "$repo/scripts/check-scs.py" --kmi "$kmi" "$stage/tosya.ko"
 cp "$stage/tosya.ko" "$output"

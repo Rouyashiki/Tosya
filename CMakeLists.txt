@@ -39,6 +39,7 @@ file(GLOB SRC_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/shared/viola/*.h")
 list(APPEND SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/Makefile")
 list(APPEND SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build-kmi.sh")
+list(APPEND SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-scs.py")
 if(EXISTS "${VIOLA_BUILD_DIR}/viola_build.h")
   list(APPEND SRC_FILES "${VIOLA_BUILD_DIR}/viola_build.h")
 endif()

@@ -77,6 +77,6 @@ ccflags-y += -I$(MDIR)/include
 ccflags-y += -I$(VIOLA_SHARED_DIR) -I$(VIOLA_BUILD_DIR)
 ccflags-y += -I$(MDIR)
 CFLAGS_viola_shared.o += -std=gnu11
-CFLAGS_viola_libecc.o += -std=gnu11 -Oz -I$(VIOLA_SHARED_DIR)/vendor/libecc/include -Wframe-larger-than=4800
+CFLAGS_viola_libecc.o += -std=gnu11 -Os -I$(VIOLA_SHARED_DIR)/vendor/libecc/include -Wframe-larger-than=4800
 ccflags-y += -gz=none
 asflags-y += -I$(obj) -I$(MDIR)/include -I$(MDIR)

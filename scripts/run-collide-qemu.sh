@@ -23,6 +23,7 @@ ddk=${DDK_ROOT:-/opt/ddk}
 cc=${ARM_CC:-aarch64-linux-gnu-gcc}
 qemu=${ARM_QEMU_SYS:-qemu-system-aarch64}
 objcopy=${ARM_OBJCOPY:-aarch64-linux-gnu-objcopy}
+cpu=${TOSYA_QEMU_CPU:-max}
 clang_bin="$ddk/clang/$clang/bin"
 
 ko=${TOSYA_QEMU_KO:-build/ko/${kmi}_arm64_tosya.ko}
@@ -58,14 +59,18 @@ if [ ! -f "$img" ]; then
     -E offset=$((2048 * 512)) -F "$img" 12288
 fi
 
-echo "== qemu $kmi"
+nvme_ns="nvme-ns,drive=hd_user,bus=nvme_ctrl0,nsid=1,uuid=12345678-1234-1234-1234-123456789abc,eui64=0x0011223344556677"
+case "$("$qemu" -device nvme-ns,help 2>&1 || true)" in
+  *nguid=*) nvme_ns+=",nguid=12345678123412341234123412341234" ;;
+esac
+echo "== qemu $kmi ($cpu)"
 set +e
-timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu max -smp 8 -m 2048 \
+timeout 900 "$qemu" -M virt,gic-version=3,iommu=none -cpu "$cpu" -smp 8 -m 2048 -nic none \
   -kernel "$root/Image" -initrd "$root/initramfs.cpio" \
   -device pcie-root-port,id=pcie_port1,chassis=1,slot=1 \
   -device nvme,id=nvme_ctrl0,serial=nvme-123456,bus=pcie_port1 \
   -drive file="$img",if=none,id=hd_user,format=raw,file.locking=off \
-  -device nvme-ns,drive=hd_user,bus=nvme_ctrl0,nsid=1,uuid=12345678-1234-1234-1234-123456789abc,nguid=12345678123412341234123412341234,eui64=0x0011223344556677 \
+  -device "$nvme_ns" \
   -append "console=ttyAMA0,115200 rdinit=/init loglevel=7 ${TOSYA_CMDLINE:-}" \
   -nographic -no-reboot > "$root/qemu.log" 2>&1
 rc=$?

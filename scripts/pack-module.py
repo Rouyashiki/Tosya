@@ -285,6 +285,15 @@ def main() -> None:
             f"KMI .ko mismatch in {args.ko_dir}: missing={missing}, unexpected={extra}"
         )
 
+    subprocess.run(
+        [
+            sys.executable,
+            str(root / "scripts/check-scs.py"),
+            *(str(ko) for ko in kos),
+        ],
+        check=True,
+    )
+
     for label, binary in (
         ("viola", args.viola_bin),
         ("tosya-sync", args.sync_bin),
